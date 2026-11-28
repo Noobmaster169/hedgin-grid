@@ -1,0 +1,32 @@
+{
+  "name": "perps-grid",
+  "version": "0.1.0",
+  "description": "Minimal futures grid bot on Phoenix perps, traded from a Hedgin vault",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "node dist/main.js",
+    "spike": "tsx scripts/spike.ts"
+  },
+  "dependencies": {
+    "@coral-xyz/anchor": "^0.31.1",
+    "@ellipsis-labs/rise": "0.5.28",
+    "@solana/spl-token": "^0.4.15",
+    "@solana/web3.js": "1.99.0",
+    "@triton-one/yellowstone-grpc": "10.0.0",
+    "bn.js": "^5.2.5",
+    "bs58": "^6.0.0",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/bn.js": "^5.2.0",
+    "@types/node": "^22.20.6",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^5.1.1"
+  }
+}
