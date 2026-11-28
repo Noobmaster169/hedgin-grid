@@ -45,6 +45,9 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   const drawn = useRef<IPriceLine[]>([]);
   const handlesRef = useRef(handles);
   handlesRef.current = handles;
+  // the price scale must always show the whole grid, not only the candles
+  const linesRef = useRef(lines);
+  linesRef.current = lines;
   const framedFor = useRef("");
   const [tf, setTf] = useState<Timeframe>(readTf);
   const { candles, loading, error } = useCandles(symbol, tf);
@@ -59,7 +62,19 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
       crosshair: { horzLine: { labelBackgroundColor: "#0f151f" }, vertLine: { labelBackgroundColor: "#0f151f" } },
       handleScroll: { vertTouchDrag: false },
     });
-    series.current = c.addSeries(CandlestickSeries, { upColor: COLORS.up, downColor: COLORS.down, borderVisible: false, wickUpColor: COLORS.up, wickDownColor: COLORS.down });
+    series.current = c.addSeries(CandlestickSeries, {
+      upColor: COLORS.up,
+      downColor: COLORS.down,
+      borderVisible: false,
+      wickUpColor: COLORS.up,
+      wickDownColor: COLORS.down,
+      autoscaleInfoProvider: (base: () => { priceRange: { minValue: number; maxValue: number } | null } | null) => {
+        const r = base();
+        const prices = linesRef.current.map((l) => l.price);
+        if (!r?.priceRange || !prices.length) return r;
+        return { ...r, priceRange: { minValue: Math.min(r.priceRange.minValue, ...prices), maxValue: Math.max(r.priceRange.maxValue, ...prices) } };
+      },
+    });
     volume.current = c.addSeries(HistogramSeries, { priceScaleId: "", priceFormat: { type: "volume" }, color: "rgba(255,255,255,0.12)", lastValueVisible: false, priceLineVisible: false });
     c.priceScale("").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
     markerApi.current = createSeriesMarkers(series.current, []);
@@ -142,6 +157,7 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
     const s = series.current;
     if (!s) return;
     for (const l of drawn.current) s.removePriceLine(l);
+    s.applyOptions({});
     drawn.current = lines.map((l) =>
       s.createPriceLine({ price: l.price, color: l.color, lineWidth: (l.width ?? 1) as 1 | 2, lineStyle: STYLE[l.style], axisLabelVisible: !!l.title || l.style !== "dotted", title: l.title }),
     );
