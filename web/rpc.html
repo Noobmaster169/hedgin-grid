@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>perps-grid RPC usage</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="viz-root">
+<header>
+  <h1><a href="/">perps-grid</a> › RPC usage</h1>
+  <span class="muted">since <span class="num" id="since">--</span></span>
+  <nav><a href="/">← grid</a></nav>
+</header>
+<main>
+  <section>
+    <div class="status">
+      <span><span class="muted">est. cost in range</span> <span class="big num" id="cost">--</span></span>
+      <span><span class="muted">projected 30 days</span> <span class="big num" id="projected">--</span></span>
+      <span><span class="muted">calls</span> <span class="num" id="calls">--</span></span>
+      <span><span class="muted">bytes</span> <span class="num" id="bytes">--</span></span>
+      <span class="ranges" role="group" aria-label="range" id="ranges">
+        <button type="button" data-range="1h">1h</button><button type="button" data-range="24h">24h</button><button type="button" data-range="7d">7d</button><button type="button" data-range="30d">30d</button>
+      </span>
+    </div>
+    <p class="note">An estimate from Triton's published rates (config.json <span class="mono">pricing</span>) on payload bytes; Triton also bills protocol overhead. Triton's own dashboard is the bill. The 30-day projection scales the last 24 h (or the time so far, if shorter), so it overshoots right after a restart, when startup reads dominate.</p>
+  </section>
+  <section>
+    <h2>Bytes over time, by purpose</h2>
+    <div class="chart">
+      <div class="yaxis num" id="ymax"></div>
+      <div class="bars" id="bars" role="img" aria-label="bytes per interval, stacked by purpose"></div>
+      <div class="xaxis num"><span id="x0"></span><span id="x1"></span></div>
+      <div class="tip num" id="tip" hidden></div>
+    </div>
+    <div class="legend" id="legend"></div>
+  </section>
+  <section>
+    <h2>By purpose</h2>
+    <table><thead><tr><th>purpose</th><th class="n">calls</th><th class="n">bytes</th><th class="n">est. $</th></tr></thead><tbody id="byPurpose"></tbody></table>
+  </section>
+  <section>
+    <h2>By kind</h2>
+    <table><thead><tr><th>method / stream message</th><th class="n">calls</th><th class="n">bytes</th><th class="n">est. $</th></tr></thead><tbody id="byKind"></tbody></table>
+  </section>
+</main>
+<script type="module" src="rpc.js"></script>
+</body>
+</html>
