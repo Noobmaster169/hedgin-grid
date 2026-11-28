@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** Why a call was made. Every Triton call carries one; untagged calls count as "other". */
-export type Purpose = "book-check" | "position" | "place-order" | "cancel" | "confirm" | "startup" | "page" | "stream" | "other";
+export type Purpose = "book-check" | "position" | "place-order" | "cancel" | "confirm" | "startup" | "page" | "stream" | "close" | "other";
 export interface Pricing { perMillionCalls: number; perGb: number }
 export interface UsageRow { key: string; calls: number; bytes: number; costUsd: number }
 export type Range = "1h" | "24h" | "7d" | "30d";

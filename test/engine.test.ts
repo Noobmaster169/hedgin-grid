@@ -21,6 +21,7 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     cancels: 0,
     logs: [] as string[],
     bookMinSlots: [] as number[],
+    closes: [] as string[],
     positionMinSlots: [] as number[],
     slot: () => slot,
     /** A taker fills our order at `priceTicks` in full; returns the stream fill for it. */
@@ -47,6 +48,12 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
       return { ok: true, signature: `sig${x.placed.length}`, slot };
     },
     resolveTraderId: async () => 7,
+    closeMarket: async (sym, side, lots) => {
+      x.closes.push(`${sym} ${side} ${lots}`);
+      x.position += side === "buy" ? lots : -lots;
+      slot += 1;
+      return { ok: true, signature: `close${x.closes.length}`, slot };
+    },
     cancelAll: async () => {
       x.cancels++;
       x.book = [];
@@ -305,6 +312,97 @@ describe("Engine", () => {
     const e = new Engine(deps);
     await e.start(CFG);
     expect(e.state().grid?.haltKind).toBe("startup");
+  });
+
+  it("stop with close closes only the grid's part", async () => {
+    const { x, deps } = fakeExchange();
+    x.position = 100;
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const r = await e.stop({ close: true });
+    expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+    expect(r.closed).toMatchObject({ side: "sell", lots: SIZE, signature: "close1" });
+    expect(x.position).toBe(100);
+    expect(e.state().grid?.status).toBe("stopped");
+  });
+
+  it("stop with close after a position halt closes the whole position", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.position = 149; // changed outside the grid
+    await e.check();
+    expect(e.state().grid?.haltKind).toBe("position");
+    await e.stop({ close: true });
+    expect(x.closes).toEqual(["SOL sell 149"]);
+  });
+
+  it("stop with close when the grid is flat sends nothing", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const r = await e.stop({ close: true });
+    expect(x.closes).toEqual([]);
+    expect(r.closed).toEqual({ nothing: "nothing to close" });
+    expect(e.state().grid?.status).toBe("stopped");
+  });
+
+  it("grid part opposite to the net position is not closed", async () => {
+    const { x, deps } = fakeExchange();
+    x.position = 100;
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(101), "s1:0")); // grid sells 49 → net +51
+    const r = await e.stop({ close: true });
+    expect(x.closes).toEqual([]);
+    expect(r.closed).toEqual({ nothing: expect.stringMatching(/offsets/) });
+  });
+
+  it("a close that fails still leaves the grid stopped", async () => {
+    const { x, deps } = fakeExchange();
+    deps.closeMarket = async () => ({ ok: false, error: "not filled" });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const r = await e.stop({ close: true });
+    expect(r.closed).toEqual({ error: "not filled" });
+    expect(e.state().grid?.status).toBe("stopped");
+    expect(x.position).toBe(SIZE);
+  });
+
+  it("stop without close keeps the position", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const r = await e.stop();
+    expect(x.closes).toEqual([]);
+    expect(r.closed).toBeUndefined();
+  });
+
+  it("close position is refused while a grid runs on that market", async () => {
+    const { deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    expect(await e.closePosition("SOL")).toMatchObject({ status: 409 });
+  });
+
+  it("close position at zero is a 400", async () => {
+    const { deps } = fakeExchange();
+    const e = new Engine(deps);
+    expect(await e.closePosition("SOL")).toEqual({ status: 400, error: "no position" });
+  });
+
+  it("close position flattens the whole position", async () => {
+    const { x, deps } = fakeExchange();
+    x.position = -30;
+    const e = new Engine(deps);
+    const before = x.cancels;
+    const r = await e.closePosition("SOL");
+    expect(x.cancels).toBe(before + 1);
+    expect(x.closes).toEqual(["SOL buy 30"]);
+    expect(r).toMatchObject({ side: "buy", lots: 30 });
   });
 });
 

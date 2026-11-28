@@ -29,6 +29,23 @@ export function bookMidTicks(orderbookData: Uint8Array): number | null {
   return (bid + ask) / 2;
 }
 
+/** Best bid and ask in ticks; null when a side is empty (pure). */
+export function bookTopTicks(orderbookData: Uint8Array): { bidTicks: number; askTicks: number } | null {
+  const ob = decodeOrderbook(orderbookData);
+  if (!ob.bids.length || !ob.asks.length) return null;
+  return {
+    bidTicks: ob.bids.reduce((m, o) => Math.max(m, Number(o.orderId.priceInTicks)), 0),
+    askTicks: ob.asks.reduce((m, o) => Math.min(m, Number(o.orderId.priceInTicks)), Number.POSITIVE_INFINITY),
+  };
+}
+
+/** Top of book from one full orderbook read (used only when closing a position). */
+export async function readTop(conn: Connection, orderbook: PublicKey): Promise<{ bidTicks: number; askTicks: number }> {
+  const top = bookTopTicks(await readOrderbook(conn, orderbook));
+  if (!top) throw new Error("the book has no bid or no ask");
+  return top;
+}
+
 /** The trader id of whichever resting order carries one of `seqs`; null when none rests (pure). */
 export function traderIdFromSeqs(orderbookData: Uint8Array, seqs: bigint[]): number | null {
   const want = new Set(seqs);

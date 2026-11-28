@@ -1,5 +1,5 @@
 import type { PerpMarket } from "./copied/types.js";
-import { type Action, type Fill, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, initialActions, reconcile, usdPerTick } from "./grid.js";
+import { type Action, type Side, type Fill, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, initialActions, reconcile, usdPerTick } from "./grid.js";
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */
 export interface EngineDeps {
@@ -12,6 +12,8 @@ export interface EngineDeps {
   resolveTraderId(symbol: string, signature: string): Promise<number | null>;
   /** Cancels every order on the market; resolves with the slot the cancel confirmed in. */
   cancelAll(symbol: string): Promise<number>;
+  /** One reduce-only, fill-or-kill market order (capped 50 bps through the top of book). */
+  closeMarket(symbol: string, side: Side, lots: number): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string }>;
   /** Our orders, read from a node at `minSlot` or later; `slot` is the slot it was read at. */
   readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
@@ -23,6 +25,7 @@ export interface EngineDeps {
 }
 
 export type EngineFill = Fill & { slot: number };
+export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string };
 const KEEP_LOG = 200;
 const KEEP_FILLS = 500;
 const RECHECK_MS = 2_000;
@@ -137,15 +140,63 @@ export class Engine {
     });
   }
 
-  /** Cancels every order and stops; also clears a halted grid whose own cancel failed. */
-  stop(): Promise<void> {
+  /**
+   * Cancels every order and stops; also clears a halted grid whose own cancel failed. With `close`, then
+   * closes the grid's part of the position at market, or the whole position when it halted because the
+   * position changed outside the grid (CEX-style stop). A failed close never un-stops the grid.
+   */
+  stop(opts: { close?: boolean } = {}): Promise<{ ok: true; closed?: CloseResult }> {
     return this.run(async () => {
-      if (!this.grid || this.grid.status === "stopped") return;
-      await this.cancelAll(this.grid.config.symbol);
-      this.grid = { ...this.grid, status: "stopped" };
+      const g = this.grid;
+      if (!g || g.status === "stopped") return { ok: true as const };
+      await this.cancelAll(g.config.symbol);
+      this.grid = { ...g, status: "stopped" };
       this.save();
-      this.log("stopped: all orders cancelled, position left as it is");
+      if (!opts.close) {
+        this.log("stopped: all orders cancelled, position left as it is");
+        return { ok: true as const };
+      }
+      this.log("stopped: all orders cancelled; closing the position at market");
+      const whole = g.haltKind === "position";
+      return { ok: true as const, closed: await this.close(g.config.symbol, whole ? null : g.basePositionLots) };
     });
+  }
+
+  /** Flattens the whole position on `symbol` (the CEX Positions-tab close). Refused while a grid runs there. */
+  closePosition(symbol: string): Promise<CloseResult | { status: 400 | 409; error: string }> {
+    return this.run(async () => {
+      if (this.grid?.status === "running" && this.grid.config.symbol === symbol) return { status: 409 as const, error: "stop the grid first: it is running on this market" };
+      const pos = await this.deps.readPosition(symbol, this.txSlot);
+      if (pos.positionLots === 0) return { status: 400 as const, error: "no position" };
+      await this.cancelAll(symbol);
+      return this.close(symbol, null);
+    });
+  }
+
+  /**
+   * One reduce-only market order. `base` = the position held before the grid (close only the grid's part),
+   * or null to close the whole position. Reads the settled position first so the size is exact.
+   */
+  private async close(symbol: string, base: number | null): Promise<CloseResult> {
+    try {
+      const pos = (await this.deps.readPosition(symbol, this.txSlot)).positionLots;
+      const part = base === null ? pos : pos - base;
+      if (part === 0) return { nothing: "nothing to close" };
+      if (base !== null && Math.sign(part) !== Math.sign(pos)) return { nothing: "the grid's part offsets your other position; nothing to close" };
+      const side: Side = part > 0 ? "sell" : "buy";
+      const lots = Math.min(Math.abs(part), Math.abs(pos));
+      const r = await this.deps.closeMarket(symbol, side, lots);
+      if (!r.ok) {
+        this.log(`close failed: ${r.error}. The position is unchanged.`);
+        return { error: r.error };
+      }
+      this.txSlot = Math.max(this.txSlot, r.slot);
+      this.log(`close: ${side} ${this.lotsText(lots)} @ market (reduce-only) → ${r.signature}`);
+      return { lots, side, signature: r.signature };
+    } catch (e) {
+      this.log(`close failed: ${msg(e)}. The position is unchanged.`);
+      return { error: msg(e) };
+    }
   }
 
   /** Never rejects: a failure is logged and the next book check repairs what it left. */

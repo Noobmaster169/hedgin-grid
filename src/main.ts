@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
-import { readBook, readMark, readPosition, resolveTraderId } from "./book.js";
+import { readBook, readMark, readPosition, readTop, resolveTraderId } from "./book.js";
 import type { PerpMarket } from "./copied/types.js";
 import { fetchPhoenixMarkets } from "./copied/venues/phoenix/api.js";
 import { phoenixTraderAddress } from "./copied/venues/phoenix/accounts.js";
@@ -10,7 +10,7 @@ import { ConfigError } from "./config.js";
 import { createCtx } from "./ctx.js";
 import { Engine, type EngineDeps } from "./engine.js";
 import type { GridState } from "./grid.js";
-import { cancelAllTx, placeLimitTx } from "./orders.js";
+import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
 import { createServer } from "./server.js";
 import { type FillStream, startFillStream } from "./stream.js";
 
@@ -52,6 +52,11 @@ async function main() {
       const out = await ctx.send(await cancelAllTx(await ctx.ix(), ex, marketOf(s)));
       if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
       return out.slot;
+    },
+    closeMarket: async (s, side, lots) => {
+      const top = await meter.withPurpose("close", () => readTop(conn, book(s)));
+      const out = await ctx.send(await marketCloseTx(await ctx.ix(), ex, marketOf(s), side, lots, top));
+      return out.kind === "confirmed" ? { ok: true, signature: out.signature, slot: out.slot } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
     },
     readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
     readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),

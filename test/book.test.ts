@@ -3,12 +3,12 @@ import { gunzipSync } from "node:zlib";
 import type { BorshInstructionCoder } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
-import { bookMidTicks, ourOrders, traderIdFromSeqs } from "../src/book.js";
+import { bookMidTicks, bookTopTicks, ourOrders, traderIdFromSeqs } from "../src/book.js";
 import { USDC } from "../src/copied/ix/common.js";
 import type { PhoenixExchange } from "../src/copied/ix/phoenix.js";
 import type { PerpMarket } from "../src/copied/types.js";
 import { PROGRAM_ID, delegatePda, getProgram } from "../src/copied/vault/program.js";
-import { cancelAllTx, limitOrderParams, placeLimitTx } from "../src/orders.js";
+import { cancelAllTx, limitOrderParams, marketCloseTx, placeLimitTx } from "../src/orders.js";
 
 const BOOK = gunzipSync(readFileSync(new URL("./fixtures/sol-orderbook.bin.gz", import.meta.url)));
 
@@ -22,6 +22,10 @@ describe("ourOrders", () => {
 
   it("ourOrders returns [] for an absent trader id", () => {
     expect(ourOrders(BOOK, 999_999)).toEqual([]);
+  });
+
+  it("bookTopTicks returns best bid and ask", () => {
+    expect(bookTopTicks(BOOK)).toEqual({ bidTicks: 7058, askTicks: 7086 });
   });
 
   it("bookMidTicks is the middle of best bid and best ask", () => {
@@ -74,4 +78,20 @@ describe("orders", () => {
     expect(tx.label).toBe("cancel");
     expect(((c.program.coder.instruction as BorshInstructionCoder).decode(tx.ixs[0]!.data) as { name: string } | null)?.name).toBe("phoenixCancelOrders");
   });
+
+  it("marketCloseTx is a reduce-only fill-or-kill market order 50 bps through the top", async () => {
+    const c = ixCtx();
+    const sell = await marketCloseTx(c, ex, market, "sell", 49, { bidTicks: 7058, askTicks: 7086 });
+    expect(sell.label).toBe("close");
+    const d = (c.program.coder.instruction as BorshInstructionCoder).decode(sell.ixs[0]!.data) as { name: string; data: { params: Record<string, { toString(): string } | boolean> } };
+    expect(d.name).toBe("phoenixPlaceMarketOrder");
+    expect(d.data.params.reduceOnly).toBe(true);
+    expect(d.data.params.numBaseLots!.toString()).toBe("49");
+    expect(d.data.params.minBaseLotsToFill!.toString()).toBe("49");
+    expect(d.data.params.priceInTicks!.toString()).toBe("7022");
+    const buy = await marketCloseTx(c, ex, market, "buy", 30, { bidTicks: 7058, askTicks: 7086 });
+    const b = (c.program.coder.instruction as BorshInstructionCoder).decode(buy.ixs[0]!.data) as unknown as { data: { params: { priceInTicks: { toString(): string } } } };
+    expect(b.data.params.priceInTicks.toString()).toBe(String(Math.ceil(7086 * 1.005)));
+  });
 });
+

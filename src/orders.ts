@@ -4,7 +4,10 @@ import type { TxRequest } from "./copied/chain/send.js";
 import type { IxCtx } from "./copied/ix/common.js";
 import { type PhoenixExchange, phoenixCancelIx, phoenixOrderIx } from "./copied/ix/phoenix.js";
 import type { PerpMarket } from "./copied/types.js";
-import type { PlaceAction } from "./grid.js";
+import type { PlaceAction, Side } from "./grid.js";
+
+/** How far through the top of book a close may fill: 50 bps. */
+export const CLOSE_SLIPPAGE_BPS = 50;
 
 type Empty = Record<string, never>;
 
@@ -31,6 +34,29 @@ export function limitOrderParams(a: PlaceAction) {
 export async function placeLimitTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, a: PlaceAction): Promise<TxRequest> {
   const order = { kind: "limit" as const, params: limitOrderParams(a) };
   return { label: "place", ixs: [await phoenixOrderIx(ix, ex, new PublicKey(market.marketPubkey), order)] };
+}
+
+/**
+ * A reduce-only, fill-or-kill market order for exactly `lots`, priced at most 50 bps through the top of
+ * book (sell: bid × 0.995 floored, buy: ask × 1.005 ceiled). Built from ticks and lots, no floats.
+ */
+export async function marketCloseTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, side: Side, lots: number, top: { bidTicks: number; askTicks: number }): Promise<TxRequest> {
+  const limit = side === "sell" ? Math.floor((top.bidTicks * (10_000 - CLOSE_SLIPPAGE_BPS)) / 10_000) : Math.ceil((top.askTicks * (10_000 + CLOSE_SLIPPAGE_BPS)) / 10_000);
+  const params = {
+    side: side === "buy" ? { bid: {} as Empty } : { ask: {} as Empty },
+    numBaseLots: new BN(lots),
+    matchLimit: null,
+    clientOrderId: new BN(0),
+    lastValidSlot: null,
+    reduceOnly: true,
+    cancelExisting: false,
+    priceInTicks: new BN(Math.max(1, limit)),
+    numQuoteLots: null,
+    minBaseLotsToFill: new BN(lots),
+    minQuoteLotsToFill: new BN(0),
+    selfTradeBehavior: { abort: {} as Empty },
+  };
+  return { label: "close", ixs: [await phoenixOrderIx(ix, ex, new PublicKey(market.marketPubkey), { kind: "market" as const, params })] };
 }
 
 /** Cancels every order the vault has on the market (why the vault/market can't be shared with delta-neutral). */

@@ -12,7 +12,7 @@ import { type Config, ConfigError, loadConfig } from "./config.js";
 import { Meter, type Purpose } from "./meter.js";
 
 /** How a sent transaction is metered: cancels apart from order placements. */
-export const purposeOf = (label: string): Purpose => (label === "cancel" ? "cancel" : "place-order");
+export const purposeOf = (label: string): Purpose => (label === "cancel" ? "cancel" : label === "close" ? "close" : "place-order");
 
 /** Everything the service works with, built once at startup. Every Triton HTTP call goes through `meter.fetch`. */
 export interface Ctx {
