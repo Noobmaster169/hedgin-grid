@@ -1,5 +1,5 @@
 // What the chart draws for a grid: price lines and fill markers. Pure.
-import { type GridStateJson, tickUsd } from "./api";
+import { type GridStateJson, tickUsd } from "./api.js";
 
 export interface PriceLine { price: number; color: string; style: "dashed" | "dotted" | "solid"; title: string; width?: number }
 export interface Marker { time: number; position: "belowBar" | "aboveBar"; shape: "arrowUp" | "arrowDown"; color: string; text: string }

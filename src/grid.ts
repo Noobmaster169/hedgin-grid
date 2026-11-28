@@ -178,7 +178,7 @@ export function reconcile(s0: GridState, book: OurOrder[], positionLots: number)
   const seen = stray ? null : assignLevels(s, prev, book);
   if (!seen) {
     const o = stray ?? book[0]!;
-    return halt(s0, `unexpected ${o.side} order at ${o.priceTicks} ticks on the book`, "order");
+    return halt(s0, `unexpected ${o.side} order at $${+(o.priceTicks * usdPerTick(s0.market)).toFixed(6)} on the book`, "order");
   }
   s.resting = {};
   const actions: Action[] = [];

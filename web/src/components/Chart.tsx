@@ -159,7 +159,7 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
     for (const l of drawn.current) s.removePriceLine(l);
     s.applyOptions({});
     drawn.current = lines.map((l) =>
-      s.createPriceLine({ price: l.price, color: l.color, lineWidth: (l.width ?? 1) as 1 | 2, lineStyle: STYLE[l.style], axisLabelVisible: !!l.title || l.style !== "dotted", title: l.title }),
+      s.createPriceLine({ price: l.price, color: l.color, lineWidth: (l.width ?? 1) as 1 | 2, lineStyle: STYLE[l.style], axisLabelVisible: !!l.title, title: l.title }),
     );
   }, [lines]);
 

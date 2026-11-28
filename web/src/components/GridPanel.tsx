@@ -32,7 +32,7 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
           </button>
         </div>
       )}
-      <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} disabled={g?.status === "halted"} />
+      {g?.status !== "halted" && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} disabled={false} />}
       {positionRow}
     </div>
   );

@@ -59,16 +59,35 @@ The vault must already have Phoenix collateral, and its delegate needs the Phoen
 ## Run
 
 ```
-npm start                      # http://127.0.0.1:8787  (from your computer: ssh -L 8787:localhost:8787 <host>)
+npm run build && npm start     # http://127.0.0.1:<port> (config.json "port", default 8787)
+                               # from your computer: ssh -L <port>:localhost:<port> <host>
 ```
 
-- `/`: start and stop the grid. It shows the levels, round trips and spread earned, the activity log, and the halt reason when there is one.
-- `/rpc.html`: every Triton call and byte, broken down by method and by purpose (stream, book check, position,
-  orders, startup). It has 1h/24h/7d/30d ranges, an estimated cost and a 30-day projection. The history is kept in
-  `data/rpc-usage.jsonl`, so it survives restarts.
+**The terminal.** The main view has a slim header (market, live price, 24h change, funding, grid status,
+RPC cost), the chart, one grid panel and a one-line fills strip. Everything else opens in a modal.
 
-The grid's state is saved to `data/grid.json` after every change. A restarted process picks the grid up,
-checks it against the chain and carries on.
+- **Chart:** mark-price candles from Phoenix (5m–1D). While you set up, drag the two blue lines to set the
+  range; the levels preview between them. While a grid runs, its resting orders show as green and red
+  dashed lines, and each fill shows as ▲ or ▼.
+- **Grid panel:** the setup form with live estimates (profit per round trip, return, margin; **i** explains
+  them). While a grid runs: range, round trips, spread earned, position, **Grid levels** and **Stop grid**.
+- **Stop grid** works the CEX way: cancel every order, then either **close the grid's position at market**
+  (reduce-only, at most 0.5 % through the book) or **keep it open**. A position you held before the grid is
+  not touched.
+- **Halted:** a red banner and **Details and clear**, which gives the same choice. After a halt caused by the
+  position changing outside the grid, closing closes the whole position.
+- **A kept position** shows as "Open position ›". Its modal shows size, entry, P&L and liquidation price from
+  Phoenix, and **Close position** flattens it, which is disabled while a grid runs on that market.
+- **RPC cost** in the header opens the RPC usage view: every Triton call and byte by purpose and by method,
+  for 1h/24h/7d/30d, with an estimated cost and a 30-day projection.
+- **Deep links:** `#rpc`, `#fills`, `#levels`, `#position`, `#setup` and `#market` open those modals.
+
+Charts, prices and the position view come from Phoenix's public API in your browser, so they cost no Triton.
+The grid's state is saved to `data/grid.json` after every change, and a restarted process picks the grid up.
+
+**UI work:** `npm run dev:web` runs Vite with hot reload and proxies `/api` to the bot (`BOT_URL`, default
+`http://127.0.0.1:8788`). `npx tsx scripts/dev-server.ts` serves the built terminal on port 8799 over a fake
+exchange seeded from the real SOL market, with no chain and no keys. `POST /api/dev/halt` forces a halt there.
 
 ## First live run (checklist)
 
@@ -81,5 +100,4 @@ checks it against the chain and carries on.
 ## Development
 
 `npm test`, `npm run typecheck`, `npm run build`.
-- `scripts/dev-server.ts` (`npx tsx scripts/dev-server.ts`) serves both pages over a fake in-memory exchange, with no chain and no credentials.
 - `scripts/spike-*.ts` are the throwaway scripts that proved the Phoenix event format (see the spec's "Spike findings").

@@ -161,7 +161,7 @@ describe("reconcile", () => {
   it("reconcile halts on an unexpected order", () => {
     const g = grid();
     const r = reconcile(g, [...bookOf(g, [15]), { side: "buy", priceTicks: T(105), remainingLots: SIZE }], 0);
-    expect(r.actions[0]).toMatchObject({ kind: "halt" });
+    expect(r.actions[0]).toMatchObject({ kind: "halt", reason: "unexpected buy order at $105 on the book" });
   });
 
   it("reconcile halts when all our orders vanish with position unchanged", () => {
