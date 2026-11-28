@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { change24h, type MarketStats } from "../hooks/useMarketStats";
+import { useRecentVolume } from "../hooks/useRecentVolume";
 import type { GridStateJson, Market } from "../lib/api";
 import { pct, price, usd } from "../lib/format";
 import { fundingCountdown, fundingOver, openInterestUsd } from "../lib/perps";
@@ -29,6 +30,7 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, on
   const tone = ch === null ? "" : ch >= 0 ? "text-up" : "text-down";
   const fTone = stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : "";
   const diff = stats && ch !== null ? stats.mark - stats.prevDayMark : null;
+  const recent = useRecentVolume(symbol);
   return (
     <header className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-border bg-surface px-4 py-2">
       <button
@@ -57,6 +59,8 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, on
         <Metric label="24h change">
           <span className={tone}>{diff === null ? "--" : `${diff >= 0 ? "+" : "−"}${price(Math.abs(diff), decimals)} (${pct(ch)})`}</span>
         </Metric>
+        <Metric label="1h volume" title="USD traded in the last 60 minutes (rolling, from 5-minute candles)">{usd(recent.v1h, { compact: true })}</Metric>
+        <Metric label="4h volume" title="USD traded in the last 4 hours (rolling, from 5-minute candles)">{usd(recent.v4h, { compact: true })}</Metric>
         <Metric label="24h volume">{usd(stats?.dayVolumeUsd, { compact: true })}</Metric>
         <Metric label="Open interest">{usd(openInterestUsd(stats), { compact: true })}</Metric>
         <Metric label="Funding 1h" title="Positive: longs pay shorts. Paid every hour.">
