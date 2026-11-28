@@ -24,6 +24,8 @@ const TIMEFRAMES: { tf: Timeframe; label: string }[] = [
 ];
 const STYLE = { solid: LineStyle.Solid, dotted: LineStyle.Dotted, dashed: LineStyle.Dashed } as const;
 const HIT_PX = 6;
+/** Fetch the next older page once the view's left edge is this many bars from the oldest loaded bar. */
+const LOAD_OLDER_WITHIN = 80;
 // every pan option on: lightweight-charts keeps any it isn't told about at their last value
 const SCROLL_ON = { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false } as const;
 
@@ -56,7 +58,9 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   // true once the user has dragged the chart off auto-fit; "Reset view" or a double-click brings it back
   const [free, setFree] = useState(false);
   const shown = useRef<readonly { time: number; open: number; high: number; low: number; close: number; volume?: number }[]>([]);
-  const { candles, loading, error } = useCandles(symbol, tf);
+  const { candles, loading, error, exhausted, loadOlder } = useCandles(symbol, tf);
+  const loadOlderRef = useRef(loadOlder);
+  loadOlderRef.current = loadOlder;
 
   useEffect(() => {
     const c = createChart(el.current!, {
@@ -64,7 +68,9 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
       layout: { background: { type: ColorType.Solid, color: "transparent" }, textColor: COLORS.text, fontSize: 11, attributionLogo: false, fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif" },
       grid: { vertLines: { color: "rgba(43,49,57,0.5)" }, horzLines: { color: "rgba(43,49,57,0.5)" } },
       rightPriceScale: { borderColor: "#2b3139" },
-      timeScale: { borderColor: "#2b3139", timeVisible: true, secondsVisible: false, lockVisibleTimeRangeOnResize: true },
+      // minBarSpacing: a zoom-out floor (~500 bars across); below it the view gets wider than the loaded history,
+      // spills past the newest bar and can no longer be dragged
+      timeScale: { borderColor: "#2b3139", timeVisible: true, secondsVisible: false, lockVisibleTimeRangeOnResize: true, minBarSpacing: 2 },
       crosshair: { horzLine: { labelBackgroundColor: "#2b3139" }, vertLine: { labelBackgroundColor: "#2b3139" } },
       handleScroll: SCROLL_ON,
       handleScale: true,
@@ -86,6 +92,10 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
     c.priceScale("").applyOptions({ scaleMargins: { top: 0.9, bottom: 0 } });
     markerApi.current = createSeriesMarkers(series.current, []);
     chart.current = c;
+    // scrolling or zooming toward the oldest loaded bar pulls in the next older page
+    c.timeScale().subscribeVisibleLogicalRangeChange((r) => {
+      if (r && r.from < LOAD_OLDER_WITHIN) loadOlderRef.current();
+    });
     framedFor.current = "";
 
     // dragging the setup bounds: grab within a few px of a bound line, move it along the price axis
@@ -183,16 +193,20 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
       series.current.update(bar(last));
       volume.current.update(vol(last));
     } else if (change === "set") {
+      // an older page going in front needs no view shift: lightweight-charts keeps the view anchored to the
+      // latest bar, so shifting by the prepended count would push it that many bars past the end
       series.current.setData(candles.map(bar));
       volume.current.setData(candles.map(vol));
     }
     shown.current = candles;
+    // once the oldest bar Phoenix has is loaded, stop the chart from scrolling into empty space before it
+    chart.current?.timeScale().applyOptions({ fixLeftEdge: exhausted });
     const frame = `${symbol}:${tf}`;
     if (candles.length && framedFor.current !== frame) {
       framedFor.current = frame;
       chart.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, candles.length - 150), to: candles.length + 8 });
     }
-  }, [candles, symbol, tf]);
+  }, [candles, symbol, tf, exhausted]);
 
   useEffect(() => {
     const s = series.current;
