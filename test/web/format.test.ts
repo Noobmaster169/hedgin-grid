@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-// @ts-expect-error plain JS module shared with the pages
-import { amount, bytes, price, usd } from "../web/fmt.js";
+import { amount, bytes, price, usd } from "../../web/src/lib/format.js";
 
 describe("page number formatting", () => {
   it("missing values, zero and negative zero", () => {

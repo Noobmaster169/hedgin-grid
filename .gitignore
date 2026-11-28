@@ -7,3 +7,4 @@ data/
 config.json
 *.keypair.json
 .superpowers/
+web/dist/

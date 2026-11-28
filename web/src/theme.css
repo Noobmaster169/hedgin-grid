@@ -1,0 +1,44 @@
+@import "tailwindcss";
+@import "@fontsource/geist-sans/400.css";
+@import "@fontsource/geist-sans/500.css";
+@import "@fontsource/geist-sans/600.css";
+@import "@fontsource/geist-mono/400.css";
+@import "@fontsource/geist-mono/500.css";
+
+/* hedge_vault_app's dark palette (src/app/globals.css) */
+@theme {
+  --color-background: #080c14;
+  --color-surface: #0f151f;
+  --color-raised: #141b27;
+  --color-border: rgba(255, 255, 255, 0.1);
+  --color-foreground: #ffffff;
+  --color-muted: rgba(255, 255, 255, 0.55);
+  --color-faint: rgba(255, 255, 255, 0.35);
+  --color-accent: #38bdf8;
+  --color-accent-foreground: #051c2e;
+  --color-accent-soft: rgba(56, 189, 248, 0.1);
+  --color-secondary: #1c1f27;
+  --color-secondary-hover: #282c33;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+  --color-danger-soft: rgba(248, 113, 113, 0.1);
+  --color-up: #34d399;
+  --color-up-soft: rgba(52, 211, 153, 0.1);
+  --color-down: #f87171;
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, Menlo, monospace;
+}
+
+html { color-scheme: dark; }
+body {
+  margin: 0;
+  background: var(--color-background);
+  color: var(--color-foreground);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-feature-settings: "tnum";
+  -webkit-font-smoothing: antialiased;
+}
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 1px; }
+input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }
