@@ -43,6 +43,15 @@ export function markersForFills(g: GridStateJson): Marker[] {
     }));
 }
 
+/**
+ * One drag step on a bound. Dragging past the other bound swaps roles, so the bound left behind stays
+ * where it was and the pointer keeps moving the one it holds.
+ */
+export function dragTo(s: { lower: number; upper: number; dragging: "lower" | "upper" }, p: number): { lower: number; upper: number; dragging: "lower" | "upper" } {
+  const other = s.dragging === "lower" ? s.upper : s.lower;
+  return p <= other ? { lower: p, upper: other, dragging: "lower" } : { lower: other, upper: p, dragging: "upper" };
+}
+
 /** A range whose bounds may have been dragged past each other. */
 export const normalizeRange = (a: number, b: number) => ({ lower: Math.min(a, b), upper: Math.max(a, b) });
 

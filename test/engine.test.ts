@@ -404,5 +404,16 @@ describe("Engine", () => {
     expect(x.closes).toEqual(["SOL buy 30"]);
     expect(r).toMatchObject({ side: "buy", lots: 30 });
   });
+
+  it("a close that may still land says so", async () => {
+    const { x, deps } = fakeExchange();
+    deps.closeMarket = async () => ({ ok: false, error: "could not read the status", mayLand: true });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const r = await e.stop({ close: true });
+    expect(r.closed).toEqual({ error: "could not read the status", mayLand: true });
+    expect(x.logs.at(-1)).toMatch(/may still land/);
+  });
 });
 

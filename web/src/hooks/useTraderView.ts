@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { phoenixGet } from "../lib/phoenix-live";
+import { phoenixGet } from "../lib/phoenix-live.js";
+import { viewForSymbol } from "./traderViewState.js";
 
 interface Amount { ui: string }
 interface RawPosition { symbol: string; positionSize: Amount; entryPrice: Amount; unrealizedPnl: Amount; positionValue: Amount; liquidationPrice: Amount | null; accumulatedFunding: Amount }
@@ -11,7 +12,7 @@ const num = (a: Amount | null | undefined) => (a ? Number(a.ui) : Number.NaN);
 
 /** Phoenix's view of the vault's trader for one market (display only; the bot's truth is its on-chain read). */
 export function useTraderView(trader: string | undefined, symbol: string, everyMs = 10_000): TraderView | null {
-  const [view, setView] = useState<TraderView | null>(null);
+  const [view, setView] = useState<(TraderView & { symbol: string }) | null>(null);
   useEffect(() => {
     if (!trader) return;
     let gone = false;
@@ -22,6 +23,7 @@ export function useTraderView(trader: string | undefined, symbol: string, everyM
           const p = t.positions?.find((x) => x.symbol === symbol);
           const liq = p ? num(p.liquidationPrice) : Number.NaN;
           setView({
+            symbol,
             collateral: t.collateralBalance ? num(t.collateralBalance) : null,
             equity: t.portfolioValue ? num(t.portfolioValue) : null,
             position: p && num(p.positionSize) !== 0 ? { size: num(p.positionSize), entry: num(p.entryPrice), pnl: num(p.unrealizedPnl), value: num(p.positionValue), liq: liq > 0 ? liq : null, funding: num(p.accumulatedFunding) } : null,
@@ -37,5 +39,5 @@ export function useTraderView(trader: string | undefined, symbol: string, everyM
       clearInterval(t);
     };
   }, [trader, symbol, everyMs]);
-  return view;
+  return viewForSymbol(view, symbol);
 }

@@ -32,7 +32,7 @@ export interface BotState {
   bookCheckSeconds: number;
 }
 export interface Market { symbol: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; maxLeverage: number }
-export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string };
+export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string; mayLand?: boolean };
 export interface UsageRow { key: string; calls: number; bytes: number; costUsd: number }
 export interface UsageReport {
   since: number;

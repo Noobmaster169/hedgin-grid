@@ -1,3 +1,4 @@
+import { closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./copied/types.js";
 import { type Action, type Side, type Fill, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, initialActions, reconcile, usdPerTick } from "./grid.js";
 
@@ -13,7 +14,8 @@ export interface EngineDeps {
   /** Cancels every order on the market; resolves with the slot the cancel confirmed in. */
   cancelAll(symbol: string): Promise<number>;
   /** One reduce-only, fill-or-kill market order (capped 50 bps through the top of book). */
-  closeMarket(symbol: string, side: Side, lots: number): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string }>;
+  /** `mayLand`: sent, but its status could not be read; it may still land. */
+  closeMarket(symbol: string, side: Side, lots: number): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string; mayLand?: boolean }>;
   /** Our orders, read from a node at `minSlot` or later; `slot` is the slot it was read at. */
   readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
@@ -25,7 +27,7 @@ export interface EngineDeps {
 }
 
 export type EngineFill = Fill & { slot: number };
-export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string };
+export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string; mayLand?: boolean };
 const KEEP_LOG = 200;
 const KEEP_FILLS = 500;
 const RECHECK_MS = 2_000;
@@ -180,13 +182,15 @@ export class Engine {
   private async close(symbol: string, base: number | null): Promise<CloseResult> {
     try {
       const pos = (await this.deps.readPosition(symbol, this.txSlot)).positionLots;
-      const part = base === null ? pos : pos - base;
-      if (part === 0) return { nothing: "nothing to close" };
-      if (base !== null && Math.sign(part) !== Math.sign(pos)) return { nothing: "the grid's part offsets your other position; nothing to close" };
-      const side: Side = part > 0 ? "sell" : "buy";
-      const lots = Math.min(Math.abs(part), Math.abs(pos));
+      const plan = closePlan(pos, base);
+      if ("nothing" in plan) return plan;
+      const { side, lots } = plan;
       const r = await this.deps.closeMarket(symbol, side, lots);
       if (!r.ok) {
+        if (r.mayLand) {
+          this.log(`close sent but unconfirmed: ${r.error}. It may still land: check the position before retrying.`);
+          return { error: r.error, mayLand: true };
+        }
         this.log(`close failed: ${r.error}. The position is unchanged.`);
         return { error: r.error };
       }

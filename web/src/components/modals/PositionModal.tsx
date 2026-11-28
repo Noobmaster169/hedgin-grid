@@ -6,7 +6,7 @@ import { Dialog } from "../Dialog";
 import { closeOutcome } from "./CloseChoice";
 
 /** The vault's position on a market, with a CEX-style whole-position close (not while a grid runs there). */
-export function PositionModal({ open, onClose, symbol, view, gridRunning, decimals, mark, onDone }: { open: boolean; onClose(): void; symbol: string; view: TraderView | null; gridRunning: boolean; decimals: number; mark: number | undefined; onDone(): void }) {
+export function PositionModal({ open, onClose, symbol, view, gridRunning, decimals, baseLotsDecimals, mark, onDone }: { open: boolean; onClose(): void; symbol: string; view: TraderView | null; gridRunning: boolean; decimals: number; baseLotsDecimals: number; mark: number | undefined; onDone(): void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ closed?: CloseResult; error?: string } | null>(null);
@@ -28,7 +28,7 @@ export function PositionModal({ open, onClose, symbol, view, gridRunning, decima
       setConfirming(false);
     }
   };
-  const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed);
+  const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed, { baseLotsDecimals }, symbol);
   const rows: [string, string, string?][] = p
     ? [
         ["Size", `${amount(p.size, mark, { signed: true })} ${symbol}`, p.size > 0 ? "text-up" : "text-down"],

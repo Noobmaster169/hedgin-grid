@@ -13,7 +13,7 @@ import {
 } from "lightweight-charts";
 import { useEffect, useRef, useState } from "react";
 import { type Timeframe, useCandles } from "../hooks/useCandles";
-import { COLORS, type Marker, type PriceLine, normalizeRange } from "../lib/gridLines";
+import { COLORS, type Marker, type PriceLine, dragTo } from "../lib/gridLines.js";
 
 const TIMEFRAMES: { tf: Timeframe; label: string }[] = [
   { tf: "5m", label: "5m" },
@@ -113,7 +113,8 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
       }
       const p = priceAt(e);
       if (p === null || !(p > 0)) return;
-      const r = normalizeRange(dragging === "lower" ? p : h.lower, dragging === "upper" ? p : h.upper);
+      const r = dragTo({ lower: h.lower, upper: h.upper, dragging }, p);
+      dragging = r.dragging;
       h.onChange(r.lower, r.upper);
     };
     const up = () => {

@@ -1,19 +1,22 @@
 import { useState } from "react";
-import { type BotState, type CloseResult, api, lotsToBase } from "../../lib/api";
+import { closePlan } from "../../../../src/closePlan.js";
+import type { TraderView } from "../../hooks/useTraderView";
+import { type BotState, type CloseResult, api } from "../../lib/api";
 import { Dialog } from "../Dialog";
 import { CloseChoice, closeOutcome } from "./CloseChoice";
 
 /** Stop (or clear a halted grid) with the CEX choice. `halted` changes the wording, and closes the whole position after an outside change. */
-export function StopModal({ open, onClose, state, mark, onDone, halted = false }: { open: boolean; onClose(): void; state: BotState; mark: number | undefined; onDone(): void; halted?: boolean }) {
+export function StopModal({ open, onClose, state, mark, onDone, traderView, halted = false }: { open: boolean; onClose(): void; state: BotState; mark: number | undefined; onDone(): void; traderView: TraderView | null; halted?: boolean }) {
   const g = state.grid!;
   const [close, setClose] = useState(true);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ closed?: CloseResult; error?: string } | null>(null);
   const whole = g.haltKind === "position";
-  const pos = state.view.positionLots;
-  const partLots = pos === null ? null : whole ? pos : pos - g.basePositionLots;
-  const partBase = partLots === null ? null : lotsToBase(partLots, g.market);
-  const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed);
+  // a halted grid stops its book checks, so its last read can be old: prefer Phoenix's live view then
+  const live = traderView ? Math.round((traderView.position?.size ?? 0) * 10 ** g.market.baseLotsDecimals) : null;
+  const pos = halted && live !== null ? live : (state.view.positionLots ?? live);
+  const plan = pos === null ? null : closePlan(pos, whole ? null : g.basePositionLots);
+  const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed, g.market, g.config.symbol);
   const finish = () => {
     setResult(null);
     setBusy(false);
@@ -25,6 +28,7 @@ export function StopModal({ open, onClose, state, mark, onDone, halted = false }
       const r = await api.stop(close);
       onDone();
       if (r.closed) setResult({ closed: r.closed });
+      else if (close) setResult({ error: "The grid was already stopped, so nothing was closed." });
       else finish();
     } catch (e) {
       setResult({ error: e instanceof Error ? e.message : String(e) });
@@ -43,8 +47,8 @@ export function StopModal({ open, onClose, state, mark, onDone, halted = false }
       <p className="mb-3 text-[12px] text-muted">Every order on {g.config.symbol} is cancelled first. Then:</p>
       {!result ? (
         <>
-          <CloseChoice close={close} setClose={setClose} partBase={partBase} mark={mark} symbol={g.config.symbol} whole={whole} />
-          {whole && <p className="mt-2 text-[12px] text-warning">The position changed outside the grid, so the grid's own part can't be told apart: closing closes all of it.</p>}
+          <CloseChoice close={close} setClose={setClose} plan={plan} market={g.market} mark={mark} symbol={g.config.symbol} whole={whole} />
+          {whole && <p className="mt-2 text-[12px] text-warning">The position changed outside the grid, so the grid's own part can't be told apart: closing closes all of it, including any position you held before the grid.</p>}
           <div className="mt-4 flex justify-end gap-2">
             <button type="button" onClick={finish} className="rounded-lg bg-secondary px-4 py-2 hover:bg-secondary-hover">
               Cancel

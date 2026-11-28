@@ -52,3 +52,16 @@ describe("grid lines", () => {
     expect(defaultRange(100)).toEqual({ lower: 98, upper: 102 });
   });
 });
+
+describe("dragging a bound", () => {
+  it("dragging lower past upper swaps roles and keeps the other bound", async () => {
+    const { dragTo } = await import("../../web/src/lib/gridLines.js");
+    let s = { lower: 100, upper: 110, dragging: "lower" as "lower" | "upper" };
+    s = dragTo(s, 112);
+    expect(s).toEqual({ lower: 110, upper: 112, dragging: "upper" });
+    s = dragTo(s, 113);
+    expect(s).toEqual({ lower: 110, upper: 113, dragging: "upper" });
+    s = dragTo(s, 105);
+    expect(s).toEqual({ lower: 105, upper: 110, dragging: "lower" });
+  });
+});

@@ -1,8 +1,12 @@
 import { type ReactNode, useEffect, useRef } from "react";
 
+// callers pass a fresh onClose on every render; the effect must not re-run (and steal focus) for that
+
 /** One modal for every detail view: Esc and a backdrop click close it, focus stays inside while open. */
 export function Dialog({ open, onClose, title, children, wide = false }: { open: boolean; onClose(): void; title: string; children: ReactNode; wide?: boolean }) {
   const box = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
   useEffect(() => {
     if (!open) return;
     const before = document.activeElement as HTMLElement | null;
@@ -10,7 +14,7 @@ export function Dialog({ open, onClose, title, children, wide = false }: { open:
     // an [autofocus] field (the market search) gets focus; otherwise the dialog itself, not its × button
     (box.current?.querySelector<HTMLElement>("[autofocus]") ?? box.current)?.focus();
     const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") closeRef.current();
       if (e.key !== "Tab") return;
       const f = focusables();
       if (!f.length) return;
@@ -29,7 +33,7 @@ export function Dialog({ open, onClose, title, children, wide = false }: { open:
       document.removeEventListener("keydown", key);
       before?.focus();
     };
-  }, [open, onClose]);
+  }, [open]);
   if (!open) return null;
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 p-4 pt-[10vh] backdrop-blur-[2px]" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>

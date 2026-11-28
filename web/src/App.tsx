@@ -117,10 +117,10 @@ export default function App() {
 
       <MarketPicker open={modal === "market"} onClose={() => setModal(null)} markets={markets} stats={stats} onPick={pick} />
       <SetupModal open={modal === "setup"} onClose={() => setModal(null)} e={est && !("error" in est) ? est : null} form={form} makerFee={market?.makerFee ?? 0} maxLeverage={market?.maxLeverage ?? 1} mark={mark} decimals={decimals} symbol={symbol} />
-      {state && grid && (modal === "stop" || modal === "halt") && <StopModal open onClose={() => setModal(null)} state={state} mark={mark} onDone={refresh} halted={modal === "halt"} />}
+      {state && grid && (modal === "stop" || modal === "halt") && <StopModal open onClose={() => setModal(null)} state={state} mark={mark} onDone={refresh} traderView={traderView} halted={modal === "halt"} />}
       {grid && <LevelsModal open={modal === "levels"} onClose={() => setModal(null)} grid={grid} decimals={decimals} mark={mark} />}
       <FillsModal open={modal === "fills"} onClose={() => setModal(null)} state={state} decimals={decimals} />
-      <PositionModal open={modal === "position"} onClose={() => setModal(null)} symbol={symbol} view={traderView} gridRunning={running} decimals={decimals} mark={mark} onDone={refresh} />
+      <PositionModal open={modal === "position"} onClose={() => setModal(null)} symbol={symbol} view={traderView} gridRunning={running} decimals={decimals} baseLotsDecimals={market?.baseLotsDecimals ?? 0} mark={mark} onDone={refresh} />
       <RpcModal open={modal === "rpc"} onClose={() => setModal(null)} />
     </div>
   );

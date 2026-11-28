@@ -63,7 +63,8 @@ async function main() {
     closeMarket: async (s, side, lots) => {
       const top = await meter.withPurpose("close", () => readTop(conn, book(s)));
       const out = await ctx.send(await marketCloseTx(await ctx.ix(), ex, marketOf(s), side, lots, top));
-      return out.kind === "confirmed" ? { ok: true, signature: out.signature, slot: out.slot } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
+      if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
+      return out.kind === "failed" ? { ok: false, error: out.error, mayLand: out.mayLand === true } : { ok: false, error: "simulated only (dry run): nothing was sent" };
     },
     readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
     readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),
@@ -137,7 +138,7 @@ async function main() {
       return file.startsWith(WEB) && existsSync(file) ? { type: TYPES[extname(file)] ?? "application/octet-stream", body: readFileSync(file) } : null;
     },
   });
-  server.listen(config.port, "127.0.0.1", () => console.log(`perps-grid on http://127.0.0.1:${config.port} (RPC usage: /rpc.html)`));
+  server.listen(config.port, "127.0.0.1", () => console.log(`perps-grid on http://127.0.0.1:${config.port} (RPC usage: /#rpc)`));
 
   const shutdown = () => {
     flush(true);
