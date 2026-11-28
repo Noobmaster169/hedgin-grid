@@ -5,26 +5,28 @@
 @import "@fontsource/geist-mono/400.css";
 @import "@fontsource/geist-mono/500.css";
 
-/* hedge_vault_app's dark palette (src/app/globals.css) */
+/* CEX-terminal palette: neutral near-black surfaces, green/red sides, yellow focus */
 @theme {
-  --color-background: #080c14;
-  --color-surface: #0f151f;
-  --color-raised: #141b27;
-  --color-border: rgba(255, 255, 255, 0.1);
-  --color-foreground: #ffffff;
-  --color-muted: rgba(255, 255, 255, 0.55);
-  --color-faint: rgba(255, 255, 255, 0.35);
-  --color-accent: #38bdf8;
-  --color-accent-foreground: #051c2e;
-  --color-accent-soft: rgba(56, 189, 248, 0.1);
-  --color-secondary: #1c1f27;
-  --color-secondary-hover: #282c33;
-  --color-warning: #fbbf24;
-  --color-danger: #f87171;
-  --color-danger-soft: rgba(248, 113, 113, 0.1);
-  --color-up: #34d399;
-  --color-up-soft: rgba(52, 211, 153, 0.1);
-  --color-down: #f87171;
+  --color-background: #0b0e11;
+  --color-surface: #181a20;
+  --color-raised: #1e2329;
+  --color-input: #1e2329;
+  --color-border: #2b3139;
+  --color-foreground: #eaecef;
+  --color-muted: #848e9c;
+  --color-faint: #5e6673;
+  --color-accent: #f0b90b;
+  --color-accent-foreground: #181a20;
+  --color-accent-soft: rgba(240, 185, 11, 0.1);
+  --color-secondary: #2b3139;
+  --color-secondary-hover: #363c45;
+  --color-warning: #f0b90b;
+  --color-danger: #f6465d;
+  --color-danger-soft: rgba(246, 70, 93, 0.1);
+  --color-up: #2ebd85;
+  --color-up-hover: #34d19a;
+  --color-up-soft: rgba(46, 189, 133, 0.1);
+  --color-down: #f6465d;
   --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono", ui-monospace, Menlo, monospace;
 }
@@ -39,6 +41,6 @@ body {
   font-feature-settings: "tnum";
   -webkit-font-smoothing: antialiased;
 }
-.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.num { font-variant-numeric: tabular-nums; }
 :focus-visible:not([role="dialog"]) { outline: 2px solid var(--color-accent); outline-offset: 1px; }
 input[type="number"]::-webkit-inner-spin-button { -webkit-appearance: none; }

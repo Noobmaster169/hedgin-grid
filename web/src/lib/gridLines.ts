@@ -4,28 +4,40 @@ import { type GridStateJson, tickUsd } from "./api.js";
 export interface PriceLine { price: number; color: string; style: "dashed" | "dotted" | "solid"; title: string; width?: number }
 export interface Marker { time: number; position: "belowBar" | "aboveBar"; shape: "arrowUp" | "arrowDown"; color: string; text: string }
 
-export const COLORS = { up: "#34d399", down: "#f87171", muted: "rgba(255,255,255,0.28)", faint: "rgba(56,189,248,0.35)", accent: "#38bdf8" };
+export const COLORS = { up: "#2ebd85", down: "#f6465d", muted: "rgba(132,142,156,0.55)", text: "#848e9c" };
 
 const clean = (x: number) => Number(x.toPrecision(12));
+// past this many lines, only the bounds get an axis label, or the price axis turns into a wall of tags
+const LABEL_ALL_UP_TO = 20;
+const label = (k: number, last: number, side: "Buy" | "Sell" | "") => (k === 0 ? "Lower Price" : k === last ? "Upper Price" : last <= LABEL_ALL_UP_TO ? side : "");
 
-/** One line per level: resting buys green dashed, sells red dashed, the empty level a faint dotted line. */
+/** One line per level, CEX style: resting buys green, sells red, the empty level grey; bounds named Upper/Lower Price. */
 export function linesForGrid(g: GridStateJson): PriceLine[] {
   const t = tickUsd(g.market);
   const last = g.levelTicks.length - 1;
   return g.levelTicks.map((ticks, k) => {
     const r = g.resting[String(k)];
-    const title = k === 0 ? "lower" : k === last ? "upper" : "";
-    if (k === g.e || !r) return { price: clean(ticks * t), color: COLORS.muted, style: "dotted", title };
-    return { price: clean(r.priceTicks * t), color: r.side === "buy" ? COLORS.up : COLORS.down, style: "dashed", title };
+    const edge = k === 0 || k === last;
+    if (k === g.e || !r) return { price: clean(ticks * t), color: COLORS.muted, style: "dotted", title: edge ? label(k, last, "") : "" };
+    const buy = r.side === "buy";
+    return { price: clean(r.priceTicks * t), color: buy ? COLORS.up : COLORS.down, style: "dashed", title: label(k, last, buy ? "Buy" : "Sell"), width: edge ? 2 : 1 };
   });
 }
 
-/** While setting up: solid accent bounds, faint dotted levels between. */
-export function previewLines(lower: number, upper: number, levels: number): PriceLine[] {
+/**
+ * While setting up: what the grid would place. Levels above the mark sell (red), below buy (green), the one
+ * nearest the mark stays empty (grey). The bounds are solid so they read as the draggable handles.
+ */
+export function previewLines(lower: number, upper: number, levels: number, mark?: number): PriceLine[] {
   const n = Math.max(1, Math.min(60, Math.floor(levels)));
-  return Array.from({ length: n + 1 }, (_, k) => {
+  const prices = Array.from({ length: n + 1 }, (_, k) => clean(lower + (k * (upper - lower)) / n));
+  const empty = mark === undefined ? -1 : prices.reduce((best, p, k) => (Math.abs(p - mark) < Math.abs(prices[best]! - mark) ? k : best), 0);
+  return prices.map((price, k) => {
     const edge = k === 0 || k === n;
-    return { price: clean(lower + (k * (upper - lower)) / n), color: edge ? COLORS.accent : COLORS.faint, style: edge ? "solid" : "dotted", title: k === 0 ? "lower" : k === n ? "upper" : "", width: edge ? 2 : 1 };
+    // the same rule as buildGrid: empty level nearest the mark, buys below it, sells above
+    const side = empty < 0 || k === empty ? "" : k < empty ? "Buy" : "Sell";
+    const color = side === "Sell" ? COLORS.down : side === "Buy" ? COLORS.up : edge ? (k === n ? COLORS.down : COLORS.up) : COLORS.muted;
+    return { price, color, style: edge ? "solid" : side ? "dashed" : "dotted", title: label(k, n, side), width: edge ? 2 : 1 };
   });
 }
 

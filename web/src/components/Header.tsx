@@ -22,29 +22,35 @@ export function Header({ symbol, stats, decimals, grid, rpcProjected, onPickMark
   const status = grid?.status === "running" ? STATUS.running : grid?.status === "halted" ? STATUS.halted : STATUS.idle;
   const ch = change24h(stats);
   const locked = grid?.status === "running";
+  const tone = ch === null ? "" : ch >= 0 ? "text-up" : "text-down";
   return (
-    <header className="flex flex-wrap items-center gap-x-6 gap-y-1 border-b border-border bg-surface px-4 py-2">
-      <span className="text-[13px] font-semibold tracking-tight text-foreground/90">perps-grid</span>
+    <header className="flex flex-wrap items-center gap-x-8 gap-y-2 border-b border-border bg-surface px-4 py-2.5">
       <button
         type="button"
         onClick={onPickMarket}
         disabled={locked}
         title={locked ? "The market is fixed while a grid runs" : "Change market"}
-        className="flex items-center gap-1.5 rounded-lg bg-secondary px-2.5 py-1 font-semibold hover:bg-secondary-hover disabled:cursor-default disabled:hover:bg-secondary"
+        className="flex items-center gap-2 text-[20px] font-semibold tracking-tight disabled:cursor-default"
       >
-        {symbol}-PERP {!locked && <span className="text-muted">▾</span>}
+        {symbol}USD
+        <span className="rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted">Perp</span>
+        {!locked && <span className="text-[12px] text-muted">▾</span>}
       </button>
-      <span className="num text-[15px] font-medium">{price(stats?.mark, decimals)}</span>
-      <Stat label="24h" value={pct(ch)} tone={ch === null ? "" : ch >= 0 ? "text-up" : "text-down"} />
-      <Stat label="funding 1h" value={stats ? `${stats.fundingRate.toFixed(4)}%` : "--"} tone={stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : ""} />
-      <Stat label="24h vol" value={usd(stats?.dayVolumeUsd, { compact: true })} />
+      <div className="flex flex-col leading-tight">
+        <span className={`num text-[20px] font-semibold ${tone}`}>{stats ? stats.mark.toFixed(decimals) : "--"}</span>
+        <span className={`num text-[12px] ${tone}`}>{stats && ch !== null ? `${(stats.mark - stats.prevDayMark).toFixed(decimals)} ${pct(ch)}` : "--"}</span>
+      </div>
+      <Stat label="24h Open" value={price(stats?.prevDayMark, decimals)} />
+      <Stat label="Funding (1h)" value={stats ? `${stats.fundingRate.toFixed(4)}%` : "--"} tone={stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : ""} />
+      <Stat label="24h Vol (USD)" value={usd(stats?.dayVolumeUsd, { compact: true })} />
       <div className="ml-auto flex items-center gap-4">
         <button type="button" onClick={grid?.status === "halted" ? onHalt : undefined} className={`flex items-center gap-2 text-[12px] ${status.text} ${grid?.status === "halted" ? "cursor-pointer" : "cursor-default"}`}>
           <span className={`size-2 rounded-full ${status.dot} ${grid?.status === "running" ? "animate-pulse" : ""}`} />
-          {status.label}
+          Grid {status.label}
         </button>
-        <button type="button" onClick={onRpc} className="rounded-lg px-2 py-1 text-[12px] text-muted hover:bg-secondary hover:text-foreground" title="RPC usage">
-          RPC <span className="num text-foreground">{rpcProjected === null ? "--" : usd(rpcProjected)}</span>/mo
+        <button type="button" onClick={onRpc} className="flex flex-col items-end rounded px-2 py-0.5 leading-tight hover:bg-secondary" title="RPC usage">
+          <span className="text-[11px] text-muted">RPC cost</span>
+          <span className="num text-[12px]">{rpcProjected === null ? "--" : usd(rpcProjected)}/mo</span>
         </button>
       </div>
     </header>
@@ -53,9 +59,9 @@ export function Header({ symbol, stats, decimals, grid, rpcProjected, onPickMark
 
 function Stat({ label, value, tone = "" }: { label: string; value: string; tone?: string }) {
   return (
-    <span className="hidden items-baseline gap-1.5 text-[12px] sm:flex">
-      <span className="text-muted">{label}</span>
-      <span className={`num ${tone}`}>{value}</span>
-    </span>
+    <div className="hidden flex-col leading-tight md:flex">
+      <span className="text-[11px] text-muted">{label}</span>
+      <span className={`num mt-0.5 text-[12px] ${tone}`}>{value}</span>
+    </div>
   );
 }

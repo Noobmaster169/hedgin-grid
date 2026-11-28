@@ -55,11 +55,11 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   useEffect(() => {
     const c = createChart(el.current!, {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: "transparent" }, textColor: "rgba(255,255,255,0.55)", fontSize: 11, attributionLogo: false, fontFamily: "Geist Mono, ui-monospace, monospace" },
-      grid: { vertLines: { color: "rgba(255,255,255,0.04)" }, horzLines: { color: "rgba(255,255,255,0.04)" } },
-      rightPriceScale: { borderColor: "rgba(255,255,255,0.1)" },
-      timeScale: { borderColor: "rgba(255,255,255,0.1)", timeVisible: true, secondsVisible: false, lockVisibleTimeRangeOnResize: true },
-      crosshair: { horzLine: { labelBackgroundColor: "#0f151f" }, vertLine: { labelBackgroundColor: "#0f151f" } },
+      layout: { background: { type: ColorType.Solid, color: "transparent" }, textColor: COLORS.text, fontSize: 11, attributionLogo: false, fontFamily: "Geist, ui-sans-serif, system-ui, sans-serif" },
+      grid: { vertLines: { color: "rgba(43,49,57,0.5)" }, horzLines: { color: "rgba(43,49,57,0.5)" } },
+      rightPriceScale: { borderColor: "#2b3139" },
+      timeScale: { borderColor: "#2b3139", timeVisible: true, secondsVisible: false, lockVisibleTimeRangeOnResize: true },
+      crosshair: { horzLine: { labelBackgroundColor: "#2b3139" }, vertLine: { labelBackgroundColor: "#2b3139" } },
       handleScroll: { vertTouchDrag: false },
     });
     series.current = c.addSeries(CandlestickSeries, {
@@ -76,7 +76,7 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
       },
     });
     volume.current = c.addSeries(HistogramSeries, { priceScaleId: "", priceFormat: { type: "volume" }, color: "rgba(255,255,255,0.12)", lastValueVisible: false, priceLineVisible: false });
-    c.priceScale("").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+    c.priceScale("").applyOptions({ scaleMargins: { top: 0.9, bottom: 0 } });
     markerApi.current = createSeriesMarkers(series.current, []);
     chart.current = c;
     framedFor.current = "";
@@ -146,7 +146,7 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   useEffect(() => {
     if (!series.current || !volume.current) return;
     series.current.setData(candles.map((c) => ({ time: c.time as Time, open: c.open, high: c.high, low: c.low, close: c.close })));
-    volume.current.setData(candles.map((c) => ({ time: c.time as Time, value: c.volume ?? 0, color: c.close >= c.open ? "rgba(52,211,153,0.25)" : "rgba(248,113,113,0.25)" })));
+    volume.current.setData(candles.map((c) => ({ time: c.time as Time, value: c.volume ?? 0, color: c.close >= c.open ? "rgba(46,189,133,0.18)" : "rgba(246,70,93,0.18)" })));
     const frame = `${symbol}:${tf}`;
     if (candles.length && framedFor.current !== frame) {
       framedFor.current = frame;
@@ -179,19 +179,19 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
 
   return (
     <div className="relative flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-1 border-b border-border px-3 py-1.5">
+      <div className="flex items-center gap-1 border-b border-border px-3 py-2">
         {TIMEFRAMES.map((t) => (
           <button
             key={t.tf}
             type="button"
             onClick={() => pick(t.tf)}
             aria-pressed={tf === t.tf}
-            className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${tf === t.tf ? "bg-secondary text-foreground" : "text-muted hover:text-foreground"}`}
+            className={`rounded px-2 py-0.5 text-[12px] font-medium ${tf === t.tf ? "text-foreground" : "text-muted hover:text-foreground"}`}
           >
             {t.label}
           </button>
         ))}
-        {handles && <span className="ml-auto text-[11px] text-faint">drag the blue lines to set the range</span>}
+        {handles && <span className="ml-auto hidden text-[12px] text-faint sm:inline">Drag Upper Price / Lower Price to set the range</span>}
       </div>
       <div ref={el} className="relative min-h-0 flex-1" />
       {(loading || error) && (

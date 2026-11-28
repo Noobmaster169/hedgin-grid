@@ -25,8 +25,8 @@ describe("grid lines", () => {
       [101, "dashed"],
     ]);
     expect(l[0]!.color).not.toBe(l[2]!.color);
-    expect(l[0]!.title).toBe("lower");
-    expect(l[2]!.title).toBe("upper");
+    expect(l[0]!.title).toBe("Lower Price");
+    expect(l[2]!.title).toBe("Upper Price");
   });
 
   it("markersForFills puts buys below and sells above, ascending by time", () => {
@@ -40,6 +40,13 @@ describe("grid lines", () => {
     const p = previewLines(98, 102, 4);
     expect(p.map((x) => x.price)).toEqual([98, 99, 100, 101, 102]);
     expect(p[0]!.style).toBe("solid");
+    expect(p[2]!.style).toBe("dotted");
+  });
+
+  it("previewLines marks sells above the mark, buys below, and leaves the nearest level empty", () => {
+    const p = previewLines(98, 102, 4, 100.2);
+    expect(p.map((x) => x.title)).toEqual(["Lower Price", "Buy", "", "Sell", "Upper Price"]);
+    expect(p[1]!.color).not.toBe(p[3]!.color);
     expect(p[2]!.style).toBe("dotted");
   });
 

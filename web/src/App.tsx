@@ -3,7 +3,7 @@ import { Chart } from "./components/Chart";
 import { type GridForm, GridPanel, type ModalName } from "./components/GridPanel";
 import { Header } from "./components/Header";
 import { MarketPicker } from "./components/MarketPicker";
-import { FillsStrip } from "./components/FillsStrip";
+import { BottomPanel } from "./components/BottomPanel";
 import { FillsModal } from "./components/modals/FillsModal";
 import { LevelsModal } from "./components/modals/LevelsModal";
 import { PositionModal } from "./components/modals/PositionModal";
@@ -14,7 +14,6 @@ import { useBotState, useMarkets } from "./hooks/useBotState";
 import { useMarketStats } from "./hooks/useMarketStats";
 import { useTraderView } from "./hooks/useTraderView";
 import { api, priceDecimals } from "./lib/api";
-import { amount } from "./lib/format";
 import { estimate } from "./lib/estimates";
 import { defaultRange, linesForGrid, markersForFills, previewLines } from "./lib/gridLines";
 
@@ -53,7 +52,7 @@ export default function App() {
   }, [mark, symbol, decimals, form.for]);
 
   // the position on this market, from Phoenix (free): drives the leftover row and the Position modal
-  const traderView = useTraderView(state?.trader, symbol, modal === "position" ? 10_000 : 30_000);
+  const traderView = useTraderView(state?.trader, symbol, 10_000);
   const [rpcProjected, setRpcProjected] = useState<number | null>(null);
   useEffect(() => {
     const load = () => api.rpcUsage("24h").then((r) => setRpcProjected(r.projected30dUsd), () => undefined);
@@ -61,7 +60,6 @@ export default function App() {
     const t = setInterval(load, 30_000);
     return () => clearInterval(t);
   }, []);
-  const leftover = !running && traderView?.position ? traderView.position : null;
 
   const est = useMemo(
     () =>
@@ -71,7 +69,7 @@ export default function App() {
     [form, market, mark],
   );
   const showGrid = grid && grid.status !== "stopped" && grid.config.symbol === symbol;
-  const lines = useMemo(() => (showGrid ? linesForGrid(grid) : Number.isFinite(form.lower) && Number.isFinite(form.upper) && form.upper > form.lower ? previewLines(form.lower, form.upper, form.levels || 1) : []), [showGrid, grid, form]);
+  const lines = useMemo(() => (showGrid ? linesForGrid(grid) : Number.isFinite(form.lower) && Number.isFinite(form.upper) && form.upper > form.lower ? previewLines(form.lower, form.upper, form.levels || 1, mark) : []), [showGrid, grid, form, mark]);
   const markers = useMemo(() => (grid && grid.config.symbol === symbol ? markersForFills(grid) : []), [grid, symbol]);
   const pick = (s: string) => {
     setPicked(s);
@@ -82,14 +80,24 @@ export default function App() {
   const setRange = (lower: number, upper: number) => setForm((f) => ({ ...f, lower: Number(lower.toFixed(decimals)), upper: Number(upper.toFixed(decimals)) }));
 
   return (
-    <div className="flex h-dvh flex-col overflow-hidden">
+    <div className="flex min-h-dvh flex-col lg:h-dvh lg:overflow-hidden">
       <Header symbol={symbol} stats={stats.get(symbol)} decimals={decimals} grid={grid} rpcProjected={rpcProjected} onPickMarket={() => setModal("market")} onHalt={() => setModal("halt")} onRpc={() => setModal("rpc")} />
+      {state?.simulated && (
+        <div className="border-b border-warning/40 bg-warning/10 px-4 py-1.5 text-[12px] text-warning">
+          <span className="font-semibold">Simulation.</span> This is the dev server on a fake exchange: fills are made up and nothing is sent to Phoenix. The real bot runs on its own port (config.json, default 8787).
+        </div>
+      )}
       {error && <div className="border-b border-danger/40 bg-danger-soft px-4 py-1.5 text-[12px] text-danger">Cannot reach the bot: {error}</div>}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <main className="h-[55vh] min-w-0 border-border lg:h-auto lg:flex-1 lg:border-r">
-          <Chart symbol={symbol} precision={decimals} lines={lines} markers={markers} handles={running || grid?.status === "halted" ? undefined : { lower: form.lower, upper: form.upper, onChange: setRange }} />
-        </main>
-        <aside className="shrink-0 bg-surface lg:w-[320px]">
+        <div className="contents border-border lg:flex lg:min-w-0 lg:flex-1 lg:flex-col lg:border-r">
+          <main className="h-[50vh] min-h-0 lg:h-auto lg:flex-1">
+            <Chart symbol={symbol} precision={decimals} lines={lines} markers={markers} handles={running || grid?.status === "halted" ? undefined : { lower: form.lower, upper: form.upper, onChange: setRange }} />
+          </main>
+          <div className="order-last lg:order-none">
+            <BottomPanel state={state} symbol={symbol} view={traderView} mark={mark} decimals={decimals} onPosition={() => setModal("position")} onFills={() => setModal("fills")} />
+          </div>
+        </div>
+        <aside className="shrink-0 bg-surface lg:w-[340px]">
           <GridPanel
             state={state}
             symbol={symbol}
@@ -100,20 +108,9 @@ export default function App() {
             est={est}
             open={setModal}
             refresh={refresh}
-            positionRow={
-              leftover && (
-                <button type="button" onClick={() => setModal("position")} className="mt-auto flex items-center justify-between rounded-xl border border-border px-3 py-2.5 text-left hover:bg-raised">
-                  <span className="text-[12px] text-muted">Open position</span>
-                  <span className={`num text-[13px] ${leftover.size > 0 ? "text-up" : "text-down"}`}>
-                    {amount(leftover.size, mark, { signed: true })} {symbol} <span className="text-muted">›</span>
-                  </span>
-                </button>
-              )
-            }
           />
         </aside>
       </div>
-      <FillsStrip grid={grid && grid.config.symbol === symbol ? grid : null} decimals={decimals} onAll={() => setModal("fills")} />
 
       <MarketPicker open={modal === "market"} onClose={() => setModal(null)} markets={markets} stats={stats} onPick={pick} />
       <SetupModal open={modal === "setup"} onClose={() => setModal(null)} e={est && !("error" in est) ? est : null} form={form} makerFee={market?.makerFee ?? 0} maxLeverage={market?.maxLeverage ?? 1} mark={mark} decimals={decimals} symbol={symbol} />

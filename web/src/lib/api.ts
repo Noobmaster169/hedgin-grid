@@ -30,6 +30,8 @@ export interface BotState {
   vault: string;
   trader: string;
   bookCheckSeconds: number;
+  /** Set only by scripts/dev-server.ts: a fake exchange, nothing reaches Phoenix. */
+  simulated?: boolean;
 }
 export interface Market { symbol: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; maxLeverage: number }
 export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string; mayLand?: boolean };
