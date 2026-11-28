@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>perps-grid</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>perps-grid</h1>
+  <span><span class="k">vault</span><span class="mono" id="vault">--</span></span>
+  <span><span class="k">collateral</span><span class="num" id="collateral">--</span></span>
+  <span><span class="k">position</span><span class="num" id="position">--</span></span>
+  <span class="note" id="viewAge"></span>
+  <nav><a href="rpc.html">RPC usage →</a></nav>
+</header>
+<main>
+  <section id="haltBox" class="halt" hidden><strong>Grid halted</strong><span id="haltReason"></span></section>
+  <section>
+    <h2>New grid</h2>
+    <form id="form">
+      <label>market <input name="symbol" value="SOL" autocomplete="off" required></label>
+      <label>lower $ <input name="lower" type="number" step="any" required></label>
+      <label>upper $ <input name="upper" type="number" step="any" required></label>
+      <label>levels <input name="levels" type="number" step="1" min="2" max="60" value="10" required></label>
+      <label>$ per order <input name="usdPerOrder" type="number" step="any" value="20" required></label>
+      <button id="startBtn" type="submit">Start</button>
+    </form>
+    <div class="err" id="formErr" role="alert"></div>
+  </section>
+  <section id="runBox" hidden>
+    <div class="status">
+      <span><span class="muted">running since</span> <span class="num" id="since"></span></span>
+      <span><span class="muted">mark</span> <span class="num" id="mid">--</span></span>
+      <span><span class="num" id="trips">0</span> <span class="muted" id="tripsLabel">round trips</span></span>
+      <span class="num buy" id="spread"></span>
+      <span class="muted" id="sizeLine"></span>
+      <button class="stop" id="stopBtn" type="button">Stop</button>
+    </div>
+  </section>
+  <section id="levelsBox" hidden>
+    <h2>Levels</h2>
+    <table><thead><tr><th class="n">level</th><th class="n">price</th><th>order</th><th class="n">remaining</th></tr></thead><tbody id="levels"></tbody></table>
+  </section>
+  <section>
+    <h2>Activity</h2>
+    <ul class="log mono" id="log"><li class="muted">nothing yet</li></ul>
+  </section>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
