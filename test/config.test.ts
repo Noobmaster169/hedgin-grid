@@ -10,8 +10,7 @@ const none = join(mkdtempSync(join(tmpdir(), "cfg-")), "config.json");
 
 describe("loadConfig", () => {
   it("config requires the grpc settings", () => {
-    expect(() => loadConfig(none, { ...ENV, GRPC_URL: undefined })).toThrow(/GRPC_URL/);
-    expect(() => loadConfig(none, { ...ENV, GRPC_TOKEN: undefined })).toThrow(/GRPC_TOKEN/);
+    expect(() => loadConfig(none, { ...ENV, RPC_URL: "https://rpc.example.com", GRPC_TOKEN: undefined })).toThrow(/GRPC_TOKEN/);
     expect(() => loadConfig(none, { ...ENV, RPC_URL: undefined })).toThrow(/RPC_URL/);
   });
 
@@ -26,5 +25,22 @@ describe("loadConfig", () => {
     const p = join(mkdtempSync(join(tmpdir(), "cfg-")), "config.json");
     writeFileSync(p, JSON.stringify({ bookCheckSeconds: 30, pricing: { perMillionCalls: 8, perGb: 0.1 } }));
     expect(loadConfig(p, ENV)).toMatchObject({ bookCheckSeconds: 30, pricing: { perMillionCalls: 8, perGb: 0.1 } });
+  });
+});
+
+describe("grpc settings from the Triton RPC link", () => {
+  it("derives the gRPC url and token from RPC_URL when they aren't set", () => {
+    const c = loadConfig(none, { VAULT_ADDRESS: VAULT, RPC_URL: "https://abc123.mainnet.rpcpool.com/s3cr3t-token" });
+    expect(c.grpcUrl).toBe("https://abc123.mainnet.rpcpool.com:443");
+    expect(c.grpcToken).toBe("s3cr3t-token");
+  });
+
+  it("explicit GRPC_URL / GRPC_TOKEN win", () => {
+    const c = loadConfig(none, { VAULT_ADDRESS: VAULT, RPC_URL: "https://abc123.mainnet.rpcpool.com/s3cr3t", GRPC_URL: "https://riptide.rpcpool.com:443", GRPC_TOKEN: "other" });
+    expect(c).toMatchObject({ grpcUrl: "https://riptide.rpcpool.com:443", grpcToken: "other" });
+  });
+
+  it("an RPC url without a token path still asks for GRPC_TOKEN", () => {
+    expect(() => loadConfig(none, { VAULT_ADDRESS: VAULT, RPC_URL: "https://rpc.example.com" })).toThrow(/GRPC_TOKEN/);
   });
 });

@@ -37,8 +37,8 @@ export type Config = z.infer<typeof configSchema>;
 const HINTS: Record<string, string> = {
   vault: "set VAULT_ADDRESS in .env",
   rpcUrl: "set RPC_URL in .env",
-  grpcUrl: "set GRPC_URL in .env",
-  grpcToken: "set GRPC_TOKEN in .env",
+  grpcUrl: "set RPC_URL (Triton link) or GRPC_URL in .env",
+  grpcToken: "the RPC_URL has no token path: set GRPC_TOKEN in .env",
 };
 
 function readRaw(path: string): Record<string, unknown> {
@@ -53,13 +53,29 @@ function readRaw(path: string): Record<string, unknown> {
   return raw as Record<string, unknown>;
 }
 
+/** gRPC url and token from a Triton RPC link `https://<host>/<token>`; null when it isn't a URL. */
+export function tritonGrpc(rpcUrl: string | undefined): { url: string; token: string | null } | null {
+  if (!rpcUrl) return null;
+  try {
+    const u = new URL(rpcUrl);
+    const token = u.pathname.split("/").filter(Boolean)[0] ?? null;
+    return { url: `https://${u.hostname}:443`, token };
+  } catch {
+    return null;
+  }
+}
+
 /** Settings from `config.json`; the vault, endpoints and key location from the environment, which wins. */
 export function loadConfig(path: string, env: Env = {}): Config {
   const raw = { ...readRaw(path) };
   if (env.VAULT_ADDRESS) raw.vault = env.VAULT_ADDRESS;
   if (env.RPC_URL) raw.rpcUrl = env.RPC_URL;
+  // Triton serves gRPC (Dragon's Mouth) on the RPC link's host, port 443, with the link's token as x-token
+  const fromRpc = tritonGrpc(typeof raw.rpcUrl === "string" ? raw.rpcUrl : undefined);
   if (env.GRPC_URL) raw.grpcUrl = env.GRPC_URL;
+  else if (raw.grpcUrl === undefined && fromRpc) raw.grpcUrl = fromRpc.url;
   if (env.GRPC_TOKEN) raw.grpcToken = env.GRPC_TOKEN;
+  else if (raw.grpcToken === undefined && fromRpc?.token) raw.grpcToken = fromRpc.token;
   if (env.DELEGATE_KEYPAIR_PATH) raw.keypairPath = env.DELEGATE_KEYPAIR_PATH;
   const r = configSchema.safeParse(raw);
   if (!r.success) {

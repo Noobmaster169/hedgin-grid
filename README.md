@@ -32,10 +32,13 @@ npm install && npm run build
 ```
 VAULT_ADDRESS=<vault>
 DELEGATE_PRIVATE_KEY=<base58 key or JSON byte array>   # or DELEGATE_KEYPAIR_PATH=<file>
-RPC_URL=<Triton HTTPS RPC url>
-GRPC_URL=<Triton Dragon's Mouth url>
-GRPC_TOKEN=<Triton x-token>
+RPC_URL=https://<name>.mainnet.rpcpool.com/<token>    # your Triton link, exactly as the dashboard gives it
 ```
+
+The gRPC stream (Dragon's Mouth) is worked out from that link: the same host on port 443, with the
+link's token sent as the `x-token` header. Set `GRPC_URL` / `GRPC_TOKEN` only to override it, for
+example to use Riptide (`https://riptide.rpcpool.com:443`). Your Triton account needs Dragon's Mouth
+(shared gRPC) enabled; if it isn't, the log shows `fill stream error` with a 403 / permission message.
 
 `config.json` is optional:
 
