@@ -63,3 +63,6 @@ export const api = {
   stop: (close: boolean) => call<{ ok: true; closed?: CloseResult }>("/api/stop", { close }),
   closePosition: (symbol: string) => call<CloseResult>("/api/close-position", { symbol }),
 };
+
+/** Decimals that show one tick (e.g. $0.01 → 2). */
+export const priceDecimals = (m: { tickSize: number; baseLotsDecimals: number }) => Math.min(10, Math.max(0, Math.ceil(-Math.log10(tickUsd(m)) - 1e-9)));
