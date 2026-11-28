@@ -24,6 +24,7 @@ export interface EngineDeps {
 
 export type EngineFill = Fill & { slot: number };
 const KEEP_LOG = 200;
+const KEEP_FILLS = 500;
 const RECHECK_MS = 2_000;
 
 /**
@@ -124,7 +125,7 @@ export class Engine {
       const traderId = signature ? await this.deps.resolveTraderId(cfg.symbol, signature) : null;
       if (traderId === null) {
         await this.cancelAll(cfg.symbol).catch((e) => this.log(`cancel all failed: ${msg(e)}`));
-        this.grid = { ...g, status: "halted", haltReason: "could not find our orders on the book after placing them (trader id unknown)" };
+        this.grid = { ...g, status: "halted", haltKind: "startup", haltReason: "could not find our orders on the book after placing them (trader id unknown)" };
         this.log(`HALT: ${this.grid.haltReason}`);
         this.save();
         return { error: this.grid.haltReason! };
@@ -166,7 +167,9 @@ export class Engine {
       if (f.slot <= this.checkedSlot) return; // the last book check already counted it
       const before = this.grid.e;
       const r = applyFill(this.grid, f);
-      this.grid = r.state;
+      const placed = r.actions.find((a): a is PlaceAction => a.kind === "place");
+      const record = { t: this.deps.now(), side: f.side, priceTicks: f.priceTicks, lots: f.lots, counter: placed ? { side: placed.side, priceTicks: placed.priceTicks } : null };
+      this.grid = r.state === this.grid ? r.state : { ...r.state, fills: [...(r.state.fills ?? []), record].slice(-KEEP_FILLS) };
       this.save();
       if (r.state.e === before && !r.actions.length) {
         this.log(`partial fill: ${f.side} ${this.lotsText(f.lots)} @ ${this.price(f.priceTicks)}`);
@@ -216,12 +219,14 @@ export class Engine {
   async resume(): Promise<void> {
     await this.run(() =>
       this.guard("resume", async () => {
-        this.grid = this.deps.load();
+        const loaded = this.deps.load();
+        // grids saved before fill records and halt kinds existed
+        this.grid = loaded ? { ...loaded, fills: loaded.fills ?? [], haltKind: loaded.haltKind ?? null, basePositionLots: loaded.basePositionLots ?? 0 } : null;
         const g = this.grid;
         if (g?.status !== "running") return;
         if (g.traderId === null) {
           // the process stopped during Start: its orders were never tracked
-          this.grid = { ...g, status: "halted", haltReason: "the process stopped while the grid was starting; its orders were cancelled" };
+          this.grid = { ...g, status: "halted", haltKind: "startup", haltReason: "the process stopped while the grid was starting; its orders were cancelled" };
           this.save();
           this.log(`HALT: ${this.grid.haltReason}`);
           await this.cancelAll(g.config.symbol);

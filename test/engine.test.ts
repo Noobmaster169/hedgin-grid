@@ -273,4 +273,38 @@ describe("Engine", () => {
     await expect(e.onFill(x.fill(T(99), "s1:0"))).resolves.toBeUndefined();
     expect(x.logs.join("\n")).toMatch(/disk full/);
   });
+
+  it("a stream fill is recorded with its counter order", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) } });
+    expect(x.saved?.fills.at(-1)?.priceTicks).toBe(T(99));
+  });
+
+  it("a partial fill is recorded without a counter order", async () => {
+    const { deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill({ seq: "p:0", side: "buy", priceTicks: T(99), lots: 10, slot: 999 });
+    expect(e.state().grid?.fills.at(-1)).toMatchObject({ lots: 10, counter: null });
+  });
+
+  it("fill records keep the last 500", async () => {
+    const { deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    for (let i = 0; i < 510; i++) await e.onFill({ seq: `p${i}:0`, side: "buy", priceTicks: T(99), lots: 0, slot: 1000 + i });
+    expect(e.state().grid?.fills).toHaveLength(500);
+  });
+
+  it("a failed Start halts with kind startup", async () => {
+    const { deps } = fakeExchange();
+    deps.resolveTraderId = async () => null;
+    const e = new Engine(deps);
+    await e.start(CFG);
+    expect(e.state().grid?.haltKind).toBe("startup");
+  });
 });
+

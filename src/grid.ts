@@ -8,6 +8,10 @@
 export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number }
 export interface MarketParams { tickSize: number; baseLotsDecimals: number }
 export type Side = "buy" | "sell";
+/** Why a grid halted: its position changed outside the grid, an order it didn't place, an empty book, or a failed start. */
+export type HaltKind = "position" | "order" | "book" | "startup";
+/** One fill of one of our orders, kept for the terminal's chart markers and fills list. */
+export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
 export interface GridState {
   config: GridConfig;
@@ -29,6 +33,9 @@ export interface GridState {
   startedAt: number;
   /** The market's position when the grid started (Stop leaves positions open); reconcile measures from it. */
   basePositionLots: number;
+  haltKind: HaltKind | null;
+  /** The last 500 fills, newest last. */
+  fills: FillRecord[];
 }
 /** One fill of one of our orders; `side` is OUR side. */
 export interface Fill { seq: string; priceTicks: number; lots: number; side: Side }
@@ -61,7 +68,7 @@ export function buildGrid(cfg: GridConfig, m: MarketParams, mark: number, now: n
   for (let k = 0; k <= n; k++) if (k !== e0) resting[k] = { side: k < e0 ? "buy" : "sell", priceTicks: levelTicks[k]!, remainingLots: sizeLots, counter: false };
   return {
     config: cfg, market: m, levelTicks, sizeLots, e0, e: e0, resting,
-    appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now, basePositionLots: 0,
+    appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now, basePositionLots: 0, haltKind: null, fills: [],
   };
 }
 
@@ -80,8 +87,8 @@ function place(s: GridState, level: number, side: Side, counter: boolean): Place
   return { kind: "place", level, side, priceTicks, lots: s.sizeLots };
 }
 
-function halt(s: GridState, reason: string): { state: GridState; actions: Action[] } {
-  return { state: { ...s, status: "halted", haltReason: reason }, actions: [{ kind: "halt", reason }] };
+function halt(s: GridState, reason: string, kind: HaltKind): { state: GridState; actions: Action[] } {
+  return { state: { ...s, status: "halted", haltReason: reason, haltKind: kind }, actions: [{ kind: "halt", reason }] };
 }
 
 /**
@@ -155,11 +162,11 @@ export function reconcile(s0: GridState, book: OurOrder[], positionLots: number)
   const partial = book.reduce((sum, o) => sum + (o.side === "buy" ? 1 : -1) * (s0.sizeLots - o.remainingLots), 0);
   const moved = (positionLots - (s0.basePositionLots ?? 0) - partial) / s0.sizeLots;
   // 2. a position no pure grid explains
-  if (!Number.isInteger(moved)) return halt(s0, `position ${positionLots} lots is not a whole number of grid orders (size ${s0.sizeLots}); it changed outside the grid`);
+  if (!Number.isInteger(moved)) return halt(s0, `position ${positionLots} lots is not a whole number of grid orders (size ${s0.sizeLots}); it changed outside the grid`, "position");
   const eStar = s0.e0 - moved;
-  if (eStar < 0 || eStar > n) return halt(s0, `position ${positionLots} lots is beyond the grid's range; it changed outside the grid`);
+  if (eStar < 0 || eStar > n) return halt(s0, `position ${positionLots} lots is beyond the grid's range; it changed outside the grid`, "position");
   // 5. sanity stop: a pure grid always has orders resting; an empty book means we are not seeing ours
-  if (book.length === 0) return halt(s0, "none of our orders are on the book (wrong trader id?)");
+  if (book.length === 0) return halt(s0, "none of our orders are on the book (wrong trader id?)", "book");
   // 3. missed fills
   const s = clone(s0);
   s.e = eStar;
@@ -171,7 +178,7 @@ export function reconcile(s0: GridState, book: OurOrder[], positionLots: number)
   const seen = stray ? null : assignLevels(s, prev, book);
   if (!seen) {
     const o = stray ?? book[0]!;
-    return halt(s0, `unexpected ${o.side} order at ${o.priceTicks} ticks on the book`);
+    return halt(s0, `unexpected ${o.side} order at ${o.priceTicks} ticks on the book`, "order");
   }
   s.resting = {};
   const actions: Action[] = [];

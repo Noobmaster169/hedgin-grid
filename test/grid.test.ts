@@ -196,4 +196,14 @@ describe("reconcile", () => {
     expect(reconcile(g, bookOf(g), -500).actions).toEqual([]);
     expect(reconcile(g, bookOf(g, [9]), -500 + SIZE).state.e).toBe(9);
   });
+
+  it("reconcile halt kinds name the cause", () => {
+    const g = grid();
+    expect(reconcile(g, bookOf(g), 11 * SIZE).state.haltKind).toBe("position");
+    expect(reconcile(g, [...bookOf(g, [15]), { side: "buy", priceTicks: T(105), remainingLots: SIZE }], 0).state.haltKind).toBe("order");
+    expect(reconcile(g, [], 0).state.haltKind).toBe("book");
+    expect(g.haltKind).toBeNull();
+    expect(g.fills).toEqual([]);
+  });
 });
+
