@@ -5,7 +5,7 @@
 @import "@fontsource/geist-mono/400.css";
 @import "@fontsource/geist-mono/500.css";
 
-/* CEX-terminal palette: neutral near-black surfaces, green/red sides, yellow focus */
+/* CEX-terminal palette: neutral grey surfaces, green/red sides, hedgin's sky blue for focus and selection (no yellow) */
 @theme {
   --color-background: #0b0e11;
   --color-surface: #181a20;
@@ -15,12 +15,12 @@
   --color-foreground: #eaecef;
   --color-muted: #848e9c;
   --color-faint: #5e6673;
-  --color-accent: #f0b90b;
-  --color-accent-foreground: #181a20;
-  --color-accent-soft: rgba(240, 185, 11, 0.1);
+  --color-accent: #38bdf8;
+  --color-accent-foreground: #051c2e;
+  --color-accent-soft: rgba(56, 189, 248, 0.12);
   --color-secondary: #2b3139;
   --color-secondary-hover: #363c45;
-  --color-warning: #f0b90b;
+  --color-warning: #fb923c;
   --color-danger: #f6465d;
   --color-danger-soft: rgba(246, 70, 93, 0.1);
   --color-up: #2ebd85;

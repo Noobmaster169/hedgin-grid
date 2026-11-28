@@ -1,20 +1,30 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { CATEGORIES, type Category, inCategory } from "../lib/categories";
 import { change24h, type MarketStats } from "../hooks/useMarketStats";
 import type { Market } from "../lib/api";
 import { pct, price } from "../lib/format";
 import { Dialog } from "./Dialog";
 import { TokenLogo } from "./TokenLogo";
 
-/** Searchable list of Phoenix markets with live price and 24h change. */
+/** Phoenix's markets by category (All, Crypto, Equities, …), searchable, with live price and 24h change. */
 export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: boolean; onClose(): void; markets: Market[]; stats: Map<string, MarketStats>; onPick(symbol: string): void }) {
   const [q, setQ] = useState("");
+  const [cat, setCat] = useState<Category>("all");
   const [at, setAt] = useState(0);
+  // the order is fixed when the picker opens (by 24h volume), so live updates don't shuffle rows under the cursor;
+  // stats arrive one market at a time from the socket, so it is ranked again once every market has its numbers
+  const ready = markets.length > 0 && markets.every((m) => stats.has(m.symbol));
+  const statsRef = useRef(stats);
+  statsRef.current = stats;
+  const order = useMemo(() => {
+    const ranked = [...markets].sort((a, b) => (statsRef.current.get(b.symbol)?.dayVolumeUsd ?? 0) - (statsRef.current.get(a.symbol)?.dayVolumeUsd ?? 0));
+    return new Map(ranked.map((m, i) => [m.symbol, i]));
+  }, [open, markets, ready]);
+  const needle = q.trim().toLowerCase();
+  const matches = useMemo(() => markets.filter((m) => !needle || m.symbol.toLowerCase().includes(needle) || (m.name ?? "").toLowerCase().includes(needle)), [markets, needle]);
   const list = useMemo(
-    () =>
-      markets
-        .filter((m) => m.symbol.toLowerCase().includes(q.trim().toLowerCase()))
-        .sort((a, b) => (stats.get(b.symbol)?.dayVolumeUsd ?? 0) - (stats.get(a.symbol)?.dayVolumeUsd ?? 0)),
-    [markets, stats, q],
+    () => matches.filter((m) => inCategory(m, cat)).sort((a, b) => (order.get(a.symbol) ?? 1e9) - (order.get(b.symbol) ?? 1e9)),
+    [matches, cat, order],
   );
   const choose = (s: string | undefined) => {
     if (!s) return;
@@ -39,6 +49,27 @@ export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: 
         placeholder="Search markets"
         className="mb-3 w-full rounded-lg border border-border bg-background px-3 py-2 text-[13px] outline-none placeholder:text-faint focus:border-accent"
       />
+      <div className="-mx-1 mb-2 flex gap-1 overflow-x-auto [scrollbar-width:none]" role="tablist" aria-label="Market category">
+        {CATEGORIES.map((c) => {
+          const n = matches.filter((m) => inCategory(m, c.id)).length;
+          const on = cat === c.id;
+          return (
+            <button
+              key={c.id}
+              type="button"
+              role="tab"
+              aria-selected={on}
+              onClick={() => {
+                setCat(c.id);
+                setAt(0);
+              }}
+              className={`shrink-0 rounded-md px-2.5 py-1 text-[12px] font-medium ${on ? "bg-accent-soft text-accent" : "text-muted hover:bg-secondary hover:text-foreground"}`}
+            >
+              {c.label} <span className={on ? "text-accent/70" : "text-faint"}>{n}</span>
+            </button>
+          );
+        })}
+      </div>
       <ul className="-mx-2" role="listbox">
         {list.map((m, i) => {
           const s = stats.get(m.symbol);
