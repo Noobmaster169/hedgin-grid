@@ -1,0 +1,158 @@
+/**
+ * The neutral futures grid, pure. The whole grid state is `e`, the empty level: buys rest at every level
+ * below it and sells at every level above it. With `e0` the empty level at start, a pure grid always
+ * satisfies position = sizeLots × (e0 − e) + partial fills on resting orders. Every function returns a
+ * new state and never mutates its input.
+ */
+
+export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number }
+export interface MarketParams { tickSize: number; baseLotsDecimals: number }
+export type Side = "buy" | "sell";
+export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
+export interface GridState {
+  config: GridConfig;
+  market: MarketParams;
+  /** N+1 level prices in ticks, ascending. */
+  levelTicks: number[];
+  sizeLots: number;
+  e0: number;
+  e: number;
+  /** Level index → the order the grid believes rests there. */
+  resting: Record<number, Resting>;
+  /** The last 1,000 fill keys applied. */
+  appliedSeqs: string[];
+  roundTrips: number;
+  spreadUsd: number;
+  status: "running" | "stopped" | "halted";
+  haltReason: string | null;
+  traderId: number | null;
+  startedAt: number;
+}
+/** One fill of one of our orders; `side` is OUR side. */
+export interface Fill { seq: string; priceTicks: number; lots: number; side: Side }
+export interface OurOrder { side: Side; priceTicks: number; remainingLots: number }
+export type PlaceAction = { kind: "place"; level: number; side: Side; priceTicks: number; lots: number };
+export type Action = PlaceAction | { kind: "halt"; reason: string };
+
+export const MAX_LEVELS = 60;
+const KEEP_SEQS = 1_000;
+
+/** USD value of one price tick (same formula as the vault's `tickUsd`). */
+export const usdPerTick = (m: MarketParams) => m.tickSize / 10 ** (6 - m.baseLotsDecimals);
+const lotsPerBase = (m: MarketParams) => 10 ** m.baseLotsDecimals;
+
+export function buildGrid(cfg: GridConfig, m: MarketParams, mark: number, now: number): GridState | { error: string } {
+  const { lower, upper, levels: n, usdPerOrder } = cfg;
+  if (!Number.isInteger(n) || n < 2 || n > MAX_LEVELS) return { error: `levels must be a whole number from 2 to ${MAX_LEVELS}` };
+  if (!(lower > 0) || !(upper > lower)) return { error: "lower must be positive and below upper" };
+  if (!(usdPerOrder > 0)) return { error: "usdPerOrder must be positive" };
+  if (!(mark >= lower && mark <= upper)) return { error: `mark ${mark} is outside the range ${lower}–${upper}` };
+  const tick = usdPerTick(m);
+  const levelTicks = Array.from({ length: n + 1 }, (_, k) => Math.round((lower + (k * (upper - lower)) / n) / tick));
+  for (let k = 1; k <= n; k++) if (levelTicks[k]! <= levelTicks[k - 1]!) return { error: "levels too close: two levels round to the same tick" };
+  const sizeLots = Math.floor((usdPerOrder / mark) * lotsPerBase(m));
+  if (sizeLots < 1) return { error: "usdPerOrder is below one base lot" };
+  const markTicks = mark / tick;
+  let e0 = 0;
+  for (let k = 1; k <= n; k++) if (Math.abs(levelTicks[k]! - markTicks) < Math.abs(levelTicks[e0]! - markTicks)) e0 = k;
+  const resting: Record<number, Resting> = {};
+  for (let k = 0; k <= n; k++) if (k !== e0) resting[k] = { side: k < e0 ? "buy" : "sell", priceTicks: levelTicks[k]!, remainingLots: sizeLots, counter: false };
+  return {
+    config: cfg, market: m, levelTicks, sizeLots, e0, e: e0, resting,
+    appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now,
+  };
+}
+
+/** The orders to place at Start: what `buildGrid` put in `resting`, lowest level first. */
+export function initialActions(s: GridState): Action[] {
+  return Object.entries(s.resting)
+    .map(([k, r]) => ({ kind: "place" as const, level: Number(k), side: r.side, priceTicks: r.priceTicks, lots: r.remainingLots }))
+    .sort((a, b) => a.level - b.level);
+}
+
+const clone = (s: GridState): GridState => ({ ...s, resting: Object.fromEntries(Object.entries(s.resting).map(([k, r]) => [k, { ...r }])), appliedSeqs: [...s.appliedSeqs] });
+
+function place(s: GridState, level: number, side: Side, counter: boolean): PlaceAction {
+  const priceTicks = s.levelTicks[level]!;
+  s.resting[level] = { side, priceTicks, remainingLots: s.sizeLots, counter };
+  return { kind: "place", level, side, priceTicks, lots: s.sizeLots };
+}
+
+function halt(s: GridState, reason: string): { state: GridState; actions: Action[] } {
+  return { state: { ...s, status: "halted", haltReason: reason }, actions: [{ kind: "halt", reason }] };
+}
+
+/**
+ * A fill from the stream. A buy fill counts against the highest resting buy, a sell fill against the
+ * lowest resting sell (a slid order rests off its level; the fill price is only logged). A full fill
+ * moves `e` to that level and places the counter order one level away.
+ */
+export function applyFill(s0: GridState, f: Fill): { state: GridState; actions: Action[] } {
+  if (s0.status !== "running" || s0.appliedSeqs.includes(f.seq)) return { state: s0, actions: [] };
+  const s = clone(s0);
+  s.appliedSeqs = [...s.appliedSeqs, f.seq].slice(-KEEP_SEQS);
+  const levels = Object.entries(s.resting).filter(([, r]) => r.side === f.side).map(([k]) => Number(k));
+  if (!levels.length) return { state: s, actions: [] }; // nothing to match: the next book check sorts it out
+  const k = f.side === "buy" ? Math.max(...levels) : Math.min(...levels);
+  const r = s.resting[k]!;
+  r.remainingLots -= Math.min(f.lots, r.remainingLots);
+  if (r.remainingLots > 0) return { state: s, actions: [] };
+  delete s.resting[k];
+  if (r.counter) {
+    s.roundTrips += 1;
+    s.spreadUsd += ((s.config.upper - s.config.lower) / s.config.levels) * (s.sizeLots / lotsPerBase(s.market));
+  }
+  s.e = k;
+  const target = f.side === "buy" ? k + 1 : k - 1;
+  if (target < 0 || target >= s.levelTicks.length || s.resting[target]) return { state: s, actions: [] };
+  return { state: s, actions: [place(s, target, f.side === "buy" ? "sell" : "buy", true)] };
+}
+
+/** The level whose price is nearest `priceTicks`. */
+function nearestLevel(levelTicks: number[], priceTicks: number): number {
+  let best = 0;
+  for (let k = 1; k < levelTicks.length; k++) if (Math.abs(levelTicks[k]! - priceTicks) < Math.abs(levelTicks[best]! - priceTicks)) best = k;
+  return best;
+}
+
+/**
+ * The safety net: our orders on the book plus the settled position are the truth. Recovers `e` from the
+ * position, re-places missing orders, and halts on anything a pure grid can't explain.
+ */
+export function reconcile(s0: GridState, book: OurOrder[], positionLots: number): { state: GridState; actions: Action[] } {
+  if (s0.status !== "running") return { state: s0, actions: [] };
+  const n = s0.levelTicks.length - 1;
+  // 1. e* from the position, net of partial fills on resting orders
+  const partial = book.reduce((sum, o) => sum + (o.side === "buy" ? 1 : -1) * (s0.sizeLots - o.remainingLots), 0);
+  const moved = (positionLots - partial) / s0.sizeLots;
+  // 2. a position no pure grid explains
+  if (!Number.isInteger(moved)) return halt(s0, `position ${positionLots} lots is not a whole number of grid orders (size ${s0.sizeLots}); it changed outside the grid`);
+  const eStar = s0.e0 - moved;
+  if (eStar < 0 || eStar > n) return halt(s0, `position ${positionLots} lots is beyond the grid's range; it changed outside the grid`);
+  // 5. sanity stop: none of our orders on the book although the position says nothing filled
+  const expected = n; // every level but the empty one
+  if (book.length === 0 && expected > 0 && eStar === s0.e) return halt(s0, "none of our orders are on the book although the position did not move (wrong trader id?)");
+  // 3. missed fills
+  const s = clone(s0);
+  s.e = eStar;
+  // 4. the layout for e against the book
+  const seen = new Map<number, OurOrder>();
+  for (const o of book) {
+    const k = nearestLevel(s.levelTicks, o.priceTicks);
+    const wrongSide = o.side === "buy" ? k >= s.e : k <= s.e;
+    if (wrongSide || seen.has(k)) return halt(s0, `unexpected ${o.side} order at ${o.priceTicks} ticks on the book`);
+    seen.set(k, o);
+  }
+  const prev = s0.resting;
+  s.resting = {};
+  const actions: Action[] = [];
+  for (let k = 0; k <= n; k++) {
+    if (k === s.e) continue;
+    const side: Side = k < s.e ? "buy" : "sell";
+    const o = seen.get(k);
+    const counter = prev[k]?.side === side ? prev[k]!.counter : true;
+    if (o) s.resting[k] = { side, priceTicks: o.priceTicks, remainingLots: o.remainingLots, counter };
+    else actions.push(place(s, k, side, counter));
+  }
+  return { state: s, actions };
+}
