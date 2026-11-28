@@ -126,7 +126,7 @@ async function main() {
       return r;
     },
     markets: () =>
-      markets.filter((m) => m.active).map((m) => ({ symbol: m.symbol, tickSize: m.tickSize, baseLotsDecimals: m.baseLotsDecimals, makerFee: m.makerFee, takerFee: m.takerFee, maxLeverage: m.maxLeverage, name: m.name, logoUri: m.logoUri, assetClass: m.assetClass })),
+      markets.filter((m) => m.active).map((m) => ({ symbol: m.symbol, tickSize: m.tickSize, baseLotsDecimals: m.baseLotsDecimals, makerFee: m.makerFee, takerFee: m.takerFee, maxLeverage: m.maxLeverage, name: m.name, logoUri: m.logoUri, assetClass: m.assetClass, maintenanceFraction: m.maintenanceFraction })),
     closePosition: async (symbol) => {
       if (!markets.some((m) => m.symbol === symbol)) return { status: 400, body: { error: `unknown market ${symbol}` } };
       const r = await engine.closePosition(symbol);

@@ -4,11 +4,12 @@ import type { Estimate } from "../lib/estimates";
 import { amount, pct, price, short, usd } from "../lib/format";
 import { Dialog } from "./Dialog";
 
-export interface GridForm { lower: number; upper: number; levels: number; usdPerOrder: number }
+/** What the user sets up, CEX-style; the bot is sent investment × leverage ÷ grids as its $ per order. */
+export interface GridForm { lower: number; upper: number; levels: number; investment: number; leverage: number }
 export type ModalName = "setup" | "stop" | "halt" | "levels" | "fills" | "position" | "rpc";
 
 /** The one side panel, laid out like a CEX futures-grid form: setup when idle, the bot card while running. */
-export function GridPanel({ state, symbol, market, mark, form, setForm, est, open, refresh, positionRow }: {
+export function GridPanel({ state, symbol, market, mark, form, setForm, est, open, refresh, positionRow, available }: {
   state: BotState | null;
   symbol: string;
   market: Market | undefined;
@@ -19,6 +20,8 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
   open(m: ModalName): void;
   refresh(): void;
   positionRow?: ReactNode;
+  /** The vault's free Phoenix collateral (USD), or null while unknown. */
+  available: number | null;
 }) {
   const g = state?.grid;
   return (
@@ -42,7 +45,7 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
               </button>
             </div>
           )}
-          {g?.status !== "halted" && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} collateral={state?.view.collateralUsd ?? null} vault={state?.vault ?? ""} simulated={!!state?.simulated} />}
+          {g?.status !== "halted" && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} available={available} vault={state?.vault ?? ""} simulated={!!state?.simulated} />}
           {positionRow}
         </div>
       )}
@@ -50,19 +53,23 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
   );
 }
 
-function Setup({ symbol, market, mark, form, setForm, est, open, refresh, collateral, vault, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; collateral: number | null; vault: string; simulated: boolean }) {
+function Setup({ symbol, market, mark, form, setForm, est, open, refresh, available, vault, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; available: number | null; vault: string; simulated: boolean }) {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const d = market ? priceDecimals(market) : 2;
+  const maxLev = market?.maxLeverage ?? 1;
   const set = (k: keyof GridForm) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value === "" ? Number.NaN : Number(e.target.value) });
   const e = est && !("error" in est) ? est : null;
-  const total = Number.isFinite(form.levels) && Number.isFinite(form.usdPerOrder) ? form.levels * form.usdPerOrder : null;
+  // the vault's collateral backs the grid (cross margin): an investment beyond it can't be funded
+  const overBudget = available !== null && Number.isFinite(form.investment) && form.investment > available;
+  const problem = est && "error" in est ? est.error : overBudget ? `Investment is more than your available ${usd(available)}. Deposit margin to the vault first.` : null;
   const start = async () => {
+    if (!e) return;
     setBusy(true);
     setErr(null);
     try {
-      await api.start({ symbol, ...form });
+      await api.start({ symbol, lower: form.lower, upper: form.upper, levels: form.levels, usdPerOrder: e.usdPerOrder });
       setConfirming(false);
       refresh();
     } catch (x) {
@@ -71,10 +78,12 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, collat
       setBusy(false);
     }
   };
+  const liq = e ? `${e.liqDown === null ? "none" : price(e.liqDown, d)} / ${e.liqUp === null ? "none" : price(e.liqUp, d)}` : "--";
+  const profit = e ? `${pct(e.pctPerTripMin, { signed: false })} – ${pct(e.pctPerTripMax, { signed: false })}` : "--";
   return (
     <>
       <section>
-        <Label>Price Range</Label>
+        <Label hint="The grid trades only inside this range: buys below the current price, sells above it. Drag the two lines on the chart, or type the prices.">Price Range</Label>
         <div className="flex items-center gap-2">
           <Input aria-label="Lower price" placeholder="Lower" value={form.lower} step={10 ** -d} onChange={set("lower")} decimals={d} />
           <span className="text-faint">–</span>
@@ -82,30 +91,68 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, collat
         </div>
       </section>
       <section>
-        <Label>Number of Grids (2–60)</Label>
+        <Label hint="How many equal steps the range is cut into. More grids: smaller, more frequent trades with a smaller profit each.">Number of Grids (2–60)</Label>
         <Input aria-label="Number of grids" value={form.levels} step={1} onChange={set("levels")} suffix="Arithmetic" />
-        <Row label="Profit/grid (fees deducted)" value={e ? pct(e.pctPerTrip, { signed: false }) : "--"} tone={e && e.pctPerTrip > 0 ? "text-up" : ""} />
       </section>
       <section>
-        <Label>Amount per Order</Label>
-        <Input aria-label="Amount per order" value={form.usdPerOrder} step={1} onChange={set("usdPerOrder")} suffix="USDC" />
+        <Label hint="The margin you put behind this grid, in USDC. It comes from the vault's Phoenix collateral (cross margin).">Investment</Label>
+        <Input aria-label="Investment" value={form.investment} step={1} onChange={set("investment")} suffix="USDC" />
+        <div className="mt-1.5 flex justify-between text-[12px]">
+          <span className="text-muted">Available</span>
+          <span className={`num ${overBudget ? "text-danger" : ""}`}>{usd(available)}</span>
+        </div>
       </section>
-      <dl className="flex flex-col">
-        <Row label="Available" value={usd(collateral)} />
-        <Row label="Qty/Order" value={e ? `${amount(e.sizeBase, mark)} ${symbol}` : "--"} />
-        <Row label="Grid spacing" value={e ? price(e.spacing, d) : "--"} />
-        <Row label="Profit/round trip" value={e ? usd(e.profitPerTrip) : "--"} />
-        <Row label="Total order value" value={usd(total)} />
-        <Row label="Est. margin" value={e ? usd(e.marginNeeded) : "--"} />
-        <Row label="Margin mode" value="Cross" />
+      <section>
+        <div className="mb-2 flex items-center justify-between">
+          <Label inline hint={`Multiplies your investment into order size: Investment × Leverage is spread over all the grid's orders. Higher leverage means bigger orders, more profit per grid, and a liquidation price closer to your range. Phoenix has no per-position leverage setting; this only sizes the orders. Max for ${symbol}: ${maxLev}x.`}>
+            Leverage
+          </Label>
+          <span className="num rounded bg-secondary px-2 py-0.5 text-[13px] font-medium">{Number.isFinite(form.leverage) ? `${form.leverage}x` : "--"}</span>
+        </div>
+        <input
+          type="range"
+          aria-label="Leverage"
+          min={1}
+          max={maxLev}
+          step={1}
+          value={Number.isFinite(form.leverage) ? form.leverage : 1}
+          onChange={(x) => setForm({ ...form, leverage: Number(x.target.value) })}
+          className="w-full accent-[var(--color-accent)]"
+        />
+        <div className="num flex justify-between text-[11px] text-faint">
+          <span>1x</span>
+          <span>{maxLev}x</span>
+        </div>
+      </section>
+      <dl className="flex flex-col rounded border border-border px-3 py-2.5">
+        <Row
+          label="Qty/Order"
+          hint={`The size of every single grid order, in ${symbol}. Investment × Leverage ÷ Number of Grids = ${e ? usd(e.usdPerOrder) : "$ per order"}, divided by the current price and rounded down to Phoenix's smallest step. Each buy and each sell is this size.`}
+          value={e ? `${amount(e.sizeBase, mark)} ${symbol}` : "--"}
+        />
+        <Row label="Grid spacing" hint="The price gap between two neighbouring grid lines. A buy that fills is sold one spacing higher, and the other way round." value={e ? price(e.spacing, d) : "--"} />
+        <Row
+          label="Profit/grid"
+          hint="What one round trip earns, after Phoenix's maker fees on both sides, as a % of one order. A round trip is a buy filling and then the sell one level above it filling. It is smaller near the top of the range (the same dollar gap on a higher price)."
+          value={profit}
+          tone={e && e.pctPerTripMin > 0 ? "text-up" : ""}
+        />
+        <Row
+          label="Est. liq. price"
+          hint={`Worst case, if the price runs straight through the grid: falling through every buy leaves you long ${e ? `${e.buyOrders} orders` : "all the buys"} (left number); rising through every sell leaves you short ${e ? `${e.sellOrders} orders` : "all the sells"} (right number). Based on your investment and ${symbol}'s maintenance margin; ignores fees, funding and any other position. Red means it falls inside your range.`}
+          value={liq}
+          tone={e?.liqInsideRange ? "text-danger" : ""}
+        />
+        <Row label="Margin mode" hint="Cross: all of the vault's Phoenix collateral backs every position, not only this grid." value="Cross" />
       </dl>
+      {e?.liqInsideRange && <p className="text-[12px] text-danger">A liquidation price falls inside your range. Lower the leverage, raise the investment or narrow the range.</p>}
       <button type="button" onClick={() => open("setup")} className="self-start text-[12px] text-muted underline decoration-faint underline-offset-2 hover:text-foreground">
         How these are worked out
       </button>
       <div className="mt-auto flex flex-col gap-2 pt-2">
-        {est && "error" in est && <p className="text-[12px] text-danger">{est.error}</p>}
+        {problem && <p className="text-[12px] text-danger">{problem}</p>}
         {!est && <p className="text-[12px] text-muted">Waiting for the price…</p>}
-        <button type="button" onClick={() => (setErr(null), setConfirming(true))} disabled={!e || !mark} className="rounded bg-up py-3 text-[14px] font-semibold text-white hover:bg-up-hover disabled:opacity-40">
+        <button type="button" onClick={() => (setErr(null), setConfirming(true))} disabled={!e || !mark || overBudget} className="rounded bg-up py-3 text-[14px] font-semibold text-white hover:bg-up-hover disabled:opacity-40">
           Create
         </button>
       </div>
@@ -113,14 +160,14 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, collat
         <Dialog open={confirming} onClose={() => !busy && setConfirming(false)} title="Confirm grid">
           {simulated && <p className="mb-3 rounded border border-warning/40 bg-warning/10 p-2.5 text-[12px] text-warning">Simulation: this dev server fakes the exchange. Nothing is sent to Phoenix.</p>}
           <dl className="flex flex-col">
-            <Row label="Market" value={`${symbol}USD Perp · Neutral`} />
+            <Row label="Market" value={`${symbol}-PERP · Neutral`} />
             <Row label="Price Range" value={`${price(form.lower, d)} – ${price(form.upper, d)}`} />
             <Row label="Number of Grids" value={`${form.levels} (Arithmetic, ${price(e.spacing, d)} apart)`} />
-            <Row label="Qty/Order" value={`${amount(e.sizeBase, mark)} ${symbol} (${usd(form.usdPerOrder)})`} />
-            <Row label="Orders placed now" value={`${form.levels} post-only limit orders`} />
-            <Row label="Total order value" value={usd(total)} />
-            <Row label="Est. margin" value={usd(e.marginNeeded)} />
-            <Row label="Profit/grid (fees deducted)" value={`${pct(e.pctPerTrip, { signed: false })} · ${usd(e.profitPerTrip)}`} tone="text-up" />
+            <Row label="Investment" value={`${usd(form.investment)} at ${form.leverage}x`} />
+            <Row label="Qty/Order" value={`${amount(e.sizeBase, mark)} ${symbol} (≈ ${usd(e.usdPerOrder)})`} />
+            <Row label="Orders placed now" value={`${e.buyOrders} buys + ${e.sellOrders} sells, post-only`} />
+            <Row label="Profit/grid" value={profit} tone="text-up" />
+            <Row label="Est. liq. price" value={liq} tone={e.liqInsideRange ? "text-danger" : ""} />
             <Row label="Mark price" value={price(mark, d)} />
             <Row label="Vault" value={short(vault)} />
           </dl>
@@ -140,8 +187,30 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, collat
   );
 }
 
-function Label({ children }: { children: ReactNode }) {
-  return <div className="mb-2 text-[14px] font-medium">{children}</div>;
+/**
+ * A (?) that explains a field on hover or keyboard focus. The tooltip spans its row (the nearest `relative`
+ * ancestor), so it never runs past the panel's edge.
+ */
+export function Hint({ text }: { text: string }) {
+  return (
+    <span className="group inline-flex align-middle">
+      <span tabIndex={0} role="img" aria-label={text} className="inline-flex size-[14px] cursor-help items-center justify-center rounded-full border border-faint text-[9px] font-semibold leading-none text-muted hover:border-foreground hover:text-foreground focus:border-accent focus:text-accent focus:outline-none">
+        ?
+      </span>
+      <span role="tooltip" className="pointer-events-none invisible absolute right-0 bottom-full left-0 z-30 mb-1.5 rounded-lg border border-border bg-raised px-3 py-2 text-left text-[12px] font-normal leading-relaxed text-foreground opacity-0 shadow-xl transition-opacity group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100">
+        {text}
+      </span>
+    </span>
+  );
+}
+
+function Label({ children, hint, inline = false }: { children: ReactNode; hint?: string; inline?: boolean }) {
+  return (
+    <div className={`relative flex items-center gap-1.5 text-[14px] font-medium ${inline ? "" : "mb-2"}`}>
+      {children}
+      {hint && <Hint text={hint} />}
+    </div>
+  );
 }
 
 function Input({ value, step, onChange, decimals, suffix, placeholder, "aria-label": ariaLabel }: { value: number; step: number; onChange(e: React.ChangeEvent<HTMLInputElement>): void; decimals?: number; suffix?: string; placeholder?: string; "aria-label": string }) {
@@ -163,10 +232,13 @@ function Input({ value, step, onChange, decimals, suffix, placeholder, "aria-lab
   );
 }
 
-function Row({ label, value, tone = "" }: { label: string; value: string; tone?: string }) {
+function Row({ label, value, tone = "", hint }: { label: string; value: string; tone?: string; hint?: string }) {
   return (
-    <div className="mt-2 flex items-center justify-between text-[12px] first:mt-0">
-      <dt className="text-muted">{label}</dt>
+    <div className="relative mt-2 flex items-center justify-between text-[12px] first:mt-0">
+      <dt className="flex items-center gap-1.5 text-muted">
+        {label}
+        {hint && <Hint text={hint} />}
+      </dt>
       <dd className={`num ${tone}`}>{value}</dd>
     </div>
   );

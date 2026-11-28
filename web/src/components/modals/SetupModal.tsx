@@ -7,7 +7,7 @@ export function SetupModal({ open, onClose, e, form, makerFee, maxLeverage, mark
   open: boolean;
   onClose(): void;
   e: Estimate | null;
-  form: { lower: number; upper: number; levels: number; usdPerOrder: number };
+  form: { lower: number; upper: number; levels: number; investment: number; leverage: number };
   makerFee: number;
   maxLeverage: number;
   mark: number | undefined;
@@ -16,12 +16,14 @@ export function SetupModal({ open, onClose, e, form, makerFee, maxLeverage, mark
 }) {
   const rows: [string, string, string][] = e
     ? [
-        ["Level spacing", price(e.spacing, decimals), `(upper − lower) ÷ levels`],
-        ["Order size", `${amount(e.sizeBase, mark)} ${symbol}`, `$ per order ÷ mark, rounded down to a lot`],
+        ["Order size", `${usd(e.usdPerOrder)} = ${usd(form.investment)} × ${form.leverage}x ÷ ${form.levels}`, "investment × leverage ÷ grids"],
+        ["Qty/Order", `${amount(e.sizeBase, mark)} ${symbol}`, "order size ÷ price, rounded down to a lot"],
+        ["Level spacing", price(e.spacing, decimals), "(upper − lower) ÷ grids"],
         ["Maker fee", pct(makerFee, { signed: false }), "per fill; negative is a rebate"],
-        ["Profit per round trip", usd(e.profitPerTrip), "spacing × size − fees on the buy and the sell"],
-        ["Return per round trip", pct(e.pctPerTrip, { signed: false }), "profit ÷ the order's value"],
-        ["Margin, roughly", usd(e.marginNeeded), `levels × $ per order ÷ ${maxLeverage}x max leverage`],
+        ["Profit per round trip", usd(e.profitPerTrip), "spacing × qty − fees on the buy and the sell (mid-range)"],
+        ["Profit/grid", `${pct(e.pctPerTripMin, { signed: false })} – ${pct(e.pctPerTripMax, { signed: false })}`, "per round trip ÷ one order's value, top to bottom of the range"],
+        ["Est. liq. if price falls", e.liqDown === null ? "none" : price(e.liqDown, decimals), `all ${e.buyOrders} buys filled; investment vs maintenance margin`],
+        ["Est. liq. if price rises", e.liqUp === null ? "none" : price(e.liqUp, decimals), `all ${e.sellOrders} sells filled`],
       ]
     : [];
   return (
@@ -43,7 +45,7 @@ export function SetupModal({ open, onClose, e, form, makerFee, maxLeverage, mark
           </table>
           <p className="mt-3 text-[12px] text-muted">
             A round trip is one buy and the sell one level above it, both filled. The grid earns nothing while the price stays out of {price(form.lower, decimals)}–{price(form.upper, decimals)}, and holds a position that
-            grows as the price moves through it: up to {form.levels} orders' worth at the edges.
+            grows as the price moves through it: up to {e.buyOrders} buys' worth long at the bottom, {e.sellOrders} sells' worth short at the top.
           </p>
         </>
       )}

@@ -43,7 +43,7 @@ export default function App() {
     const h = window.location.hash.slice(1);
     return (["setup", "stop", "halt", "levels", "fills", "position", "rpc", "market"] as const).find((m) => m === h) ?? null;
   });
-  const [form, setForm] = useState<GridForm & { for: string }>({ lower: Number.NaN, upper: Number.NaN, levels: 10, usdPerOrder: 20, for: "" });
+  const [form, setForm] = useState<GridForm & { for: string }>({ lower: Number.NaN, upper: Number.NaN, levels: 10, investment: 100, leverage: 5, for: "" });
 
   // the setup handles start at ±2 % of the market's mark, once per market
   useEffect(() => {
@@ -65,7 +65,18 @@ export default function App() {
   const est = useMemo(
     () =>
       market && mark
-        ? estimate({ lower: form.lower, upper: form.upper, levels: form.levels, usdPerOrder: form.usdPerOrder, mark, makerFee: market.makerFee, baseLotsDecimals: market.baseLotsDecimals, maxLeverage: market.maxLeverage })
+        ? estimate({
+            lower: form.lower,
+            upper: form.upper,
+            levels: form.levels,
+            investment: form.investment,
+            leverage: Math.min(form.leverage, market.maxLeverage),
+            mark,
+            makerFee: market.makerFee,
+            baseLotsDecimals: market.baseLotsDecimals,
+            maxLeverage: market.maxLeverage,
+            maintenanceFraction: market.maintenanceFraction ?? 0.05,
+          })
         : null,
     [form, market, mark],
   );
@@ -113,6 +124,7 @@ export default function App() {
             est={est}
             open={setModal}
             refresh={refresh}
+            available={traderView?.collateral ?? state?.view.collateralUsd ?? null}
           />
         </aside>
       </div>
