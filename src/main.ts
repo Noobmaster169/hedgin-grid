@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
-import { readBook, readMark, readPosition, readTop, resolveTraderId } from "./book.js";
+import { readBook, readMark, readPosition, readRawTx, readTop, resolveTraderId } from "./book.js";
 import type { PerpMarket } from "./copied/types.js";
 import { fetchPhoenixMarkets } from "./copied/venues/phoenix/api.js";
 import { phoenixTraderAddress } from "./copied/venues/phoenix/accounts.js";
@@ -11,8 +11,9 @@ import { createCtx } from "./ctx.js";
 import { Engine, type EngineDeps } from "./engine.js";
 import type { GridState } from "./grid.js";
 import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
+import { CheckScheduler, LiveHub } from "./live.js";
 import { createServer } from "./server.js";
-import { type FillStream, startFillStream } from "./stream.js";
+import { type FillStream, extractOurTakerFills, startFillStream } from "./stream.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB = join(ROOT, "web", "dist");
@@ -44,6 +45,11 @@ async function main() {
   const book = (s: string) => new PublicKey(marketOf(s).marketPubkey);
   let engine: Engine;
   const symbol = () => engine.state().grid?.config.symbol ?? "";
+  const snapshot = (): object => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, live: hub.live() });
+  /** Every open page gets the full state pushed on each change (server-sent events, see /api/events). */
+  const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
+  /** Early book checks: after a failed place, or a fill whose position the grid can't explain. */
+  const soon = new CheckScheduler(2_000, () => void engine.check().then(syncStream, (e) => console.error("book check failed:", e)));
 
   const deps: EngineDeps = {
     now: Date.now,
@@ -66,6 +72,19 @@ async function main() {
       if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
       return out.kind === "failed" ? { ok: false, error: out.error, mayLand: out.mayLand === true } : { ok: false, error: "simulated only (dry run): nothing was sent" };
     },
+    // one getTransaction per close (the stream is already off once the grid stops), retried while the node catches up
+    takerFill: (_s, sig) =>
+      meter.withPurpose("close", async () => {
+        for (let i = 0; i < 3; i++) {
+          const raw = await readRawTx(conn, sig);
+          if (raw) {
+            const fills = extractOurTakerFills(raw, trader.toBase58());
+            return fills.length ? { side: fills[0]!.side, lots: fills.reduce((a, f) => a + f.lots, 0), quoteUsd: fills.reduce((a, f) => a + f.quoteUsd, 0) } : null;
+          }
+          await new Promise((r) => setTimeout(r, 1_000));
+        }
+        return null;
+      }),
     readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
     readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),
     save: (g) => {
@@ -76,6 +95,8 @@ async function main() {
     load: () => (existsSync(gridFile) ? (JSON.parse(readFileSync(gridFile, "utf8")) as GridState | null) : null),
     log: (l) => console.log(`${new Date(l.t).toISOString()} ${l.msg}`),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    requestCheck: () => soon.request(),
+    changed: () => hub.changed(),
   };
   engine = new Engine(deps);
 
@@ -85,6 +106,7 @@ async function main() {
     const g = engine.state().grid;
     const want = g?.status === "running" && g.traderId !== null;
     if (want && !stream) {
+      const streamSymbol = g!.config.symbol;
       stream = startFillStream({
         url: config.grpcUrl,
         token: config.grpcToken,
@@ -92,12 +114,16 @@ async function main() {
         ourTrader: trader.toBase58(),
         meter,
         onFill: (f) => void engine.onFill(f).then(syncStream).catch((e) => console.error("fill handling failed:", e)),
+        onTrades: (t) => hub.addTrades(streamSymbol, t),
+        onStatus: (st) => hub.setStream(st),
+        onBlockTime: (slot, ms) => hub.setBlockTime(slot, ms),
         onReconnect: () => void engine.check().then(syncStream).catch((e) => console.error("book check failed:", e)),
         log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
       });
     } else if (!want && stream) {
       stream.close();
       stream = null;
+      hub.setStream("off");
     }
   };
 
@@ -112,9 +138,14 @@ async function main() {
     }
   };
   setInterval(() => flush(), 60_000);
+  // the page's "RPC ~$x/mo" figure, refreshed once a minute and pushed (no page polling)
+  const projectRpc = () => hub.setRpcProjected(meter.report("24h").projected30dUsd);
+  projectRpc();
+  setInterval(projectRpc, 60_000);
 
   const server = createServer({
-    state: async () => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds }),
+    state: async () => snapshot(),
+    subscribe: (push) => hub.subscribe(push),
     start: async (cfg) => {
       const r = await engine.start(cfg);
       syncStream();

@@ -17,7 +17,7 @@ describe("loadConfig", () => {
   it("config has the spec defaults", () => {
     expect(loadConfig(none, ENV)).toMatchObject({
       vault: VAULT, rpcUrl: "https://rpc", grpcUrl: "https://grpc", grpcToken: "t",
-      priorityFee: "high", bookCheckSeconds: 60, port: 8787, pricing: { perMillionCalls: 10, perGb: 0.08 }, dataDir: "./data",
+      priorityFee: "high", bookCheckSeconds: 300, port: 8787, pricing: { perMillionCalls: 10, perGb: 0.08 }, dataDir: "./data",
     });
   });
 

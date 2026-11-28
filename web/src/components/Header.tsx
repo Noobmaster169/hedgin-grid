@@ -13,13 +13,24 @@ const STATUS = {
 } as const;
 
 /** Market bar as on hedgin's perps screen: logo and symbol, mark with 24h change, then the market's details. */
-export function Header({ symbol, market, stats, decimals, grid, rpcProjected, onPickMarket, onHalt, onRpc }: {
+const STREAM = {
+  live: { label: "Fill stream live", dot: "bg-up" },
+  connecting: { label: "Fill stream connecting", dot: "bg-warning" },
+  offline: { label: "Fill stream down, retrying", dot: "bg-danger" },
+} as const;
+
+export function Header({ symbol, market, stats, decimals, grid, rpcProjected, botMid, stream, push, onPickMarket, onHalt, onRpc }: {
   symbol: string;
   market: Market | undefined;
   stats: MarketStats | undefined;
   decimals: number;
   grid: GridStateJson | null;
   rpcProjected: number | null;
+  /** The bot's book mid from its last check; null unless a grid runs on this market. */
+  botMid: number | null;
+  stream: "off" | "connecting" | "live" | "offline";
+  /** How the page gets the bot's state: pushed, or polled while the push is down. */
+  push: "live" | "polling";
   onPickMarket(): void;
   onHalt(): void;
   onRpc(): void;
@@ -56,6 +67,11 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, on
       </div>
       <div className="order-last flex w-full min-w-0 items-center gap-x-6 overflow-x-auto [scrollbar-width:none] lg:order-none lg:w-auto lg:flex-1">
         <Metric label="Oracle">{price(stats?.oracle, decimals)}</Metric>
+        {botMid !== null && (
+          <Metric label="Book mid (bot)" title="The middle of best bid and ask from the bot's last book check (on-chain read)">
+            {price(botMid, decimals)}
+          </Metric>
+        )}
         <Metric label="24h change">
           <span className={tone}>{diff === null ? "--" : `${diff >= 0 ? "+" : "−"}${price(Math.abs(diff), decimals)} (${pct(ch)})`}</span>
         </Metric>
@@ -74,6 +90,17 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, on
         </Metric>
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-4">
+        {stream !== "off" && (
+          <span className="flex items-center gap-2 text-[12px] text-muted" title="The bot's Yellowstone stream of the market's transactions: fills reach the grid as they land">
+            <span className={`size-2 rounded-full ${STREAM[stream].dot}`} aria-hidden />
+            {STREAM[stream].label}
+          </span>
+        )}
+        {push === "polling" && (
+          <span className="text-[12px] text-warning" title="The page lost the bot's push channel and reads its state every 5 s until it reconnects">
+            Updates: polling
+          </span>
+        )}
         <button type="button" onClick={grid?.status === "halted" ? onHalt : undefined} className={`flex items-center gap-2 text-[12px] ${status.text} ${grid?.status === "halted" ? "cursor-pointer" : "cursor-default"}`}>
           <span className={`size-2 rounded-full ${status.dot} ${grid?.status === "running" ? "animate-pulse" : ""}`} />
           Grid {status.label}

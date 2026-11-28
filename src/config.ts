@@ -25,7 +25,7 @@ const configSchema = z
     keypairPath: z.string().min(1).nullable().default(null),
     dataDir: z.string().min(1).default("./data"),
     priorityFee: z.enum(["low", "medium", "high"]).default("high"),
-    bookCheckSeconds: z.number().int().min(5).default(60),
+    bookCheckSeconds: z.number().int().min(5).default(300),
     port: z.number().int().min(1).max(65_535).default(8787),
     /** Triton's published rates; the RPC page's cost is an estimate from these. */
     pricing: z.object({ perMillionCalls: z.number().nonnegative(), perGb: z.number().nonnegative() }).default({ perMillionCalls: 10, perGb: 0.08 }),

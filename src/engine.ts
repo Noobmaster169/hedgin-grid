@@ -1,6 +1,6 @@
 import { closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./copied/types.js";
-import { type Action, type Side, type Fill, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, initialActions, reconcile, usdPerTick } from "./grid.js";
+import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, initialActions, missedFills, reconcile, usdPerTick } from "./grid.js";
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */
 export interface EngineDeps {
@@ -16,17 +16,24 @@ export interface EngineDeps {
   /** One reduce-only, fill-or-kill market order (capped 50 bps through the top of book). */
   /** `mayLand`: sent, but its status could not be read; it may still land. */
   closeMarket(symbol: string, side: Side, lots: number): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string; mayLand?: boolean }>;
+  /** Our taker fill in a confirmed transaction (`quoteUsd` = its total value); null when it has none. */
+  takerFill(symbol: string, signature: string): Promise<{ side: Side; lots: number; quoteUsd: number } | null>;
   /** Our orders, read from a node at `minSlot` or later; `slot` is the slot it was read at. */
   readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
   readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
+  /** Asks for a book check soon (main runs one about 2 s later; repeated asks collapse into one). */
+  requestCheck(): void;
+  /** Anything the page shows changed: the grid, the log or the view. */
+  changed?(): void;
   save(s: GridState | null): void;
   load(): GridState | null;
   log(line: { t: number; msg: string }): void;
   sleep(ms: number): Promise<void>;
 }
 
-export type EngineFill = Fill & { slot: number };
+/** `positionAfterLots`: our position in the market once this fill settled, when the event carries it. */
+export type EngineFill = Fill & { slot: number; positionAfterLots?: number };
 export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string; mayLand?: boolean };
 const KEEP_LOG = 200;
 const KEEP_FILLS = 500;
@@ -58,14 +65,34 @@ export class Engine {
     return next;
   }
 
+  private addFills(records: FillRecord[]) {
+    if (this.grid && records.length) this.grid = { ...this.grid, fills: [...(this.grid.fills ?? []), ...records].slice(-KEEP_FILLS) };
+  }
+
+  /** Records a close's fill on the grid of that market. Display only: a failed read is logged, never fatal. */
+  private async recordClose(symbol: string, signature: string) {
+    try {
+      const f = await this.deps.takerFill(symbol, signature);
+      const g = this.grid;
+      if (!f || f.lots <= 0 || !g || g.config.symbol !== symbol) return;
+      const avgTicks = f.quoteUsd / (f.lots / 10 ** g.market.baseLotsDecimals) / usdPerTick(g.market);
+      this.addFills([{ t: this.deps.now(), side: f.side, priceTicks: Math.round(avgTicks * 1e6) / 1e6, lots: f.lots, counter: null, via: "close" }]);
+      this.save();
+    } catch (e) {
+      this.log(`could not read the close's fill price: ${msg(e)}`);
+    }
+  }
+
   private log(msg: string) {
     const line = { t: this.deps.now(), msg };
     this.lines = [...this.lines, line].slice(-KEEP_LOG);
     this.deps.log(line);
+    this.deps.changed?.();
   }
 
   private save() {
     this.deps.save(this.grid);
+    this.deps.changed?.();
   }
 
   private price(ticks: number) {
@@ -101,7 +128,10 @@ export class Engine {
         firstSignature ??= r.signature;
         this.txSlot = Math.max(this.txSlot, r.slot);
       }
-      else this.log(`place ${a.side} ${this.lotsText(a.lots)} @ ${this.price(a.priceTicks)} failed: ${r.error} (the next book check retries)`);
+      else {
+        this.log(`place ${a.side} ${this.lotsText(a.lots)} @ ${this.price(a.priceTicks)} failed: ${r.error} (a book check retries it shortly)`);
+        this.deps.requestCheck();
+      }
     }
     return firstSignature;
   }
@@ -196,6 +226,7 @@ export class Engine {
       }
       this.txSlot = Math.max(this.txSlot, r.slot);
       this.log(`close: ${side} ${this.lotsText(lots)} @ market (reduce-only) → ${r.signature}`);
+      await this.recordClose(symbol, r.signature);
       return { lots, side, signature: r.signature };
     } catch (e) {
       this.log(`close failed: ${msg(e)}. The position is unchanged.`);
@@ -221,10 +252,19 @@ export class Engine {
       if (!this.grid || this.grid.status !== "running") return;
       if (f.slot <= this.checkedSlot) return; // the last book check already counted it
       const before = this.grid.e;
-      const r = applyFill(this.grid, f);
+      const s0 = this.grid;
+      const r = applyFill(s0, f);
       const placed = r.actions.find((a): a is PlaceAction => a.kind === "place");
       const record = { t: this.deps.now(), side: f.side, priceTicks: f.priceTicks, lots: f.lots, counter: placed ? { side: placed.side, priceTicks: placed.priceTicks } : null };
       this.grid = r.state === this.grid ? r.state : { ...r.state, fills: [...(r.state.fills ?? []), record].slice(-KEEP_FILLS) };
+      if (f.positionAfterLots !== undefined) {
+        // the event says where the position stands: show it without a read, and check now if the grid can't explain it
+        this.view = { ...this.view, positionLots: f.positionAfterLots, at: this.deps.now() };
+        if (r.state !== s0 && f.positionAfterLots !== expectedPosition(r.state)) {
+          this.log(`fill: position ${this.lotsText(f.positionAfterLots)} is not what the grid expects; checking the book now`);
+          this.deps.requestCheck();
+        }
+      }
       this.save();
       if (r.state.e === before && !r.actions.length) {
         this.log(`partial fill: ${f.side} ${this.lotsText(f.lots)} @ ${this.price(f.priceTicks)}`);
@@ -262,7 +302,12 @@ export class Engine {
       }
       this.checkedSlot = Math.max(this.checkedSlot, slot);
       this.grid = r.state;
-      if (r.state.e !== g.e) this.log(`book check: fills the stream missed, grid moved from level ${g.e} to ${r.state.e}`);
+      if (r.state.e !== g.e) {
+        const m = missedFills(g, r.state, this.deps.now());
+        this.grid = { ...this.grid, roundTrips: this.grid.roundTrips + m.roundTrips, spreadUsd: this.grid.spreadUsd + m.spreadUsd };
+        this.addFills(m.records);
+        this.log(`book check: fills the stream missed, grid moved from level ${g.e} to ${r.state.e}`);
+      }
       this.save();
       const places = r.actions.filter((a) => a.kind === "place").length;
       if (places && !r.actions.some((a) => a.kind === "halt")) this.log(`book check: placing ${places} missing order${places > 1 ? "s" : ""}`);

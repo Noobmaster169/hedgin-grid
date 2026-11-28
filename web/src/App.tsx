@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Chart } from "./components/Chart";
 import { type GridForm, GridPanel, type ModalName } from "./components/GridPanel";
 import { Header } from "./components/Header";
+import { MarketPanel } from "./components/MarketPanel";
 import { MarketPicker } from "./components/MarketPicker";
 import { BottomPanel } from "./components/BottomPanel";
 import { Splitter, usePaneSize } from "./components/Splitter";
@@ -14,7 +15,7 @@ import { StopModal } from "./components/modals/StopModal";
 import { useBotState, useMarkets } from "./hooks/useBotState";
 import { useMarketStats } from "./hooks/useMarketStats";
 import { useTraderView } from "./hooks/useTraderView";
-import { api, priceDecimals } from "./lib/api";
+import { priceDecimals, tickUsd } from "./lib/api";
 import { estimate } from "./lib/estimates";
 import { defaultRange, linesForGrid, markersForFills, previewLines } from "./lib/gridLines";
 
@@ -27,7 +28,7 @@ function readSymbol() {
 }
 
 export default function App() {
-  const { state, error, refresh } = useBotState();
+  const { state, error, refresh, push } = useBotState();
   const markets = useMarkets();
   const stats = useMarketStats();
   const grid = state?.grid ?? null;
@@ -52,15 +53,10 @@ export default function App() {
     setForm((f) => ({ ...f, lower: Number(r.lower.toFixed(decimals)), upper: Number(r.upper.toFixed(decimals)), for: symbol }));
   }, [mark, symbol, decimals, form.for]);
 
-  // the position on this market, from Phoenix (free): drives the leftover row and the Position modal
-  const traderView = useTraderView(state?.trader, symbol, 10_000);
-  const [rpcProjected, setRpcProjected] = useState<number | null>(null);
-  useEffect(() => {
-    const load = () => api.rpcUsage("24h").then((r) => setRpcProjected(r.projected30dUsd), () => undefined);
-    void load();
-    const t = setInterval(load, 30_000);
-    return () => clearInterval(t);
-  }, []);
+  // the position on this market, from Phoenix (free): re-read when Phoenix pushes a change, P&L follows the live mark
+  const traderView = useTraderView(state?.trader, state?.vault, symbol, mark);
+  // pushed by the bot once a minute
+  const rpcProjected = state?.live?.rpcProjected30dUsd ?? null;
 
   const est = useMemo(
     () =>
@@ -81,6 +77,9 @@ export default function App() {
     [form, market, mark],
   );
   const showGrid = grid && grid.status !== "stopped" && grid.config.symbol === symbol;
+  const ourPrices = useMemo(() => (showGrid ? Object.values(grid.resting).map((r) => r.priceTicks * tickUsd(grid.market)) : []), [showGrid, grid]);
+  // the bot's own book mid (from its last book check), shown next to Phoenix's mark while a grid runs here
+  const botMid = showGrid && state?.view.midTicks != null ? state.view.midTicks * tickUsd(grid.market) : null;
   const lines = useMemo(() => (showGrid ? linesForGrid(grid) : form.for === symbol && Number.isFinite(form.lower) && Number.isFinite(form.upper) && form.upper > form.lower ? previewLines(form.lower, form.upper, form.levels || 1, mark) : []), [showGrid, grid, form, mark, symbol]);
   const markers = useMemo(() => (grid && grid.config.symbol === symbol ? markersForFills(grid) : []), [grid, symbol]);
   const pick = (s: string) => {
@@ -95,7 +94,7 @@ export default function App() {
 
   return (
     <div className="flex min-h-dvh flex-col lg:h-dvh lg:overflow-hidden">
-      <Header symbol={symbol} market={market} stats={stats.get(symbol)} decimals={decimals} grid={grid} rpcProjected={rpcProjected} onPickMarket={() => setModal("market")} onHalt={() => setModal("halt")} onRpc={() => setModal("rpc")} />
+      <Header symbol={symbol} market={market} stats={stats.get(symbol)} decimals={decimals} grid={grid} rpcProjected={rpcProjected} botMid={botMid} stream={state?.live?.stream ?? "off"} push={push} onPickMarket={() => setModal("market")} onHalt={() => setModal("halt")} onRpc={() => setModal("rpc")} />
       {state?.simulated && (
         <div className="border-b border-warning/40 bg-warning/10 px-4 py-1.5 text-[12px] text-warning">
           <span className="font-semibold">Simulation.</span> This is the dev server on a fake exchange: fills are made up and nothing is sent to Phoenix. The real bot runs on its own port (config.json, default 8787).
@@ -104,9 +103,14 @@ export default function App() {
       {error && <div className="border-b border-danger/40 bg-danger-soft px-4 py-1.5 text-[12px] text-danger">Cannot reach the bot: {error}</div>}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <div className="contents lg:flex lg:min-w-0 lg:flex-1 lg:flex-col">
-          <main className="h-[50vh] min-h-0 lg:h-auto lg:flex-1">
-            <Chart symbol={symbol} precision={decimals} lines={lines} markers={markers} handles={running || grid?.status === "halted" ? undefined : { lower: form.lower, upper: form.upper, onChange: setRange }} />
-          </main>
+          <div className="flex min-h-0 flex-col lg:flex-1 lg:flex-row">
+            <main className="h-[50vh] min-h-0 lg:h-auto lg:min-w-0 lg:flex-1">
+              <Chart symbol={symbol} precision={decimals} lines={lines} markers={markers} handles={running || grid?.status === "halted" ? undefined : { lower: form.lower, upper: form.upper, onChange: setRange }} />
+            </main>
+            <div className="h-[460px] shrink-0 border-t border-border lg:h-auto lg:w-[280px] lg:border-t-0 lg:border-l">
+              <MarketPanel symbol={symbol} market={market} decimals={decimals} ourPrices={ourPrices} live={state?.live} />
+            </div>
+          </div>
           <Splitter pane="bottom" onResize={setBottomPx} />
           <div className="order-last h-[260px] border-t border-border lg:border-t-0 lg:order-none lg:h-[var(--bottom-px)] lg:shrink-0" style={{ "--bottom-px": `${bottomPx}px` } as React.CSSProperties}>
             <BottomPanel state={state} symbol={symbol} view={traderView} mark={mark} decimals={decimals} onPosition={() => setModal("position")} onFills={() => setModal("fills")} />

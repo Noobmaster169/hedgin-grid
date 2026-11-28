@@ -17,7 +17,7 @@ type Message = { channel?: string } & Record<string, unknown>;
 type Handler = (m: Message) => void;
 
 interface Sub {
-  subscription: Record<string, string>;
+  subscription: Record<string, string | number>;
   /** Server messages carry a different shape per channel, so each subscriber says which ones are its own. */
   listeners: Set<{ match: (m: Message) => boolean; handler: Handler }>;
 }
@@ -36,7 +36,7 @@ class PhoenixSocket {
     for (const l of this.statusListeners) l(s);
   }
 
-  private send(type: "subscribe" | "unsubscribe", subscription: Record<string, string>) {
+  private send(type: "subscribe" | "unsubscribe", subscription: Record<string, string | number>) {
     if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type, subscription }));
   }
 
@@ -72,7 +72,7 @@ class PhoenixSocket {
     ws.onerror = () => ws.close();
   }
 
-  subscribe(subscription: Record<string, string>, match: (m: Message) => boolean, handler: Handler): () => void {
+  subscribe(subscription: Record<string, string | number>, match: (m: Message) => boolean, handler: Handler): () => void {
     const key = JSON.stringify(subscription);
     let sub = this.subs.get(key);
     if (!sub) {

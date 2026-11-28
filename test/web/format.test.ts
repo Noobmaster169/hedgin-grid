@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { amount, bytes, price, usd } from "../../web/src/lib/format.js";
+import { age, amount, bytes, price, usd } from "../../web/src/lib/format.js";
 
 describe("page number formatting", () => {
   it("missing values, zero and negative zero", () => {
@@ -32,5 +32,23 @@ describe("page number formatting", () => {
     expect(bytes(999)).toBe("999 B");
     expect(bytes(1_570_000)).toBe("1.57 MB");
     expect(bytes(3.1e9)).toBe("3.10 GB");
+  });
+});
+
+describe("age", () => {
+  const now = 1_000_000_000;
+  it("age shows how long ago, in the largest whole unit", () => {
+    expect(age(now - 400, now)).toBe("0s");
+    expect(age(now - 12_300, now)).toBe("12s");
+    expect(age(now - 59_999, now)).toBe("59s");
+    expect(age(now - 60_000, now)).toBe("1m");
+    expect(age(now - 3_599_000, now)).toBe("59m");
+    expect(age(now - 7_200_000, now)).toBe("2h");
+    expect(age(now - 3 * 86_400_000, now)).toBe("3d");
+  });
+
+  it("age never goes negative and dashes a missing time", () => {
+    expect(age(now + 800, now)).toBe("0s");
+    expect(age(null, now)).toBe("--");
   });
 });

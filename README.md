@@ -10,11 +10,19 @@ Design: [docs/superpowers/specs/2026-11-27-perps-grid-design.md](docs/superpower
 ## How it works
 
 - **Fills come from Triton's Dragon's Mouth gRPC stream.** It carries every confirmed transaction on the
-  market's orderbook. The bot decodes Phoenix's fill events and keeps the ones where our vault's trader
-  was the maker, then places the counter order within about a slot. Bandwidth is about $2.50/month on SOL.
-- **A full check runs every 60 s**, at startup and after a stream reconnect. It reads the orderbook (1.2 MB) and the vault's settled position. The **position is the
-  truth**: the grid works out where it should be from the position and re-places any missing order.
-  This covers fills the stream missed and orders Phoenix's risk engine cancelled. It costs about $5.50/month.
+  market's orderbook. The bot decodes Phoenix's fill events (tag 3 and tag 5 maker fills, tag 6 for our
+  own market orders) and places the counter order within about a slot. Every fill event carries the
+  position after it, so the position shown stays current without an RPC read; a position the grid can't
+  explain triggers a book check about 2 s later. Bandwidth is about $0.25–2.50/month depending on the market.
+- **A full check runs every 5 min**, at startup, after a stream reconnect and about 2 s after a failed order.
+  It reads the orderbook (1.6 MB) and the vault's settled position. The **position is the
+  truth**: the grid works out where it should be from the position, records any fills the stream missed
+  ("found by book check") and re-places any missing order. This covers orders Phoenix's risk engine
+  cancelled too. It costs about $1.20/month (it was $5.90 at the old 60 s).
+- **The page is pushed, not polled.** The bot sends its full state on every change over server-sent events
+  (`GET /api/events`); the page only polls `/api/state` while that connection is down. Market data comes
+  straight from Phoenix's public websocket in the browser: mark and stats, candles, order book, trades and
+  the vault's `traderState` (which triggers re-reading the position view). None of it costs RPC.
 - **The grid halts** when something doesn't add up, and cancels all its orders. The position is left as it is.
   - the position changed outside the grid (liquidation, ADL or a manual trade)
   - an order on the book that the grid didn't place
@@ -44,7 +52,7 @@ example to use Riptide (`https://riptide.rpcpool.com:443`). Your Triton account 
 
 | Setting | Default | What it does |
 |---|---|---|
-| `bookCheckSeconds` | `60` | how often the full book and position check runs |
+| `bookCheckSeconds` | `300` | how often the full book and position check runs (a safety net: the fill stream drives the grid, and a check also runs on stream reconnect, ~2 s after a failed order, and when a fill shows a position the grid cannot explain) |
 | `port` | `8787` | the page's port |
 | `priorityFee` | `"high"` | priority fee level for transactions |
 | `pricing` | `{ "perMillionCalls": 10, "perGb": 0.08 }` | the rates the RPC page uses to estimate cost |

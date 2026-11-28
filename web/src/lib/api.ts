@@ -3,7 +3,8 @@ export type Side = "buy" | "sell";
 export type Range = "1h" | "24h" | "7d" | "30d";
 export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
-export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null }
+/** `via`: absent = the fill stream; "book" = found by a book check; "close" = our market close (average price). */
+export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close" }
 export interface GridStateJson {
   config: GridConfig;
   market: { tickSize: number; baseLotsDecimals: number };
@@ -22,6 +23,10 @@ export interface GridStateJson {
   basePositionLots: number;
   fills: FillRecord[];
 }
+/** A trade the bot's fill stream decoded on the running market; `blockTime` = when it landed (ms), null for a moment after; `t` = when it arrived. */
+export interface LiveTrade { signature: string; t: number; blockTime?: number | null; takerSide: Side; lots: number; priceTicks: number; ours: boolean }
+/** The bot's live feed: the fill stream's status ("off" while no grid runs) and its latest trades. */
+export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
 export interface BotState {
   grid: GridStateJson | null;
   /** The engine's log lines. */
@@ -30,6 +35,8 @@ export interface BotState {
   vault: string;
   trader: string;
   bookCheckSeconds: number;
+  /** Absent from bots older than the live feed. */
+  live?: LiveState;
   /** Set only by scripts/dev-server.ts: a fake exchange, nothing reaches Phoenix. */
   simulated?: boolean;
 }

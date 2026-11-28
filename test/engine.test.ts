@@ -21,6 +21,8 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     cancels: 0,
     logs: [] as string[],
     bookMinSlots: [] as number[],
+    checkRequests: 0,
+    changes: 0,
     closes: [] as string[],
     positionMinSlots: [] as number[],
     slot: () => slot,
@@ -30,7 +32,7 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
       const o = x.book.splice(i, 1)[0]!;
       x.position += o.side === "buy" ? o.remainingLots : -o.remainingLots;
       slot += 1;
-      return { seq, side: o.side, priceTicks, lots: o.remainingLots, slot };
+      return { seq, side: o.side, priceTicks, lots: o.remainingLots, slot, positionAfterLots: x.position };
     },
   };
   const deps: EngineDeps = {
@@ -54,6 +56,9 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
       slot += 1;
       return { ok: true, signature: `close${x.closes.length}`, slot };
     },
+    takerFill: async () => null,
+    requestCheck: () => void x.checkRequests++,
+    changed: () => void x.changes++,
     cancelAll: async () => {
       x.cancels++;
       x.book = [];
@@ -290,6 +295,76 @@ describe("Engine", () => {
     expect(x.saved?.fills.at(-1)?.priceTicks).toBe(T(99));
   });
 
+  it("a fill only the book check saw is recorded, marked as found by the check", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.fill(T(99), "missed:0");
+    await e.check();
+    expect(e.state().grid?.fills).toEqual([{ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, via: "book" }]);
+    expect(x.saved?.fills).toHaveLength(1);
+  });
+
+  it("a round trip only the book check saw is counted", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    x.fill(T(100), "missed:0"); // the counter sell fills while the stream is down
+    await e.check();
+    expect(e.state().grid?.roundTrips).toBe(1);
+    expect(e.state().grid?.fills.at(-1)).toMatchObject({ side: "sell", priceTicks: T(100), via: "book" });
+  });
+
+  it("a fill seen by both the stream and the check is recorded once", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const f = x.fill(T(99), "s1:0");
+    await Promise.all([e.check(), e.onFill(f)]);
+    await e.check();
+    expect(e.state().grid?.fills).toHaveLength(1);
+  });
+
+  it("a failed place asks for an early book check", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    expect(x.checkRequests).toBe(0);
+    deps.place = async () => ({ ok: false, error: "blockhash expired" });
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(x.checkRequests).toBe(1);
+  });
+
+  it("a stream fill updates the position shown, with no read", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const reads = x.positionMinSlots.length;
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(e.state().view.positionLots).toBe(SIZE);
+    expect(x.positionMinSlots.length).toBe(reads);
+    expect(x.checkRequests).toBe(0);
+  });
+
+  it("a stream fill whose position the grid can't explain asks for an early check", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const f = x.fill(T(99), "s1:0");
+    await e.onFill({ ...f, positionAfterLots: f.positionAfterLots + 5 });
+    expect(x.checkRequests).toBe(1);
+  });
+
+  it("the engine reports each change", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const before = x.changes;
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(x.changes).toBeGreaterThan(before);
+  });
+
   it("a partial fill is recorded without a counter order", async () => {
     const { deps } = fakeExchange();
     const e = new Engine(deps);
@@ -403,6 +478,43 @@ describe("Engine", () => {
     expect(x.cancels).toBe(before + 1);
     expect(x.closes).toEqual(["SOL buy 30"]);
     expect(r).toMatchObject({ side: "buy", lots: 30 });
+  });
+
+  it("stop with close records the close at its average price", async () => {
+    const { x, deps } = fakeExchange();
+    const sigs: string[] = [];
+    deps.takerFill = async (_sym, sig) => (sigs.push(sig), { side: "sell", lots: SIZE, quoteUsd: 0.49 * 99.5 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    await e.stop({ close: true });
+    expect(sigs).toEqual(["close1"]);
+    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "sell", priceTicks: 9950, lots: SIZE, counter: null, via: "close" });
+    expect(x.saved?.fills.at(-1)?.via).toBe("close");
+  });
+
+  it("a close whose fill can't be read still succeeds, without a record", async () => {
+    const { x, deps } = fakeExchange();
+    deps.takerFill = async () => {
+      throw new Error("rpc down");
+    };
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const r = await e.stop({ close: true });
+    expect(r.closed).toMatchObject({ side: "sell", lots: SIZE });
+    expect(e.state().grid?.fills.at(-1)?.via).toBeUndefined();
+  });
+
+  it("closing a position on another market records nothing on the grid", async () => {
+    const { x, deps } = fakeExchange();
+    deps.takerFill = async () => ({ side: "buy", lots: 30, quoteUsd: 30 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.stop();
+    x.position = -30;
+    await e.closePosition("BTC");
+    expect(e.state().grid?.fills).toEqual([]);
   });
 
   it("a close that may still land says so", async () => {

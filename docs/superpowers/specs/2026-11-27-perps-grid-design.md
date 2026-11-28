@@ -298,7 +298,7 @@ by purpose: book-check 1.51 GB · stream 3.10 GB · position 4 MB · orders 1 MB
 
 `.env` (never committed): `VAULT_ADDRESS`, `DELEGATE_PRIVATE_KEY` (or `DELEGATE_KEYPAIR_PATH`),
 `RPC_URL` (Triton HTTPS), `GRPC_URL`, `GRPC_TOKEN` (Triton Dragon's Mouth). `config.json` is optional:
-`priorityFee`, `bookCheckSeconds` (60), `port` (8787), `pricing` (`{ perMillionCalls: 10, perGb: 0.08 }`).
+`priorityFee`, `bookCheckSeconds` (300; was 60 before the fill stream decoded every fill layout), `port` (8787), `pricing` (`{ perMillionCalls: 10, perGb: 0.08 }`).
 
 ### Testing
 

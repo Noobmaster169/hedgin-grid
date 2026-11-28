@@ -8,6 +8,7 @@ import { createServer as httpServer } from "node:http";
 import { extname, join } from "node:path";
 import { Engine } from "../src/engine.js";
 import type { GridState, OurOrder } from "../src/grid.js";
+import { LiveHub } from "../src/live.js";
 import { Meter } from "../src/meter.js";
 import { createServer } from "../src/server.js";
 
@@ -28,6 +29,7 @@ let position = 0;
 let slot = 1;
 let saved: GridState | null = null;
 let n = 0;
+let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number } | null = null;
 let px = Math.round(mark0 / tickUsd);
 const engine = new Engine({
   now: Date.now,
@@ -39,34 +41,49 @@ const engine = new Engine({
   closeMarket: async (_s, side, lots) => {
     meter.record("sendTransaction", 1, 1_300, "close");
     position += side === "buy" ? lots : -lots;
+    lastClose = { side, lots, quoteUsd: (lots / 10 ** sol.baseLotsDecimals) * px * tickUsd };
     return { ok: true as const, signature: `devclose${++n}`, slot: ++slot };
   },
+  takerFill: async () => (meter.record("getTransaction", 1, 3_000, "close"), lastClose),
   readBook: async () => (meter.record("getAccountInfo", 1, 1_580_288, "book-check"), { orders: book.map((o) => ({ ...o })), midTicks: px, slot }),
   readPosition: async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { positionLots: position, collateralUsd: 1240.5, slot }),
   save: (s) => void (saved = s),
   load: () => saved,
   log: (l) => console.log(l.msg),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  requestCheck: () => void setTimeout(() => void engine.check(), 2_000),
+  changed: () => hub.changed(),
 });
+const snapshot = (): object => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true, live: hub.live() });
+const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
+hub.setRpcProjected(meter.report("24h").projected30dUsd);
 setInterval(() => {
   meter.record("grpc:transactions", 9, 9 * 4_000, "stream");
   const g = engine.state().grid;
+  hub.setStream(g?.status === "running" ? "live" : "off");
   if (g?.status !== "running") return;
   const step = g.levelTicks[1]! - g.levelTicks[0]!;
   px += Math.round((Math.random() - 0.5) * step * 1.6);
   const hit = book.filter((o) => (o.side === "buy" ? o.priceTicks >= px : o.priceTicks <= px)).sort((a, b) => Math.abs(a.priceTicks - px) - Math.abs(b.priceTicks - px))[0];
+  // the fake chain's block lands now: its trades show their age from this moment
+  hub.setBlockTime(slot, Date.now());
+  // someone else's trade near the price, so the trades list moves (a fake transaction signature)
+  hub.addTrades("SOL", [{ signature: `devtrade${++n}`, slot, takerSide: Math.random() < 0.5 ? "buy" : "sell", lots: 1 + Math.floor(Math.random() * 50), priceTicks: px, ours: false }]);
   if (!hit) return;
   book = book.filter((o) => o !== hit);
   position += hit.side === "buy" ? hit.remainingLots : -hit.remainingLots;
   slot += 1;
-  void engine.onFill({ seq: `devfill${slot}:0`, side: hit.side, priceTicks: hit.priceTicks, lots: hit.remainingLots, slot });
+  hub.setBlockTime(slot, Date.now());
+  hub.addTrades("SOL", [{ signature: `devfill${slot}`, slot, takerSide: hit.side === "buy" ? "sell" : "buy", lots: hit.remainingLots, priceTicks: hit.priceTicks, ours: true }]);
+  void engine.onFill({ seq: `devfill${slot}:0`, side: hit.side, priceTicks: hit.priceTicks, lots: hit.remainingLots, slot, positionAfterLots: position });
 }, 3_000);
 setInterval(() => void engine.check(), 20_000);
 
 const WEB = join(process.cwd(), "web", "dist");
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 const inner = createServer({
-  state: async () => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true }),
+  state: async () => snapshot(),
+  subscribe: (push) => hub.subscribe(push),
   start: (c) => engine.start(c),
   stop: (o) => engine.stop(o),
   markets: () => [{ symbol: "SOL", tickSize: sol.tickSize, baseLotsDecimals: sol.baseLotsDecimals, makerFee: sol.makerFee, takerFee: sol.takerFee, maxLeverage: (market as { maxLeverage: number }).maxLeverage, name: sol.metadata?.name, logoUri: sol.metadata?.logoUri, maintenanceFraction: 0.02 }],

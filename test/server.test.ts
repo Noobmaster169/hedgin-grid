@@ -4,8 +4,10 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type ServerDeps, createServer, parseGridConfig } from "../src/server.js";
 
 const calls: { start: unknown[]; stop: unknown[]; range: string[]; close: string[] } = { start: [], stop: [], range: [], close: [] };
+const pushers = new Set<(v: unknown) => void>();
 const deps: ServerDeps = {
   state: async () => ({ grid: null }),
+  subscribe: (push) => (pushers.add(push), () => void pushers.delete(push)),
   start: async (cfg) => (calls.start.push(cfg), { ok: true }),
   stop: async (opts) => (calls.stop.push(opts), { ok: true, closed: opts.close ? { nothing: "nothing to close" } : undefined }),
   markets: () => [{ symbol: "SOL", tickSize: 1, baseLotsDecimals: 2, makerFee: 0, takerFee: 0.0005, maxLeverage: 10 }],
@@ -55,6 +57,32 @@ describe("server", () => {
     expect(await (await fetch(`${base}/api/rpc-usage`)).json()).toEqual({ range: "24h" });
     expect(await (await fetch(`${base}/api/rpc-usage?range=7d`)).json()).toEqual({ range: "7d" });
     expect(await (await fetch(`${base}/api/rpc-usage?range=bogus`)).json()).toEqual({ range: "24h" });
+  });
+
+  it("GET /api/events streams the state now, then every push, and lets go on disconnect", async () => {
+    const res = await new Promise<import("node:http").IncomingMessage>((resolve, reject) => {
+      const r = request(`${base}/api/events`, resolve);
+      r.on("error", reject);
+      r.end();
+    });
+    expect(res.headers["content-type"]).toMatch(/text\/event-stream/);
+    expect(res.headers["x-accel-buffering"]).toBe("no");
+    let text = "";
+    const until = (needle: string) =>
+      new Promise<void>((resolve) => {
+        const on = (c: Buffer) => {
+          text += c.toString();
+          if (text.includes(needle)) (res.off("data", on), resolve());
+        };
+        res.on("data", on);
+      });
+    await until('data: {"grid":null}\n\n');
+    expect(pushers.size).toBe(1);
+    for (const p of pushers) p({ grid: { e: 3 } });
+    await until('data: {"grid":{"e":3}}\n\n');
+    res.destroy();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(pushers.size).toBe(0);
   });
 
   it("serves the pages and 404s the rest", async () => {

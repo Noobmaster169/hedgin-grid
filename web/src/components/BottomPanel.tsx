@@ -1,6 +1,7 @@
 import { type ReactNode, useState } from "react";
 import type { TraderView } from "../hooks/useTraderView";
 import { type BotState, lotsToBase, tickUsd } from "../lib/api";
+import { fillNote } from "../lib/fills";
 import { amount, price, time, usd } from "../lib/format";
 
 type Tab = "positions" | "orders" | "fills";
@@ -85,14 +86,14 @@ export function BottomPanel({ state, symbol, view, mark, decimals, onPosition, o
           ))}
         {tab === "fills" &&
           (fills.length ? (
-            <Table head={["Time", "Side", "Price", "Amount", "Counter order"]}>
+            <Table head={["Time", "Side", "Price", "Amount", "Note"]}>
               {fills.slice(0, 50).map((f, i) => (
                 <tr key={`${f.t}:${i}`} className="border-t border-border">
                   <td className="py-2 text-muted">{time(f.t)}</td>
                   <td className={f.side === "buy" ? "text-up" : "text-down"}>{f.side === "buy" ? "Buy" : "Sell"}</td>
                   <td>{price(f.priceTicks * t, decimals)}</td>
                   <td>{amount(lotsToBase(f.lots, g!.market), mark)} {symbol}</td>
-                  <td className="text-muted">{f.counter ? `${f.counter.side} @ ${price(f.counter.priceTicks * t, decimals)}` : "--"}</td>
+                  <td className="text-muted">{fillNote(f, (ticks) => price(ticks * t, decimals))}</td>
                 </tr>
               ))}
             </Table>

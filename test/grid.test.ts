@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Action, type GridState, type OurOrder, applyFill, buildGrid, initialActions, reconcile } from "../src/grid.js";
+import { type Action, type GridState, type OurOrder, applyFill, buildGrid, expectedPosition, initialActions, missedFills, reconcile } from "../src/grid.js";
 
 // 1 tick = $0.01 (tickSize 100, 2 base-lot decimals); 1 base = 100 lots
 const M = { tickSize: 100, baseLotsDecimals: 2 };
@@ -207,3 +207,50 @@ describe("reconcile", () => {
   });
 });
 
+
+describe("missedFills", () => {
+  it("missedFills records each buy level the empty level passed, highest first", () => {
+    const g = grid();
+    const r = reconcile(g, bookOf(g, [9, 8]), 2 * SIZE);
+    expect(r.state.e).toBe(8);
+    const m = missedFills(g, r.state, NOW);
+    expect(m.records).toEqual([
+      { t: NOW, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, via: "book" },
+      { t: NOW, side: "buy", priceTicks: T(98), lots: SIZE, counter: { side: "sell", priceTicks: T(99) }, via: "book" },
+    ]);
+    expect(m.roundTrips).toBe(0);
+  });
+
+  it("missedFills records sells when the empty level moved up", () => {
+    const g = grid();
+    const r = reconcile(g, bookOf(g, [11]), -SIZE);
+    expect(missedFills(g, r.state, NOW).records).toEqual([{ t: NOW, side: "sell", priceTicks: T(101), lots: SIZE, counter: { side: "buy", priceTicks: T(100) }, via: "book" }]);
+  });
+
+  it("missedFills counts a filled counter order as a round trip", () => {
+    const g = grid();
+    const afterBuy = applyFill(g, fill("buy", T(99))).state; // e = 9, sell@10 is a counter order
+    const r = reconcile(afterBuy, bookOf(afterBuy, [10]), 0);
+    expect(r.state.e).toBe(10);
+    const m = missedFills(afterBuy, r.state, NOW);
+    expect(m.records).toHaveLength(1);
+    expect(m.roundTrips).toBe(1);
+    expect(m.spreadUsd).toBeCloseTo(1 * (SIZE / 100));
+  });
+
+  it("missedFills is empty when the empty level did not move", () => {
+    const g = grid();
+    expect(missedFills(g, g, NOW)).toEqual({ records: [], roundTrips: 0, spreadUsd: 0 });
+  });
+});
+
+describe("expectedPosition", () => {
+  it("expectedPosition is the base plus one order per level moved plus partial fills", () => {
+    const g = { ...grid(), basePositionLots: 7 };
+    expect(expectedPosition(g)).toBe(7);
+    const afterBuy = applyFill(g, fill("buy", T(99))).state;
+    expect(expectedPosition(afterBuy)).toBe(7 + SIZE);
+    const partial = applyFill(afterBuy, fill("sell", T(100), 10)).state;
+    expect(expectedPosition(partial)).toBe(7 + SIZE - 10);
+  });
+});

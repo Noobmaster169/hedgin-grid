@@ -10,8 +10,12 @@ export interface MarketParams { tickSize: number; baseLotsDecimals: number }
 export type Side = "buy" | "sell";
 /** Why a grid halted: its position changed outside the grid, an order it didn't place, an empty book, or a failed start. */
 export type HaltKind = "position" | "order" | "book" | "startup";
-/** One fill of one of our orders, kept for the terminal's chart markers and fills list. */
-export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null }
+/**
+ * One fill of one of our orders, kept for the terminal's chart markers and fills list. `via`: absent = the
+ * fill stream; "book" = a fill the stream missed that a book check found (price = the order's price, time =
+ * when it was found); "close" = our market order closing the position (price = its average).
+ */
+export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close" }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
 export interface GridState {
   config: GridConfig;
@@ -115,6 +119,32 @@ export function applyFill(s0: GridState, f: Fill): { state: GridState; actions: 
   const target = f.side === "buy" ? k + 1 : k - 1;
   if (target < 0 || target >= s.levelTicks.length || s.resting[target]) return { state: s, actions: [] };
   return { state: s, actions: [place(s, target, f.side === "buy" ? "sell" : "buy", true)] };
+}
+
+/** The position a pure grid holds: its base, one order per level the empty level moved, and partial fills. */
+export function expectedPosition(s: GridState): number {
+  const partial = Object.values(s.resting).reduce((sum, r) => sum + (r.side === "buy" ? 1 : -1) * (s.sizeLots - r.remainingLots), 0);
+  return (s.basePositionLots ?? 0) + s.sizeLots * (s.e0 - s.e) + partial;
+}
+
+/**
+ * The fills a book check found: every level the empty level passed between `before` and `after`, in the
+ * order they fill (buys from the top down, sells from the bottom up), each with its counter order. A move
+ * that returned to where it started between two checks leaves no trace and records nothing.
+ */
+export function missedFills(before: GridState, after: GridState, t: number): { records: FillRecord[]; roundTrips: number; spreadUsd: number } {
+  const records: FillRecord[] = [];
+  let roundTrips = 0;
+  const down = after.e < before.e;
+  const step = ((before.config.upper - before.config.lower) / before.config.levels) * (before.sizeLots / lotsPerBase(before.market));
+  for (let k = down ? before.e - 1 : before.e + 1; down ? k >= after.e : k <= after.e; k += down ? -1 : 1) {
+    const r = before.resting[k];
+    const side: Side = down ? "buy" : "sell";
+    const target = down ? k + 1 : k - 1;
+    if (r?.counter) roundTrips += 1;
+    records.push({ t, side, priceTicks: r?.priceTicks ?? before.levelTicks[k]!, lots: before.sizeLots, counter: { side: down ? "sell" : "buy", priceTicks: before.levelTicks[target]! }, via: "book" });
+  }
+  return { records, roundTrips, spreadUsd: roundTrips * step };
 }
 
 /**

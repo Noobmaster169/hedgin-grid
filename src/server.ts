@@ -5,6 +5,8 @@ import type { Range } from "./meter.js";
 /** What the server calls; main.ts wires the engine and the meter. */
 export interface ServerDeps {
   state(): Promise<unknown>;
+  /** Calls `push` with the full state on every change until the returned function is called. */
+  subscribe(push: (state: unknown) => void): () => void;
   start(cfg: GridConfig): Promise<{ ok: true } | { error: string }>;
   stop(opts: { close: boolean }): Promise<unknown>;
   /** Active markets with the fields the terminal needs. */
@@ -17,6 +19,8 @@ export interface ServerDeps {
 }
 
 const RANGES: Range[] = ["1h", "24h", "7d", "30d"];
+/** A comment line now and then keeps idle proxies from closing the event stream. */
+const KEEPALIVE_MS = 20_000;
 const ASSET = /^\/(index\.html|assets\/[\w.-]+\.(js|css|woff2?|svg))$/;
 const MAX_BODY = 16 * 1024;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
@@ -86,6 +90,19 @@ function readBody(req: IncomingMessage): Promise<unknown> {
   });
 }
 
+/** Server-sent events: the state at once, then the full state again on every change (local, so no diffs). */
+async function events(req: IncomingMessage, res: ServerResponse, deps: ServerDeps) {
+  res.writeHead(200, { ...SECURITY, "content-type": "text/event-stream; charset=utf-8", connection: "keep-alive", "x-accel-buffering": "no" });
+  const write = (v: unknown) => res.write(`data: ${jsonSafe(v)}\n\n`);
+  write(await deps.state());
+  const unsubscribe = deps.subscribe(write);
+  const keepalive = setInterval(() => res.write(": keepalive\n\n"), KEEPALIVE_MS);
+  req.on("close", () => {
+    clearInterval(keepalive);
+    unsubscribe();
+  });
+}
+
 /** The pages' HTTP server. The caller listens on 127.0.0.1 only: whoever reaches it can trade. */
 export function createServer(deps: ServerDeps): Server {
   return httpServer(async (req, res) => {
@@ -98,6 +115,7 @@ export function createServer(deps: ServerDeps): Server {
     }
     try {
       if (req.method === "GET" && path === "/api/state") return send(res, 200, await deps.state());
+      if (req.method === "GET" && path === "/api/events") return events(req, res, deps);
       if (req.method === "GET" && path === "/api/markets") return send(res, 200, deps.markets());
       if (req.method === "GET" && path === "/api/rpc-usage") {
         const r = url.searchParams.get("range") as Range;

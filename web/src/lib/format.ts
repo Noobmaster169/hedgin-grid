@@ -55,5 +55,11 @@ export function bytes(v: N): string {
 }
 
 export const time = (t: N): string => (ok(t) ? new Date(t).toLocaleTimeString("en-GB", { hour12: false }) : DASH);
+/** How long ago, in the largest whole unit: 12s, 4m, 3h, 2d. */
+export function age(t: N, now = Date.now()): string {
+  if (!ok(t)) return DASH;
+  const s = Math.max(0, Math.floor((now - t) / 1000));
+  return s < 60 ? `${s}s` : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86_400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86_400)}d`;
+}
 export const ago = (t: N, now = Date.now()): string => (ok(t) ? `${Math.max(0, Math.round((now - t) / 1000))} s ago` : DASH);
 export const short = (s: string | null | undefined): string => (typeof s === "string" && s.length > 10 ? `${s.slice(0, 4)}…${s.slice(-4)}` : (s ?? DASH));

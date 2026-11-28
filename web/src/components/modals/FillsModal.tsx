@@ -1,4 +1,5 @@
 import { type BotState, lotsToBase, tickUsd } from "../../lib/api";
+import { fillNote } from "../../lib/fills";
 import { amount, price, time } from "../../lib/format";
 import { Dialog } from "../Dialog";
 
@@ -20,7 +21,7 @@ export function FillsModal({ open, onClose, state, decimals }: { open: boolean; 
             {r.fill ? (
               <span>
                 <span className={r.fill.side === "buy" ? "text-up" : "text-down"}>{r.fill.side}</span> {amount(lotsToBase(r.fill.lots, g!.market))} {g!.config.symbol} @ {price(r.fill.priceTicks * t, decimals)}
-                {r.fill.counter ? <span className="text-muted"> → {r.fill.counter.side} placed @ {price(r.fill.counter.priceTicks * t, decimals)}</span> : <span className="text-faint"> (partial)</span>}
+                <span className="text-muted"> · {fillNote(r.fill, (ticks) => price(ticks * t, decimals))}</span>
               </span>
             ) : (
               <span className={/^HALT|failed/.test(r.msg!) ? "text-danger" : "text-muted"}>{r.msg}</span>
