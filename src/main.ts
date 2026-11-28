@@ -15,8 +15,15 @@ import { createServer } from "./server.js";
 import { type FillStream, startFillStream } from "./stream.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const WEB = join(ROOT, "web");
-const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
+const WEB = join(ROOT, "web", "dist");
+const TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".svg": "image/svg+xml",
+};
 
 async function main() {
   const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"));
@@ -112,9 +119,17 @@ async function main() {
       syncStream();
       return r;
     },
-    stop: async () => {
-      await engine.stop();
+    stop: async (opts) => {
+      const r = await engine.stop(opts);
       syncStream();
+      return r;
+    },
+    markets: () =>
+      markets.filter((m) => m.active).map((m) => ({ symbol: m.symbol, tickSize: m.tickSize, baseLotsDecimals: m.baseLotsDecimals, makerFee: m.makerFee, takerFee: m.takerFee, maxLeverage: m.maxLeverage })),
+    closePosition: async (symbol) => {
+      if (!markets.some((m) => m.symbol === symbol)) return { status: 400, body: { error: `unknown market ${symbol}` } };
+      const r = await engine.closePosition(symbol);
+      return "status" in r ? { status: r.status, body: { error: r.error } } : "error" in r ? { status: 502, body: r } : { status: 200, body: r };
     },
     rpcUsage: (range) => meter.report(range),
     page: (p) => {

@@ -6,4 +6,8 @@ describe("purposeOf", () => {
     expect(purposeOf("cancel")).toBe("cancel");
     expect(purposeOf("place")).toBe("place-order");
   });
+
+  it("purposeOf maps close", () => {
+    expect(purposeOf("close")).toBe("close");
+  });
 });

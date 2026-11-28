@@ -6,13 +6,18 @@ import type { Range } from "./meter.js";
 export interface ServerDeps {
   state(): Promise<unknown>;
   start(cfg: GridConfig): Promise<{ ok: true } | { error: string }>;
-  stop(): Promise<void>;
+  stop(opts: { close: boolean }): Promise<unknown>;
+  /** Active markets with the fields the terminal needs. */
+  markets(): unknown[];
+  /** Flattens the whole position on a market; `status` is the HTTP status to answer with. */
+  closePosition(symbol: string): Promise<{ status: number; body: unknown }>;
   rpcUsage(range: Range): unknown;
   /** A file of the page, or null. */
   page(path: string): { type: string; body: Buffer } | null;
 }
 
 const RANGES: Range[] = ["1h", "24h", "7d", "30d"];
+const ASSET = /^\/(index\.html|assets\/[\w.-]+\.(js|css|woff2?|svg))$/;
 const MAX_BODY = 16 * 1024;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const hostName = (host: string) => host.replace(/:\d+$/, "").toLowerCase();
@@ -20,7 +25,9 @@ const hostName = (host: string) => host.replace(/:\d+$/, "").toLowerCase();
 /** Sent on every response: no other site may frame the page; the page loads only its own files. */
 const SECURITY = {
   "x-frame-options": "DENY",
-  "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  // the terminal draws charts and stats straight from Phoenix's public API and websocket
+  "content-security-policy":
+    "default-src 'self'; connect-src 'self' https://perp-api.phoenix.trade wss://perp-api.phoenix.trade; font-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
   "cache-control": "no-store",
 };
@@ -91,20 +98,24 @@ export function createServer(deps: ServerDeps): Server {
     }
     try {
       if (req.method === "GET" && path === "/api/state") return send(res, 200, await deps.state());
+      if (req.method === "GET" && path === "/api/markets") return send(res, 200, deps.markets());
       if (req.method === "GET" && path === "/api/rpc-usage") {
         const r = url.searchParams.get("range") as Range;
         return send(res, 200, deps.rpcUsage(RANGES.includes(r) ? r : "24h"));
       }
-      if (req.method === "POST" && (path === "/api/start" || path === "/api/stop")) {
+      if (req.method === "POST" && (path === "/api/start" || path === "/api/stop" || path === "/api/close-position")) {
         let raw: unknown;
         try {
           raw = await readBody(req);
         } catch (e) {
           return send(res, 400, { error: (e as Error).message });
         }
-        if (path === "/api/stop") {
-          await deps.stop();
-          return send(res, 200, { ok: true });
+        const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+        if (path === "/api/stop") return send(res, 200, await deps.stop({ close: b.close === true }));
+        if (path === "/api/close-position") {
+          if (typeof b.symbol !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(b.symbol)) return send(res, 400, { error: "symbol is required (letters and digits)" });
+          const r = await deps.closePosition(b.symbol.toUpperCase());
+          return send(res, r.status, r.body);
         }
         const cfg = parseGridConfig(raw);
         if ("error" in cfg) return send(res, 400, cfg);
@@ -112,8 +123,9 @@ export function createServer(deps: ServerDeps): Server {
         return send(res, "error" in r ? 400 : 200, r);
       }
       if (req.method === "GET" && !path.startsWith("/api/")) {
-        const name = path === "/" ? "/index.html" : path;
-        const file = /^\/[a-z]+\.(html|js|css)$/.test(name) ? deps.page(name) : null;
+        // the Vite build: index.html and hashed assets; any other extension-less path is the app itself
+        const name = path === "/" ? "/index.html" : ASSET.test(path) ? path : !/\.[a-z0-9]+$/i.test(path) ? "/index.html" : null;
+        const file = name ? deps.page(name) : null;
         if (file) {
           res.writeHead(200, { ...SECURITY, "content-type": file.type });
           return res.end(file.body);
