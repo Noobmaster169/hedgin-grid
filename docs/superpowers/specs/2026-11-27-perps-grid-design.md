@@ -324,3 +324,46 @@ by purpose: book-check 1.51 GB · stream 3.10 GB · position 4 MB · orders 1 MB
 - Which delta-neutral modules to copy and how to trim them.
 - The fallback if a "must be proven first" point fails: poll the book every 5 s (~$70/month, ~2.5 s delay)
   in place of the stream. Raise it with the user before switching.
+
+## Spike findings (2026-11-28)
+
+Proven against mainnet SOL transactions over a public RPC; scripts in `scripts/spike-*.ts`, fixtures in `test/fixtures/`.
+
+**(a) Fill events.** The rise `TradeEvent` is *not* what Phoenix emits per fill. It is the orderbook header's
+64-entry trade ring, which skips trades and lags by thousands of slots, so it is useless for fill detection.
+Phoenix's real events are self-CPI inner instructions: program = Phoenix, one account = the log authority
+`GdxfTLSs…`. Each outer instruction emits a pair:
+- header: disc `f70786cbb5479947`, u32 0, u32 `n`, then `n` × u16 event lengths
+- body: disc `8de6d6f209d1cfaa`, u32 0, u32 `n`, then `n` events back to back, each starting with a u8 tag
+
+**Tag 5 = a maker fill** (102 bytes, little-endian):
+
+| Offset | Type | Field |
+|---|---|---|
+| 1 | u64 | maker order seq (unused) |
+| 9 | u8 | maker side: 0 = the maker's bid filled (maker bought), 1 = the maker's ask filled (maker sold) |
+| 10 | u64 | price, ticks |
+| 18 | u64 | base lots filled |
+| 26 | u64 | quote lots |
+| 34 | [32] | maker trader address |
+| 66 | u32 | unused |
+| 70 | i64 | maker's base-lot position after the fill |
+
+This was checked on 9 fills against the position-change events (tag 37): the side and the position change
+agreed every time. Dedupe key = `signature:eventIndex`; the stream's `tradeSequenceNumber` doesn't exist in this format.
+
+**Tag 44 = an order packet** (variable length). Its last 40 bytes are the trader address (32) and the order
+sequence number (u64).
+
+**(b) Trader id.** The resting order's `traderPositionId.traderId` can't be derived from the address with the
+SDK, and the API's `slotIndex` is something else: it changed between two calls for the same trader. Proven
+method: take the order sequence numbers from the tag-44 events of **our own placement transaction**
+(`getTransaction(signature)`, ~5 KB). Find those sequence numbers in the decoded book; book bids store `!seq`
+(u64::MAX − seq), asks store `seq`. The match's `traderId` is ours. Checked on trader 244: 4 of 4 orders matched.
+It may be the trader's active-buffer slot and change if Phoenix evicts the trader. The reconcile sanity halt
+covers that, and it is re-resolved on every Start.
+
+**(c) Mark cost.** The `perpAssetMap` is **1,622,064 bytes**. Reading it every 10 s for the page would cost
+about $34/month, so it is read **once per Start** (`startup` purpose) to size orders. The page's mark is the
+book mid from the latest book check, which costs nothing extra. Collateral and position come from the settled
+trader account, which needs no asset map.

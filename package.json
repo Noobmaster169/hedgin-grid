@@ -10,7 +10,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "start": "node dist/main.js",
-    "spike": "tsx scripts/spike.ts"
+    "spike": "tsx scripts/spike-dump.ts"
   },
   "dependencies": {
     "@coral-xyz/anchor": "^0.31.1",
