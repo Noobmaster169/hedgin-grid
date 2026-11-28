@@ -31,7 +31,7 @@ export function BottomPanel({ state, symbol, view, mark, decimals, onPosition, o
   const hasPos = size !== null && size !== 0;
 
   return (
-    <section className="flex h-[220px] shrink-0 flex-col border-t border-border bg-surface">
+    <section className="flex h-full min-h-0 flex-col bg-surface">
       <div className="flex items-center gap-6 border-b border-border px-4" role="tablist">
         <TabBtn on={tab === "positions"} onClick={() => setTab("positions")}>Positions ({hasPos ? 1 : 0})</TabBtn>
         <TabBtn on={tab === "orders"} onClick={() => setTab("orders")}>Open Orders ({orders.length})</TabBtn>

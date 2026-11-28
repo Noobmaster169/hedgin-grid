@@ -4,6 +4,7 @@ import { type GridForm, GridPanel, type ModalName } from "./components/GridPanel
 import { Header } from "./components/Header";
 import { MarketPicker } from "./components/MarketPicker";
 import { BottomPanel } from "./components/BottomPanel";
+import { Splitter, usePaneSize } from "./components/Splitter";
 import { FillsModal } from "./components/modals/FillsModal";
 import { LevelsModal } from "./components/modals/LevelsModal";
 import { PositionModal } from "./components/modals/PositionModal";
@@ -77,11 +78,13 @@ export default function App() {
       localStorage.setItem("pg:symbol", s);
     } catch {}
   };
+  const [bottomPx, setBottomPx] = usePaneSize("bottom");
+  const [sidePx, setSidePx] = usePaneSize("side");
   const setRange = (lower: number, upper: number) => setForm((f) => ({ ...f, lower: Number(lower.toFixed(decimals)), upper: Number(upper.toFixed(decimals)) }));
 
   return (
     <div className="flex min-h-dvh flex-col lg:h-dvh lg:overflow-hidden">
-      <Header symbol={symbol} stats={stats.get(symbol)} decimals={decimals} grid={grid} rpcProjected={rpcProjected} onPickMarket={() => setModal("market")} onHalt={() => setModal("halt")} onRpc={() => setModal("rpc")} />
+      <Header symbol={symbol} market={market} stats={stats.get(symbol)} decimals={decimals} grid={grid} rpcProjected={rpcProjected} onPickMarket={() => setModal("market")} onHalt={() => setModal("halt")} onRpc={() => setModal("rpc")} />
       {state?.simulated && (
         <div className="border-b border-warning/40 bg-warning/10 px-4 py-1.5 text-[12px] text-warning">
           <span className="font-semibold">Simulation.</span> This is the dev server on a fake exchange: fills are made up and nothing is sent to Phoenix. The real bot runs on its own port (config.json, default 8787).
@@ -89,15 +92,17 @@ export default function App() {
       )}
       {error && <div className="border-b border-danger/40 bg-danger-soft px-4 py-1.5 text-[12px] text-danger">Cannot reach the bot: {error}</div>}
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
-        <div className="contents border-border lg:flex lg:min-w-0 lg:flex-1 lg:flex-col lg:border-r">
+        <div className="contents lg:flex lg:min-w-0 lg:flex-1 lg:flex-col">
           <main className="h-[50vh] min-h-0 lg:h-auto lg:flex-1">
             <Chart symbol={symbol} precision={decimals} lines={lines} markers={markers} handles={running || grid?.status === "halted" ? undefined : { lower: form.lower, upper: form.upper, onChange: setRange }} />
           </main>
-          <div className="order-last lg:order-none">
+          <Splitter pane="bottom" onResize={setBottomPx} />
+          <div className="order-last h-[260px] border-t border-border lg:border-t-0 lg:order-none lg:h-[var(--bottom-px)] lg:shrink-0" style={{ "--bottom-px": `${bottomPx}px` } as React.CSSProperties}>
             <BottomPanel state={state} symbol={symbol} view={traderView} mark={mark} decimals={decimals} onPosition={() => setModal("position")} onFills={() => setModal("fills")} />
           </div>
         </div>
-        <aside className="shrink-0 bg-surface lg:w-[340px]">
+        <Splitter pane="side" onResize={setSidePx} />
+        <aside className="shrink-0 bg-surface lg:w-[var(--side-px)]" style={{ "--side-px": `${sidePx}px` } as React.CSSProperties}>
           <GridPanel
             state={state}
             symbol={symbol}

@@ -69,3 +69,16 @@ export const normalizeRange = (a: number, b: number) => ({ lower: Math.min(a, b)
 
 /** The setup handles' starting place: ±2 % of the mark. */
 export const defaultRange = (mark: number) => ({ lower: clean(mark - mark * 0.02), upper: clean(mark + mark * 0.02) });
+
+type Bar = { time: number; open: number; high: number; low: number; close: number };
+/**
+ * How new candles reach the chart: "update" when only the last bar changed or one bar was appended (the
+ * live tick; keeps the user's scroll and zoom), "set" for a new history, "none" when nothing changed.
+ */
+export function candleChange(prev: readonly Bar[], next: readonly Bar[]): "none" | "update" | "set" {
+  if (prev === next) return "none";
+  if (!prev.length || !next.length || next[0]!.time !== prev[0]!.time) return "set";
+  if (next.length === prev.length) return next[next.length - 2]?.time === prev[prev.length - 2]?.time ? "update" : "set";
+  if (next.length === prev.length + 1 && next[next.length - 2]!.time === prev[prev.length - 1]!.time) return "update";
+  return "set";
+}

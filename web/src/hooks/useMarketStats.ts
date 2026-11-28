@@ -2,8 +2,9 @@ import { useEffect, useState } from "react";
 import { phoenixGet, phoenixSocket } from "../lib/phoenix-live";
 import { useSocketStatus } from "./useCandles";
 
-export interface MarketStats { mark: number; prevDayMark: number; dayVolumeUsd: number; openInterest: number; fundingRate: number }
-interface RestStats { symbol: string; mark_price: number; prev_day_mark_price: number; day_volume_usd: number; open_interest: number; current_funding_rate: number }
+/** `openInterest` is in base units; `fundingRate` is Phoenix's hourly rate in percent. */
+export interface MarketStats { mark: number; oracle: number; prevDayMark: number; dayVolumeUsd: number; openInterest: number; fundingRate: number }
+interface RestStats { symbol: string; mark_price: number; oracle_price: number; prev_day_mark_price: number; day_volume_usd: number; open_interest: number; current_funding_rate: number }
 const FALLBACK_POLL_MS = 5_000;
 
 /** Every market's stats: Phoenix's REST snapshot, then the socket's per-second updates (REST polls while it is down). */
@@ -16,7 +17,7 @@ export function useMarketStats(): Map<string, MarketStats> {
         (r) =>
           setStats((prev) => {
             const next = new Map(prev);
-            for (const m of r.markets) next.set(m.symbol, { mark: m.mark_price, prevDayMark: m.prev_day_mark_price, dayVolumeUsd: m.day_volume_usd, openInterest: m.open_interest, fundingRate: m.current_funding_rate });
+            for (const m of r.markets) next.set(m.symbol, { mark: m.mark_price, oracle: m.oracle_price, prevDayMark: m.prev_day_mark_price, dayVolumeUsd: m.day_volume_usd, openInterest: m.open_interest, fundingRate: m.current_funding_rate });
             return next;
           }),
         () => undefined,
@@ -35,6 +36,7 @@ export function useMarketStats(): Map<string, MarketStats> {
           setStats((prev) =>
             new Map(prev).set(m.symbol as string, {
               mark: m.markPrice as number,
+              oracle: m.oraclePrice as number,
               prevDayMark: m.prevDayMarkPrice as number,
               dayVolumeUsd: m.dayVolumeUsd as number,
               openInterest: m.openInterest as number,

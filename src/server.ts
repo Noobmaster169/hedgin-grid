@@ -27,7 +27,7 @@ const SECURITY = {
   "x-frame-options": "DENY",
   // the terminal draws charts and stats straight from Phoenix's public API and websocket
   "content-security-policy":
-    "default-src 'self'; connect-src 'self' https://perp-api.phoenix.trade wss://perp-api.phoenix.trade; font-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+    "default-src 'self'; connect-src 'self' https://perp-api.phoenix.trade wss://perp-api.phoenix.trade; font-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://phoenixcdn.trade; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
   "cache-control": "no-store",
 };

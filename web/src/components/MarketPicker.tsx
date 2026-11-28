@@ -3,6 +3,7 @@ import { change24h, type MarketStats } from "../hooks/useMarketStats";
 import type { Market } from "../lib/api";
 import { pct, price } from "../lib/format";
 import { Dialog } from "./Dialog";
+import { TokenLogo } from "./TokenLogo";
 
 /** Searchable list of Phoenix markets with live price and 24h change. */
 export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: boolean; onClose(): void; markets: Market[]; stats: Map<string, MarketStats>; onPick(symbol: string): void }) {
@@ -50,7 +51,13 @@ export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: 
                 onClick={() => choose(m.symbol)}
                 className={`grid w-full grid-cols-[1fr_auto_4.5rem] items-center gap-3 rounded-lg px-2 py-1.5 text-left ${i === at ? "bg-secondary" : ""}`}
               >
-                <span className="font-medium">{m.symbol}-PERP</span>
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <TokenLogo symbol={m.symbol} uri={m.logoUri} size={22} />
+                  <span className="flex min-w-0 flex-col leading-tight">
+                    <span className="font-medium">{m.symbol}-PERP</span>
+                    {m.name && <span className="truncate text-[11px] text-muted">{m.name}</span>}
+                  </span>
+                </span>
                 <span className="num text-[12px]">{price(s?.mark)}</span>
                 <span className={`num text-right text-[12px] ${ch === null ? "text-muted" : ch >= 0 ? "text-up" : "text-down"}`}>{pct(ch)}</span>
               </button>

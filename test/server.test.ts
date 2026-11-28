@@ -97,6 +97,7 @@ describe("server", () => {
     const csp = (await fetch(`${base}/api/state`)).headers.get("content-security-policy") ?? "";
     expect(csp).toContain("connect-src 'self' https://perp-api.phoenix.trade wss://perp-api.phoenix.trade");
     expect(csp).toContain("font-src 'self'");
+    expect(csp).toContain("img-src 'self' data: https://phoenixcdn.trade");
   });
 });
 

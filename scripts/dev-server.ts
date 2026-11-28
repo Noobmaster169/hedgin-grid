@@ -14,7 +14,7 @@ import { createServer } from "../src/server.js";
 const port = Number(process.argv[2] ?? 8799);
 const API = "https://perp-api.phoenix.trade";
 const raw = (await (await fetch(`${API}/v1/view/exchange/markets`)).json()) as { markets?: unknown[] } | unknown[];
-const rows = (Array.isArray(raw) ? raw : (raw.markets ?? [])) as { symbol: string; assetId: number; marketPubkey: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; leverageTiers?: { maxLeverage: number }[] }[];
+const rows = (Array.isArray(raw) ? raw : (raw.markets ?? [])) as { symbol: string; assetId: number; marketPubkey: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; leverageTiers?: { maxLeverage: number }[]; metadata?: { name?: string; logoUri?: string } }[];
 const sol = rows.find((m) => m.symbol === "SOL")!;
 const stats = (await (await fetch(`${API}/v1/markets/stats/latest`)).json()) as { markets: { symbol: string; mark_price: number }[] };
 const mark0 = stats.markets.find((m) => m.symbol === "SOL")!.mark_price;
@@ -69,7 +69,7 @@ const inner = createServer({
   state: async () => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true }),
   start: (c) => engine.start(c),
   stop: (o) => engine.stop(o),
-  markets: () => [{ symbol: "SOL", tickSize: sol.tickSize, baseLotsDecimals: sol.baseLotsDecimals, makerFee: sol.makerFee, takerFee: sol.takerFee, maxLeverage: (market as { maxLeverage: number }).maxLeverage }],
+  markets: () => [{ symbol: "SOL", tickSize: sol.tickSize, baseLotsDecimals: sol.baseLotsDecimals, makerFee: sol.makerFee, takerFee: sol.takerFee, maxLeverage: (market as { maxLeverage: number }).maxLeverage, name: sol.metadata?.name, logoUri: sol.metadata?.logoUri }],
   closePosition: async (s) => {
     const r = await engine.closePosition(s);
     return "status" in r ? { status: r.status, body: { error: r.error } } : { status: 200, body: r };

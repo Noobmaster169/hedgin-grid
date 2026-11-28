@@ -1,6 +1,9 @@
+import { useEffect, useState } from "react";
 import { change24h, type MarketStats } from "../hooks/useMarketStats";
-import type { GridStateJson } from "../lib/api";
+import type { GridStateJson, Market } from "../lib/api";
 import { pct, price, usd } from "../lib/format";
+import { fundingCountdown, fundingOver, openInterestUsd } from "../lib/perps";
+import { TokenLogo } from "./TokenLogo";
 
 const STATUS = {
   idle: { label: "idle", dot: "bg-white/30", text: "text-muted" },
@@ -8,9 +11,10 @@ const STATUS = {
   halted: { label: "halted", dot: "bg-danger", text: "text-danger" },
 } as const;
 
-/** Slim top bar: market, live price stats, grid status, RPC cost. */
-export function Header({ symbol, stats, decimals, grid, rpcProjected, onPickMarket, onHalt, onRpc }: {
+/** Market bar as on hedgin's perps screen: logo and symbol, mark with 24h change, then the market's details. */
+export function Header({ symbol, market, stats, decimals, grid, rpcProjected, onPickMarket, onHalt, onRpc }: {
   symbol: string;
+  market: Market | undefined;
   stats: MarketStats | undefined;
   decimals: number;
   grid: GridStateJson | null;
@@ -23,27 +27,49 @@ export function Header({ symbol, stats, decimals, grid, rpcProjected, onPickMark
   const ch = change24h(stats);
   const locked = grid?.status === "running";
   const tone = ch === null ? "" : ch >= 0 ? "text-up" : "text-down";
+  const fTone = stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : "";
+  const diff = stats && ch !== null ? stats.mark - stats.prevDayMark : null;
   return (
-    <header className="flex flex-wrap items-center gap-x-8 gap-y-2 border-b border-border bg-surface px-4 py-2.5">
+    <header className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-border bg-surface px-4 py-2">
       <button
         type="button"
         onClick={onPickMarket}
         disabled={locked}
         title={locked ? "The market is fixed while a grid runs" : "Change market"}
-        className="flex items-center gap-2 text-[20px] font-semibold tracking-tight disabled:cursor-default"
+        className="flex shrink-0 items-center gap-2.5 rounded-lg py-1 pr-2 text-left hover:bg-secondary disabled:cursor-default disabled:hover:bg-transparent"
       >
-        {symbol}USD
-        <span className="rounded bg-secondary px-1.5 py-0.5 text-[11px] font-medium text-muted">Perp</span>
-        {!locked && <span className="text-[12px] text-muted">▾</span>}
+        <TokenLogo symbol={symbol} uri={market?.logoUri} size={30} />
+        <span className="flex flex-col leading-tight">
+          <span className="flex items-center gap-1.5 text-[16px] font-semibold">
+            {symbol}-PERP
+            {market && <span className="rounded bg-secondary px-1.5 py-px text-[10px] font-medium text-muted">{market.maxLeverage}x</span>}
+            {!locked && <span className="text-[11px] text-muted">▾</span>}
+          </span>
+          <span className="text-[11px] text-muted">{market?.name ?? "Perpetual"}</span>
+        </span>
       </button>
-      <div className="flex flex-col leading-tight">
-        <span className={`num text-[20px] font-semibold ${tone}`}>{stats ? stats.mark.toFixed(decimals) : "--"}</span>
-        <span className={`num text-[12px] ${tone}`}>{stats && ch !== null ? `${(stats.mark - stats.prevDayMark).toFixed(decimals)} ${pct(ch)}` : "--"}</span>
+      <div className="flex shrink-0 flex-col leading-tight">
+        <span className={`num text-[18px] font-semibold ${tone}`}>{price(stats?.mark, decimals)}</span>
+        <span className="text-[11px] text-muted">Mark</span>
       </div>
-      <Stat label="24h Open" value={price(stats?.prevDayMark, decimals)} />
-      <Stat label="Funding (1h)" value={stats ? `${stats.fundingRate.toFixed(4)}%` : "--"} tone={stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : ""} />
-      <Stat label="24h Vol (USD)" value={usd(stats?.dayVolumeUsd, { compact: true })} />
-      <div className="ml-auto flex items-center gap-4">
+      <div className="order-last flex w-full min-w-0 items-center gap-x-6 overflow-x-auto [scrollbar-width:none] lg:order-none lg:w-auto lg:flex-1">
+        <Metric label="Oracle">{price(stats?.oracle, decimals)}</Metric>
+        <Metric label="24h change">
+          <span className={tone}>{diff === null ? "--" : `${diff >= 0 ? "+" : "−"}${price(Math.abs(diff), decimals)} (${pct(ch)})`}</span>
+        </Metric>
+        <Metric label="24h volume">{usd(stats?.dayVolumeUsd, { compact: true })}</Metric>
+        <Metric label="Open interest">{usd(openInterestUsd(stats), { compact: true })}</Metric>
+        <Metric label="Funding 1h" title="Positive: longs pay shorts. Paid every hour.">
+          <span className={fTone}>{stats ? fundingOver(stats.fundingRate, "1h") : "--"}</span> <Countdown />
+        </Metric>
+        <Metric label="Funding 1d" title="The current hourly rate held for 24 hours.">
+          <span className={fTone}>{stats ? fundingOver(stats.fundingRate, "1d") : "--"}</span>
+        </Metric>
+        <Metric label="Funding 1y" title="The current hourly rate held for a year, not compounded.">
+          <span className={fTone}>{stats ? fundingOver(stats.fundingRate, "1y") : "--"}</span>
+        </Metric>
+      </div>
+      <div className="ml-auto flex shrink-0 items-center gap-4">
         <button type="button" onClick={grid?.status === "halted" ? onHalt : undefined} className={`flex items-center gap-2 text-[12px] ${status.text} ${grid?.status === "halted" ? "cursor-pointer" : "cursor-default"}`}>
           <span className={`size-2 rounded-full ${status.dot} ${grid?.status === "running" ? "animate-pulse" : ""}`} />
           Grid {status.label}
@@ -57,11 +83,20 @@ export function Header({ symbol, stats, decimals, grid, rpcProjected, onPickMark
   );
 }
 
-function Stat({ label, value, tone = "" }: { label: string; value: string; tone?: string }) {
+function Metric({ label, title, children }: { label: string; title?: string; children: React.ReactNode }) {
   return (
-    <div className="hidden flex-col leading-tight md:flex">
+    <div className="flex shrink-0 flex-col leading-tight" title={title}>
       <span className="text-[11px] text-muted">{label}</span>
-      <span className={`num mt-0.5 text-[12px] ${tone}`}>{value}</span>
+      <span className="num mt-0.5 whitespace-nowrap text-[12px]">{children}</span>
     </div>
   );
+}
+
+function Countdown() {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, []);
+  return <span className="text-muted">{fundingCountdown(now)}</span>;
 }

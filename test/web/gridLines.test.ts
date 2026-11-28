@@ -72,3 +72,17 @@ describe("dragging a bound", () => {
     expect(s).toEqual({ lower: 105, upper: 110, dragging: "lower" });
   });
 });
+
+describe("live candle updates", () => {
+  it("only a changed or new last bar is an update; anything else replaces the data", async () => {
+    const { candleChange } = await import("../../web/src/lib/gridLines.js");
+    const bar = (time: number, close = 1) => ({ time, open: 1, high: 1, low: 1, close });
+    const prev = [bar(60), bar(120)];
+    expect(candleChange(prev, [bar(60), bar(120, 2)])).toBe("update");
+    expect(candleChange(prev, [bar(60), bar(120), bar(180)])).toBe("update");
+    expect(candleChange(prev, [bar(0), bar(60), bar(120)])).toBe("set");
+    expect(candleChange([], [bar(60)])).toBe("set");
+    expect(candleChange(prev, [bar(60)])).toBe("set");
+    expect(candleChange(prev, prev)).toBe("none");
+  });
+});

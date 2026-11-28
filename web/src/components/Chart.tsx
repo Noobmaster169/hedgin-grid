@@ -13,7 +13,7 @@ import {
 } from "lightweight-charts";
 import { useEffect, useRef, useState } from "react";
 import { type Timeframe, useCandles } from "../hooks/useCandles";
-import { COLORS, type Marker, type PriceLine, dragTo } from "../lib/gridLines.js";
+import { COLORS, type Marker, type PriceLine, candleChange, dragTo } from "../lib/gridLines.js";
 
 const TIMEFRAMES: { tf: Timeframe; label: string }[] = [
   { tf: "5m", label: "5m" },
@@ -24,6 +24,8 @@ const TIMEFRAMES: { tf: Timeframe; label: string }[] = [
 ];
 const STYLE = { solid: LineStyle.Solid, dotted: LineStyle.Dotted, dashed: LineStyle.Dashed } as const;
 const HIT_PX = 6;
+// every pan option on: lightweight-charts keeps any it isn't told about at their last value
+const SCROLL_ON = { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false } as const;
 
 function readTf(): Timeframe {
   try {
@@ -43,6 +45,7 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   const volume = useRef<ISeriesApi<"Histogram"> | null>(null);
   const markerApi = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
   const drawn = useRef<IPriceLine[]>([]);
+  const resetRef = useRef<() => void>(() => undefined);
   const handlesRef = useRef(handles);
   handlesRef.current = handles;
   // the price scale must always show the whole grid, not only the candles
@@ -50,6 +53,9 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   linesRef.current = lines;
   const framedFor = useRef("");
   const [tf, setTf] = useState<Timeframe>(readTf);
+  // true once the user has dragged the chart off auto-fit; "Reset view" or a double-click brings it back
+  const [free, setFree] = useState(false);
+  const shown = useRef<readonly { time: number; open: number; high: number; low: number; close: number; volume?: number }[]>([]);
   const { candles, loading, error } = useCandles(symbol, tf);
 
   useEffect(() => {
@@ -60,7 +66,8 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
       rightPriceScale: { borderColor: "#2b3139" },
       timeScale: { borderColor: "#2b3139", timeVisible: true, secondsVisible: false, lockVisibleTimeRangeOnResize: true },
       crosshair: { horzLine: { labelBackgroundColor: "#2b3139" }, vertLine: { labelBackgroundColor: "#2b3139" } },
-      handleScroll: { vertTouchDrag: false },
+      handleScroll: SCROLL_ON,
+      handleScale: true,
     });
     series.current = c.addSeries(CandlestickSeries, {
       upColor: COLORS.up,
@@ -83,22 +90,41 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
 
     // dragging the setup bounds: grab within a few px of a bound line, move it along the price axis
     let dragging: "lower" | "upper" | null = null;
+    // the price scale is frozen while a bound is dragged: auto-fit would re-fit to the moving line and run away
+    let refitAfterDrag = false;
     const priceAt = (e: PointerEvent) => series.current!.coordinateToPrice(e.clientY - el.current!.getBoundingClientRect().top);
     const down = (e: PointerEvent) => {
+      if (e.button !== 0 || !series.current) return;
+      const box = el.current!.getBoundingClientRect();
+      const y = e.clientY - box.top;
       const h = handlesRef.current;
-      if (!h || !series.current) return;
-      const y = e.clientY - el.current!.getBoundingClientRect().top;
-      for (const which of ["lower", "upper"] as const) {
-        const at = series.current.priceToCoordinate(h[which]);
-        if (at !== null && Math.abs(at - y) <= HIT_PX) {
-          dragging = which;
-          c.applyOptions({ handleScroll: false, handleScale: false });
-          el.current!.setPointerCapture(e.pointerId);
-          e.preventDefault();
-          return;
+      if (h) {
+        for (const which of ["lower", "upper"] as const) {
+          const at = series.current.priceToCoordinate(h[which]);
+          if (at !== null && Math.abs(at - y) <= HIT_PX) {
+            dragging = which;
+            refitAfterDrag = c.priceScale("right").options().autoScale;
+            c.priceScale("right").applyOptions({ autoScale: false });
+            c.applyOptions({ handleScroll: false, handleScale: false });
+            el.current!.setPointerCapture(e.pointerId);
+            e.preventDefault();
+            return;
+          }
         }
       }
+      // a press inside the plot (not on the price axis) starts a free pan: up/down as well as sideways
+      const plotRight = box.width - c.priceScale("right").width();
+      if (e.clientX - box.left < plotRight && c.priceScale("right").options().autoScale) {
+        c.priceScale("right").applyOptions({ autoScale: false });
+        setFree(true);
+      }
     };
+    const reset = () => {
+      c.priceScale("right").applyOptions({ autoScale: true });
+      c.timeScale().scrollToRealTime();
+      setFree(false);
+    };
+    resetRef.current = reset;
     const move = (e: PointerEvent) => {
       const h = handlesRef.current;
       if (!h || !series.current) return;
@@ -120,14 +146,17 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
     const up = () => {
       if (!dragging) return;
       dragging = null;
-      c.applyOptions({ handleScroll: { vertTouchDrag: false }, handleScale: true });
+      c.applyOptions({ handleScroll: SCROLL_ON, handleScale: true });
+      if (refitAfterDrag) c.priceScale("right").applyOptions({ autoScale: true });
     };
     const node = el.current!;
     node.addEventListener("pointerdown", down, true);
     node.addEventListener("pointermove", move);
     node.addEventListener("pointerup", up);
     node.addEventListener("pointercancel", up);
+    node.addEventListener("dblclick", reset);
     return () => {
+      node.removeEventListener("dblclick", reset);
       node.removeEventListener("pointerdown", down, true);
       node.removeEventListener("pointermove", move);
       node.removeEventListener("pointerup", up);
@@ -145,8 +174,19 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
 
   useEffect(() => {
     if (!series.current || !volume.current) return;
-    series.current.setData(candles.map((c) => ({ time: c.time as Time, open: c.open, high: c.high, low: c.low, close: c.close })));
-    volume.current.setData(candles.map((c) => ({ time: c.time as Time, value: c.volume ?? 0, color: c.close >= c.open ? "rgba(46,189,133,0.18)" : "rgba(246,70,93,0.18)" })));
+    const bar = (c: (typeof candles)[number]) => ({ time: c.time as Time, open: c.open, high: c.high, low: c.low, close: c.close });
+    const vol = (c: (typeof candles)[number]) => ({ time: c.time as Time, value: c.volume ?? 0, color: c.close >= c.open ? "rgba(46,189,133,0.18)" : "rgba(246,70,93,0.18)" });
+    const change = candleChange(shown.current, candles);
+    if (change === "update") {
+      // a live tick: move only the last bar, so the user's scroll and zoom stay put
+      const last = candles[candles.length - 1]!;
+      series.current.update(bar(last));
+      volume.current.update(vol(last));
+    } else if (change === "set") {
+      series.current.setData(candles.map(bar));
+      volume.current.setData(candles.map(vol));
+    }
+    shown.current = candles;
     const frame = `${symbol}:${tf}`;
     if (candles.length && framedFor.current !== frame) {
       framedFor.current = frame;
@@ -191,6 +231,11 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
             {t.label}
           </button>
         ))}
+        {free && (
+          <button type="button" onClick={() => resetRef.current()} className="ml-2 rounded-md px-2 py-0.5 text-[11px] text-muted hover:bg-secondary hover:text-foreground" title="Back to auto-fit and the latest bar (or double-click the chart)">
+            ⟲ Reset view
+          </button>
+        )}
         {handles && <span className="ml-auto hidden text-[12px] text-faint sm:inline">Drag Upper Price / Lower Price to set the range</span>}
       </div>
       <div ref={el} className="relative min-h-0 flex-1" />
