@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import { CATEGORIES, type Category, inCategory } from "../lib/categories";
 import { change24h, type MarketStats } from "../hooks/useMarketStats";
 import type { Market } from "../lib/api";
-import { pct, price } from "../lib/format";
+import { pct, price, usd } from "../lib/format";
 import { Dialog } from "./Dialog";
 import { TokenLogo } from "./TokenLogo";
 
@@ -70,33 +70,44 @@ export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: 
           );
         })}
       </div>
-      <ul className="-mx-2" role="listbox">
-        {list.map((m, i) => {
-          const s = stats.get(m.symbol);
-          const ch = change24h(s);
-          return (
-            <li key={m.symbol} role="option" aria-selected={i === at}>
-              <button
-                type="button"
-                onMouseEnter={() => setAt(i)}
-                onClick={() => choose(m.symbol)}
-                className={`grid w-full grid-cols-[1fr_auto_4.5rem] items-center gap-3 rounded-lg px-2 py-1.5 text-left ${i === at ? "bg-secondary" : ""}`}
-              >
-                <span className="flex min-w-0 items-center gap-2.5">
-                  <TokenLogo symbol={m.symbol} uri={m.logoUri} size={22} />
-                  <span className="flex min-w-0 flex-col leading-tight">
-                    <span className="font-medium">{m.symbol}-PERP</span>
-                    {m.name && <span className="truncate text-[11px] text-muted">{m.name}</span>}
+      <div className="-mx-2">
+        {/* columns: market, then 24h volume (the sort key), then price with its 24h change */}
+        <div className="sticky -top-4 z-10 grid grid-cols-[1fr_6.5rem_7rem] gap-3 border-b border-border bg-surface px-2 pt-2 pb-1.5 text-[11px] font-medium text-muted">
+          <span>Market</span>
+          <span className="text-right">24h Volume ↓</span>
+          <span className="text-right">Price / 24h</span>
+        </div>
+        <ul role="listbox" className="pt-1">
+          {list.map((m, i) => {
+            const s = stats.get(m.symbol);
+            const ch = change24h(s);
+            return (
+              <li key={m.symbol} role="option" aria-selected={i === at}>
+                <button
+                  type="button"
+                  onMouseEnter={() => setAt(i)}
+                  onClick={() => choose(m.symbol)}
+                  className={`grid w-full grid-cols-[1fr_6.5rem_7rem] items-center gap-3 rounded-lg px-2 py-1.5 text-left ${i === at ? "bg-secondary" : ""}`}
+                >
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <TokenLogo symbol={m.symbol} uri={m.logoUri} size={22} />
+                    <span className="flex min-w-0 flex-col leading-tight">
+                      <span className="font-medium">{m.symbol}-PERP</span>
+                      {m.name && <span className="truncate text-[11px] text-muted">{m.name}</span>}
+                    </span>
                   </span>
-                </span>
-                <span className="num text-[12px]">{price(s?.mark)}</span>
-                <span className={`num text-right text-[12px] ${ch === null ? "text-muted" : ch >= 0 ? "text-up" : "text-down"}`}>{pct(ch)}</span>
-              </button>
-            </li>
-          );
-        })}
-        {!list.length && <li className="px-2 py-3 text-muted">No market matches.</li>}
-      </ul>
+                  <span className="num text-right text-[12px]">{usd(s?.dayVolumeUsd, { compact: true })}</span>
+                  <span className="flex flex-col items-end leading-tight">
+                    <span className="num text-[12px]">{price(s?.mark)}</span>
+                    <span className={`num text-[11px] ${ch === null ? "text-muted" : ch >= 0 ? "text-up" : "text-down"}`}>{pct(ch)}</span>
+                  </span>
+                </button>
+              </li>
+            );
+          })}
+          {!list.length && <li className="px-2 py-3 text-muted">No market matches.</li>}
+        </ul>
+      </div>
     </Dialog>
   );
 }
