@@ -85,18 +85,20 @@ $("form").addEventListener("submit", async (ev) => {
   }
 });
 
-$("stopBtn").addEventListener("click", async () => {
-  if (!confirm("Stop the grid? All its orders are cancelled; the position stays open.")) return;
-  $("stopBtn").disabled = true;
-  try {
-    await api("/api/stop", {});
-  } catch (e) {
-    $("formErr").textContent = e.message;
-  } finally {
-    $("stopBtn").disabled = false;
-    poll();
-  }
-});
+for (const id of ["stopBtn", "clearBtn"]) {
+  $(id).addEventListener("click", async () => {
+    if (!confirm("Cancel every order on this market and stop the grid? The position stays open.")) return;
+    $(id).disabled = true;
+    try {
+      await api("/api/stop", {});
+    } catch (e) {
+      $("formErr").textContent = e.message;
+    } finally {
+      $(id).disabled = false;
+      poll();
+    }
+  });
+}
 
 poll();
 setInterval(poll, 2000);

@@ -16,7 +16,11 @@
   <nav><a href="rpc.html">RPC usage →</a></nav>
 </header>
 <main>
-  <section id="haltBox" class="halt" hidden><strong>Grid halted</strong><span id="haltReason"></span></section>
+  <section id="haltBox" class="halt" hidden>
+    <strong>Grid halted</strong><span id="haltReason"></span>
+    <p class="note">If cancelling failed, orders may still rest. This cancels every order on the market and clears the grid; the position stays open.</p>
+    <button class="stop" id="clearBtn" type="button">Cancel all orders and clear</button>
+  </section>
   <section>
     <h2>New grid</h2>
     <form id="form">

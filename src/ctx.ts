@@ -9,7 +9,10 @@ import { delegatePda, getProgram } from "./copied/vault/program.js";
 import { readVaultSnapshot } from "./copied/vault/read.js";
 import { loadPhoenixExchange } from "./copied/venues/phoenix/exchange.js";
 import { type Config, ConfigError, loadConfig } from "./config.js";
-import { Meter } from "./meter.js";
+import { Meter, type Purpose } from "./meter.js";
+
+/** How a sent transaction is metered: cancels apart from order placements. */
+export const purposeOf = (label: string): Purpose => (label === "cancel" ? "cancel" : "place-order");
 
 /** Everything the service works with, built once at startup. Every Triton HTTP call goes through `meter.fetch`. */
 export interface Ctx {
@@ -21,7 +24,7 @@ export interface Ctx {
   vault: PublicKey;
   ix(): Promise<IxCtx>;
   exchange(): Promise<PhoenixExchange>;
-  /** Simulates, signs, sends and confirms one transaction (purpose `place-order`, its polls `confirm`). */
+  /** Simulates, signs, sends and confirms one transaction (purpose from its label, its polls `confirm`). */
   send(req: TxRequest): Promise<TxOutcome>;
 }
 
@@ -71,6 +74,6 @@ export function createCtx(configPath: string, envPath: string): Ctx {
         delegate: s.signerIsAuthority ? null : delegatePda(vault, signer.publicKey),
       }))),
     exchange: () => (exchange ??= meter.withPurpose("startup", () => loadPhoenixExchange(conn))),
-    send: (req) => meter.withPurpose("place-order", () => sendTx({ io, signer, dryRun: false }, req)),
+    send: (req) => meter.withPurpose(purposeOf(req.label), () => sendTx({ io, signer, dryRun: false }, req)),
   };
 }

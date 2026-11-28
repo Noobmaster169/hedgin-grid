@@ -176,4 +176,24 @@ describe("reconcile", () => {
     expect(r.actions).toEqual([]);
     expect(r.state.resting[7]!.priceTicks).toBe(T(97) - 3);
   });
+
+  it("reconcile keeps a buy that slid more than half a step below its level", () => {
+    const g = applyFill(grid(), fill("buy", T(99))).state; // e = 9, counter sell at 10
+    // the buy at level 8 rests 0.6 of a step lower (slid), nearer level 7's price
+    const book = bookOf(g).map((o) => (o.priceTicks === T(98) ? { ...o, priceTicks: T(98) - 60 } : o));
+    const r = reconcile(g, book, SIZE);
+    expect(r.actions).toEqual([]);
+    expect(r.state.resting[8]!.priceTicks).toBe(T(98) - 60);
+  });
+
+  it("reconcile halts on an empty book even when the position moved", () => {
+    const r = reconcile(grid(), [], SIZE);
+    expect(r.actions).toEqual([{ kind: "halt", reason: expect.stringMatching(/none of our orders/) }]);
+  });
+
+  it("reconcile measures the position from the grid's base", () => {
+    const g = { ...grid(), basePositionLots: -500 };
+    expect(reconcile(g, bookOf(g), -500).actions).toEqual([]);
+    expect(reconcile(g, bookOf(g, [9]), -500 + SIZE).state.e).toBe(9);
+  });
 });

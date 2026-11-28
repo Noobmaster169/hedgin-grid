@@ -20,6 +20,8 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     placed: [] as PlaceAction[],
     cancels: 0,
     logs: [] as string[],
+    bookMinSlots: [] as number[],
+    positionMinSlots: [] as number[],
     slot: () => slot,
     /** A taker fills our order at `priceTicks` in full; returns the stream fill for it. */
     fill(priceTicks: number, seq: string) {
@@ -41,15 +43,18 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
       }
       x.placed.push(a);
       x.book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots });
-      return { ok: true, signature: `sig${x.placed.length}` };
+      slot += 1;
+      return { ok: true, signature: `sig${x.placed.length}`, slot };
     },
     resolveTraderId: async () => 7,
     cancelAll: async () => {
       x.cancels++;
       x.book = [];
+      slot += 1;
+      return slot;
     },
-    readBook: async () => ({ orders: x.book.map((o) => ({ ...o })), midTicks: T(100) }),
-    readPosition: async () => ({ positionLots: x.position, collateralUsd: 1000, slot }),
+    readBook: async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
+    readPosition: async (_s, minSlot) => (x.positionMinSlots.push(minSlot), { positionLots: x.position, collateralUsd: 1000, slot }),
     save: (s) => {
       x.saved = s ? (JSON.parse(JSON.stringify(s)) as GridState) : null;
     },
@@ -136,8 +141,9 @@ describe("Engine", () => {
     const e = new Engine(deps);
     await e.start(CFG);
     x.book.push({ side: "buy", priceTicks: T(105), remainingLots: SIZE });
+    const before = x.cancels;
     await e.check();
-    expect(x.cancels).toBe(1);
+    expect(x.cancels).toBe(before + 1);
     expect(e.state().grid?.status).toBe("halted");
     expect(e.state().grid?.haltReason).toMatch(/unexpected/);
     x.placed = [];
@@ -152,8 +158,9 @@ describe("Engine", () => {
     // first position read is one fill ahead of the book (reads at different slots), the second agrees
     let reads = 0;
     deps.readPosition = async () => ({ positionLots: reads++ === 0 ? SIZE : 0, collateralUsd: 1000, slot: x.slot() });
+    const before = x.cancels;
     await e.check();
-    expect(x.cancels).toBe(0);
+    expect(x.cancels).toBe(before);
     expect(e.state().grid?.status).toBe("running");
   });
 
@@ -164,7 +171,7 @@ describe("Engine", () => {
     x.placed = [];
     let fail = true;
     const orig = deps.place;
-    deps.place = async (a) => (fail ? ((fail = false), { ok: false, error: "rpc down" }) : orig(a));
+    deps.place = async (a) => (fail ? ((fail = false), { ok: false as const, error: "rpc down" }) : orig(a));
     await e.onFill(x.fill(T(99), "s1:0"));
     expect(x.placed).toEqual([]);
     await e.check();
@@ -175,9 +182,95 @@ describe("Engine", () => {
     const { x, deps } = fakeExchange();
     const e = new Engine(deps);
     await e.start(CFG);
+    const before = x.cancels;
     await e.stop();
-    expect(x.cancels).toBe(1);
+    expect(x.cancels).toBe(before + 1);
+    expect(x.book).toEqual([]);
     expect(x.saved?.status).toBe("stopped");
     expect(await e.start(CFG)).toEqual({ ok: true });
+  });
+
+  it("start with an existing position keeps it as the grid's base", async () => {
+    const { x, deps } = fakeExchange();
+    x.position = 3 * SIZE + 7; // left over from an earlier grid
+    const e = new Engine(deps);
+    await e.start(CFG);
+    expect(e.state().grid?.basePositionLots).toBe(3 * SIZE + 7);
+    await e.check();
+    expect(e.state().grid?.status).toBe("running");
+    x.placed = [];
+    await e.onFill(x.fill(T(99), "s1:0"));
+    await e.check();
+    expect(placesOf(x.placed)).toEqual(["sell@10"]);
+    expect(e.state().grid?.status).toBe("running");
+  });
+
+  it("check reads the book at or after the last confirmed order, and the position at or after the book", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const lastPlaceSlot = x.slot();
+    await e.check();
+    expect(x.bookMinSlots.at(-1)).toBe(lastPlaceSlot);
+    expect(x.positionMinSlots.at(-1)).toBe(x.slot());
+  });
+
+  it("start cancels leftover orders before placing", async () => {
+    const { x, deps } = fakeExchange();
+    x.book.push({ side: "buy", priceTicks: T(50), remainingLots: 1 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    expect(x.cancels).toBe(1);
+    expect(x.book).toHaveLength(20);
+  });
+
+  it("stop after a halt cancels the orders the halt could not", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const realCancel = deps.cancelAll;
+    deps.cancelAll = async () => {
+      throw new Error("rpc down");
+    };
+    x.book.push({ side: "buy", priceTicks: T(105), remainingLots: SIZE });
+    await e.check();
+    expect(e.state().grid?.status).toBe("halted");
+    expect(x.book.length).toBeGreaterThan(0);
+    deps.cancelAll = realCancel;
+    await e.stop();
+    expect(x.book).toEqual([]);
+    expect(e.state().grid?.status).toBe("stopped");
+  });
+
+  it("resume of a running grid without a trader id cancels and halts", async () => {
+    const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
+    const { x, deps } = fakeExchange({ saved: { ...g, traderId: null } });
+    const e = new Engine(deps);
+    await e.resume();
+    expect(x.cancels).toBe(1);
+    expect(e.state().grid?.status).toBe("halted");
+  });
+
+  it("a failing read during a check is logged, not thrown", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    deps.readBook = async () => {
+      throw new Error("node behind");
+    };
+    await expect(e.check()).resolves.toBeUndefined();
+    expect(x.logs.at(-1)).toMatch(/book check failed: node behind/);
+    expect(e.state().grid?.status).toBe("running");
+  });
+
+  it("a failing save during a fill is logged, not thrown", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    deps.save = () => {
+      throw new Error("disk full");
+    };
+    await expect(e.onFill(x.fill(T(99), "s1:0"))).resolves.toBeUndefined();
+    expect(x.logs.join("\n")).toMatch(/disk full/);
   });
 });

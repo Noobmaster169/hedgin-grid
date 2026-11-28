@@ -112,3 +112,15 @@ describe("Meter", () => {
     expect(m.report("24h").projected30dUsd).toBeCloseTo(0.16 * 30, 6);
   });
 });
+
+describe("Meter timeouts", () => {
+  it("fetch gives every call a timeout signal unless the caller set one", async () => {
+    let seen: AbortSignal | undefined | null;
+    const m = new Meter({ file: tmpFile(), pricing: PRICING, fetchImpl: async (_u, init) => ((seen = init?.signal), new Response("{}")) });
+    await m.fetch("https://rpc", { method: "POST", body: rpcBody("getSlot") });
+    expect(seen).toBeInstanceOf(AbortSignal);
+    const mine = new AbortController().signal;
+    await m.fetch("https://rpc", { method: "POST", body: rpcBody("getSlot"), signal: mine });
+    expect(seen).toBe(mine);
+  });
+});

@@ -27,6 +27,8 @@ export interface GridState {
   haltReason: string | null;
   traderId: number | null;
   startedAt: number;
+  /** The market's position when the grid started (Stop leaves positions open); reconcile measures from it. */
+  basePositionLots: number;
 }
 /** One fill of one of our orders; `side` is OUR side. */
 export interface Fill { seq: string; priceTicks: number; lots: number; side: Side }
@@ -59,7 +61,7 @@ export function buildGrid(cfg: GridConfig, m: MarketParams, mark: number, now: n
   for (let k = 0; k <= n; k++) if (k !== e0) resting[k] = { side: k < e0 ? "buy" : "sell", priceTicks: levelTicks[k]!, remainingLots: sizeLots, counter: false };
   return {
     config: cfg, market: m, levelTicks, sizeLots, e0, e: e0, resting,
-    appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now,
+    appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now, basePositionLots: 0,
   };
 }
 
@@ -108,11 +110,38 @@ export function applyFill(s0: GridState, f: Fill): { state: GridState; actions: 
   return { state: s, actions: [place(s, target, f.side === "buy" ? "sell" : "buy", true)] };
 }
 
-/** The level whose price is nearest `priceTicks`. */
-function nearestLevel(levelTicks: number[], priceTicks: number): number {
-  let best = 0;
-  for (let k = 1; k < levelTicks.length; k++) if (Math.abs(levelTicks[k]! - priceTicks) < Math.abs(levelTicks[best]! - priceTicks)) best = k;
-  return best;
+/**
+ * Book orders → the levels the layout wants, one side at a time: first orders at a level's exact price,
+ * then orders at the price the grid last saw resting on a level, then any other (slid) order to the
+ * nearest level still free. Null when an order fits no free level of its side.
+ */
+function assignLevels(s: GridState, prev: Record<number, Resting>, book: OurOrder[]): Map<number, OurOrder> | null {
+  const n = s.levelTicks.length - 1;
+  const seen = new Map<number, OurOrder>();
+  for (const side of ["buy", "sell"] as const) {
+    const free = new Set<number>();
+    for (let k = 0; k <= n; k++) if (k !== s.e && (k < s.e ? "buy" : "sell") === side) free.add(k);
+    let left = book.filter((o) => o.side === side);
+    const take = (match: (o: OurOrder, k: number) => boolean) => {
+      left = left.filter((o) => {
+        const k = [...free].find((lv) => match(o, lv));
+        if (k === undefined) return true;
+        free.delete(k);
+        seen.set(k, o);
+        return false;
+      });
+    };
+    take((o, k) => o.priceTicks === s.levelTicks[k]);
+    take((o, k) => prev[k]?.side === side && prev[k]!.priceTicks === o.priceTicks);
+    for (const o of left) {
+      let best: number | null = null;
+      for (const k of free) if (best === null || Math.abs(s.levelTicks[k]! - o.priceTicks) < Math.abs(s.levelTicks[best]! - o.priceTicks)) best = k;
+      if (best === null) return null;
+      free.delete(best);
+      seen.set(best, o);
+    }
+  }
+  return seen;
 }
 
 /**
@@ -124,26 +153,26 @@ export function reconcile(s0: GridState, book: OurOrder[], positionLots: number)
   const n = s0.levelTicks.length - 1;
   // 1. e* from the position, net of partial fills on resting orders
   const partial = book.reduce((sum, o) => sum + (o.side === "buy" ? 1 : -1) * (s0.sizeLots - o.remainingLots), 0);
-  const moved = (positionLots - partial) / s0.sizeLots;
+  const moved = (positionLots - (s0.basePositionLots ?? 0) - partial) / s0.sizeLots;
   // 2. a position no pure grid explains
   if (!Number.isInteger(moved)) return halt(s0, `position ${positionLots} lots is not a whole number of grid orders (size ${s0.sizeLots}); it changed outside the grid`);
   const eStar = s0.e0 - moved;
   if (eStar < 0 || eStar > n) return halt(s0, `position ${positionLots} lots is beyond the grid's range; it changed outside the grid`);
-  // 5. sanity stop: none of our orders on the book although the position says nothing filled
-  const expected = n; // every level but the empty one
-  if (book.length === 0 && expected > 0 && eStar === s0.e) return halt(s0, "none of our orders are on the book although the position did not move (wrong trader id?)");
+  // 5. sanity stop: a pure grid always has orders resting; an empty book means we are not seeing ours
+  if (book.length === 0) return halt(s0, "none of our orders are on the book (wrong trader id?)");
   // 3. missed fills
   const s = clone(s0);
   s.e = eStar;
   // 4. the layout for e against the book
-  const seen = new Map<number, OurOrder>();
-  for (const o of book) {
-    const k = nearestLevel(s.levelTicks, o.priceTicks);
-    const wrongSide = o.side === "buy" ? k >= s.e : k <= s.e;
-    if (wrongSide || seen.has(k)) return halt(s0, `unexpected ${o.side} order at ${o.priceTicks} ticks on the book`);
-    seen.set(k, o);
-  }
   const prev = s0.resting;
+  // a slid buy only ever rests lower than its level, a slid sell higher: neither can reach the empty level
+  const emptyTicks = s.levelTicks[s.e]!;
+  const stray = book.find((o) => (o.side === "buy" ? o.priceTicks >= emptyTicks : o.priceTicks <= emptyTicks));
+  const seen = stray ? null : assignLevels(s, prev, book);
+  if (!seen) {
+    const o = stray ?? book[0]!;
+    return halt(s0, `unexpected ${o.side} order at ${o.priceTicks} ticks on the book`);
+  }
   s.resting = {};
   const actions: Action[] = [];
   for (let k = 0; k <= n; k++) {

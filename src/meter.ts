@@ -24,6 +24,7 @@ interface PurposeCount extends Count { billable: number }
 interface Bucket { minute: number; byKind: Record<string, Count>; byPurpose: Record<string, PurposeCount> }
 
 const MINUTE = 60_000;
+const FETCH_TIMEOUT_MS = 30_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 const RANGES: Record<Range, { span: number; step: number }> = {
@@ -79,7 +80,8 @@ export class Meter {
       };
       let res: Response;
       try {
-        res = await inner(input, init);
+        // a stalled call must not hold the engine queue (and Stop) for minutes
+        res = await inner(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       } catch (e) {
         count(0);
         throw e;

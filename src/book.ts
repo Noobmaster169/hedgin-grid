@@ -44,15 +44,16 @@ async function readOrderbook(conn: Connection, orderbook: PublicKey): Promise<Bu
   return info.data;
 }
 
-/** Our orders on the book plus the book mid (ticks), from one full read of the orderbook account. */
-export async function readBook(conn: Connection, orderbook: PublicKey, traderId: number): Promise<{ orders: OurOrder[]; midTicks: number | null }> {
-  const data = await readOrderbook(conn, orderbook);
-  return { orders: ourOrders(data, traderId), midTicks: bookMidTicks(data) };
+/** Our orders, the book mid (ticks) and the slot read at, from one full read at `minContextSlot` or later. */
+export async function readBook(conn: Connection, orderbook: PublicKey, traderId: number, minContextSlot = 0): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }> {
+  const { context, value } = await conn.getAccountInfoAndContext(orderbook, { commitment: "confirmed", ...(minContextSlot ? { minContextSlot } : {}) });
+  if (!value) throw new Error(`orderbook ${orderbook.toBase58()} not found`);
+  return { orders: ourOrders(value.data, traderId), midTicks: bookMidTicks(value.data), slot: context.slot };
 }
 
 /** The settled position (signed base lots) in one market, collateral in USD, and the slot it was read at. */
-export async function readPosition(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, assetId: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }> {
-  const { info, slot } = await readSettledTrader(conn, trader, ex, payer);
+export async function readPosition(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, assetId: number, minContextSlot = 0): Promise<{ positionLots: number; collateralUsd: number; slot: number }> {
+  const { info, slot } = await readSettledTrader(conn, trader, ex, payer, minContextSlot);
   const t = decodeTrader(info.data);
   const p = t.positions.entries.find((e) => Number(e.key) === assetId);
   return { positionLots: p ? Number(p.value.baseLotPosition) : 0, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6, slot };

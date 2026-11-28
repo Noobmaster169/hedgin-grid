@@ -97,6 +97,9 @@ export function fromYellowstone(u: SubscribeUpdateTransaction): RawTx | null {
 }
 
 export interface FillStream { close(): void }
+interface Teardown { cancel?(): void; destroy?(): void; end(): void }
+/** Ends a subscription for sure: cancel the call where the client supports it, else destroy, else half-close. */
+const teardown = (s: Teardown) => (s.cancel ? s.cancel() : s.destroy ? s.destroy() : s.end());
 
 const PING_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
@@ -115,9 +118,11 @@ export function startFillStream(opts: {
   onFill: (f: StreamFill) => void;
   onReconnect: () => void;
   log: (msg: string) => void;
+  /** Tests only: replaces the Yellowstone client. */
+  clientFactory?: () => Pick<InstanceType<typeof Client.default>, "connect" | "subscribe">;
 }): FillStream {
   let closed = false;
-  let current: { end(): void } | null = null;
+  let current: Teardown | null = null;
   let ping: NodeJS.Timeout | null = null;
   const request = {
     accounts: {},
@@ -138,10 +143,15 @@ export function startFillStream(opts: {
       try {
         // typed as the module under nodenext, but the default import is the class itself at runtime
         const ClientCtor = ((Client as unknown as { default?: unknown }).default ?? Client) as typeof Client.default;
-        const client = new ClientCtor(opts.url, opts.token, undefined);
+        const client = opts.clientFactory?.() ?? new ClientCtor(opts.url, opts.token, undefined);
         await client.connect();
         const stream = await client.subscribe(request as never);
-        current = stream;
+        if (closed) {
+          // close() ran while we were connecting: nothing else will end this subscription
+          teardown(stream as unknown as Teardown);
+          break;
+        }
+        current = stream as unknown as Teardown;
         await new Promise<void>((resolve, reject) => {
           ping = setInterval(() => stream.write({ ...request, ping: { id: 1 } }, () => undefined), PING_MS);
           if (!first) {
@@ -179,7 +189,7 @@ export function startFillStream(opts: {
   return {
     close() {
       closed = true;
-      current?.end();
+      if (current) teardown(current);
     },
   };
 }

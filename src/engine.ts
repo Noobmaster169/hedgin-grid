@@ -6,13 +6,16 @@ export interface EngineDeps {
   now(): number;
   market(symbol: string): Promise<PerpMarket>;
   mark(symbol: string): Promise<number>;
-  place(a: PlaceAction): Promise<{ ok: true; signature: string } | { ok: false; error: string }>;
+  /** `slot` = the slot the placement confirmed in. */
+  place(a: PlaceAction): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string }>;
   /** Our trader's book id from one of our confirmed placements; null when it can't be found. */
   resolveTraderId(symbol: string, signature: string): Promise<number | null>;
-  cancelAll(symbol: string): Promise<void>;
-  readBook(symbol: string, traderId: number): Promise<{ orders: OurOrder[]; midTicks: number | null }>;
-  /** The settled position and the slot it was read at. */
-  readPosition(symbol: string): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
+  /** Cancels every order on the market; resolves with the slot the cancel confirmed in. */
+  cancelAll(symbol: string): Promise<number>;
+  /** Our orders, read from a node at `minSlot` or later; `slot` is the slot it was read at. */
+  readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
+  /** The settled position, read at `minSlot` or later, and the slot it was read at. */
+  readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
   save(s: GridState | null): void;
   load(): GridState | null;
   log(line: { t: number; msg: string }): void;
@@ -33,6 +36,8 @@ export class Engine {
   private queue: Promise<unknown> = Promise.resolve();
   /** Slot of the last settled position read: fills at or before it are already in that position. */
   private checkedSlot = 0;
+  /** Slot of our last confirmed place or cancel: a book read older than it can't show that order. */
+  private txSlot = 0;
   private view: { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null } = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
 
   constructor(private readonly deps: EngineDeps) {}
@@ -73,9 +78,9 @@ export class Engine {
       if (a.kind === "halt") {
         this.log(`HALT: ${a.reason}. Cancelling all orders; the position is left as it is.`);
         try {
-          await this.deps.cancelAll(this.grid.config.symbol);
+          await this.cancelAll(this.grid.config.symbol);
         } catch (e) {
-          this.log(`cancel all failed: ${msg(e)}`);
+          this.log(`cancel all failed: ${msg(e)}. Orders may still rest: press "Cancel all orders" on the page.`);
         }
         this.save();
         return firstSignature;
@@ -86,10 +91,17 @@ export class Engine {
       } catch (e) {
         r = { ok: false, error: msg(e) };
       }
-      if (r.ok) firstSignature ??= r.signature;
+      if (r.ok) {
+        firstSignature ??= r.signature;
+        this.txSlot = Math.max(this.txSlot, r.slot);
+      }
       else this.log(`place ${a.side} ${this.lotsText(a.lots)} @ ${this.price(a.priceTicks)} failed: ${r.error} (the next book check retries)`);
     }
     return firstSignature;
+  }
+
+  private async cancelAll(symbol: string) {
+    this.txSlot = Math.max(this.txSlot, await this.deps.cancelAll(symbol));
   }
 
   start(cfg: GridConfig): Promise<{ ok: true } | { error: string }> {
@@ -97,8 +109,13 @@ export class Engine {
       if (this.grid?.status === "running") return { error: "a grid is already running; stop it first" };
       const market = await this.deps.market(cfg.symbol);
       const mark = await this.deps.mark(cfg.symbol);
-      const g = buildGrid(cfg, market, mark, this.deps.now());
-      if ("error" in g) return g;
+      const built = buildGrid(cfg, market, mark, this.deps.now());
+      if ("error" in built) return built;
+      // clear anything left on the market (an earlier grid whose cancel failed), then measure from today's position
+      await this.cancelAll(cfg.symbol);
+      const base = await this.deps.readPosition(cfg.symbol, this.txSlot);
+      const g = { ...built, basePositionLots: base.positionLots };
+      if (base.positionLots !== 0) this.log(`existing position of ${this.lotsTextFor(market, base.positionLots)} is the grid's starting point`);
       this.grid = g;
       this.checkedSlot = 0;
       this.save();
@@ -106,7 +123,7 @@ export class Engine {
       const signature = await this.execute(initialActions(g));
       const traderId = signature ? await this.deps.resolveTraderId(cfg.symbol, signature) : null;
       if (traderId === null) {
-        await this.deps.cancelAll(cfg.symbol).catch(() => undefined);
+        await this.cancelAll(cfg.symbol).catch((e) => this.log(`cancel all failed: ${msg(e)}`));
         this.grid = { ...g, status: "halted", haltReason: "could not find our orders on the book after placing them (trader id unknown)" };
         this.log(`HALT: ${this.grid.haltReason}`);
         this.save();
@@ -119,18 +136,32 @@ export class Engine {
     });
   }
 
+  /** Cancels every order and stops; also clears a halted grid whose own cancel failed. */
   stop(): Promise<void> {
     return this.run(async () => {
-      if (!this.grid || this.grid.status !== "running") return;
-      await this.deps.cancelAll(this.grid.config.symbol);
+      if (!this.grid || this.grid.status === "stopped") return;
+      await this.cancelAll(this.grid.config.symbol);
       this.grid = { ...this.grid, status: "stopped" };
       this.save();
       this.log("stopped: all orders cancelled, position left as it is");
     });
   }
 
+  /** Never rejects: a failure is logged and the next book check repairs what it left. */
   onFill(f: EngineFill): Promise<void> {
-    return this.run(async () => {
+    return this.run(() => this.guard("fill handling", () => this.applyStreamFill(f)));
+  }
+
+  private async guard(what: string, fn: () => Promise<void>) {
+    try {
+      await fn();
+    } catch (e) {
+      this.log(`${what} failed: ${msg(e)}`);
+    }
+  }
+
+  private async applyStreamFill(f: EngineFill) {
+    {
       if (!this.grid || this.grid.status !== "running") return;
       if (f.slot <= this.checkedSlot) return; // the last book check already counted it
       const before = this.grid.e;
@@ -144,19 +175,25 @@ export class Engine {
       const counter = r.actions.find((a): a is PlaceAction => a.kind === "place");
       this.log(`fill: ${f.side} ${this.lotsText(f.lots)} @ ${this.price(f.priceTicks)}${counter ? ` → ${counter.side} @ ${this.price(counter.priceTicks)}` : ""}`);
       await this.execute(r.actions);
-    });
+    }
   }
 
   private async readAndReconcile(g: GridState) {
-    const book = await this.deps.readBook(g.config.symbol, g.traderId!);
-    // position after the book: a fill between the two reads can only make the check halt, never double an order
-    const pos = await this.deps.readPosition(g.config.symbol);
+    // the book no older than our last order; the position no older than the book: a fill between the
+    // two reads can only make the check halt (and re-read), never double an order
+    const book = await this.deps.readBook(g.config.symbol, g.traderId!, this.txSlot);
+    const pos = await this.deps.readPosition(g.config.symbol, book.slot);
     this.view = { midTicks: book.midTicks, positionLots: pos.positionLots, collateralUsd: pos.collateralUsd, at: this.deps.now() };
     return { r: reconcile(g, book.orders, pos.positionLots), slot: pos.slot };
   }
 
+  /** Never rejects: a failed read is logged and the next check tries again. */
   check(): Promise<void> {
-    return this.run(async () => {
+    return this.run(() => this.guard("book check", () => this.reconcileNow()));
+  }
+
+  private async reconcileNow() {
+    {
       const g = this.grid;
       if (!g || g.status !== "running" || g.traderId === null) return;
       let { r, slot } = await this.readAndReconcile(g);
@@ -172,16 +209,32 @@ export class Engine {
       const places = r.actions.filter((a) => a.kind === "place").length;
       if (places && !r.actions.some((a) => a.kind === "halt")) this.log(`book check: placing ${places} missing order${places > 1 ? "s" : ""}`);
       await this.execute(r.actions);
-    });
+    }
   }
 
-  /** On process start: pick up a saved grid and check it against the chain. */
+  /** On process start: pick up a saved grid and check it against the chain. Never rejects. */
   async resume(): Promise<void> {
-    await this.run(async () => {
-      this.grid = this.deps.load();
-      if (this.grid?.status === "running") this.log(`resumed ${this.grid.config.symbol} grid at level ${this.grid.e}`);
-    });
+    await this.run(() =>
+      this.guard("resume", async () => {
+        this.grid = this.deps.load();
+        const g = this.grid;
+        if (g?.status !== "running") return;
+        if (g.traderId === null) {
+          // the process stopped during Start: its orders were never tracked
+          this.grid = { ...g, status: "halted", haltReason: "the process stopped while the grid was starting; its orders were cancelled" };
+          this.save();
+          this.log(`HALT: ${this.grid.haltReason}`);
+          await this.cancelAll(g.config.symbol);
+          return;
+        }
+        this.log(`resumed ${g.config.symbol} grid at level ${g.e}`);
+      }),
+    );
     await this.check();
+  }
+
+  private lotsTextFor(m: { baseLotsDecimals: number }, lots: number) {
+    return String(lots / 10 ** m.baseLotsDecimals);
   }
 }
 

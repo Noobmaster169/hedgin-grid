@@ -45,15 +45,16 @@ async function main() {
     place: async (a) => {
       const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), a);
       const out = await ctx.send(req);
-      return out.kind === "confirmed" ? { ok: true, signature: out.signature } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
+      return out.kind === "confirmed" ? { ok: true, signature: out.signature, slot: out.slot } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
     },
     resolveTraderId: (s, sig) => meter.withPurpose("startup", () => resolveTraderId(conn, sig, trader, book(s))),
     cancelAll: async (s) => {
-      const out = await meter.withPurpose("cancel", async () => ctx.send(await cancelAllTx(await ctx.ix(), ex, marketOf(s))));
+      const out = await ctx.send(await cancelAllTx(await ctx.ix(), ex, marketOf(s)));
       if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
+      return out.slot;
     },
-    readBook: (s, id) => meter.withPurpose("book-check", () => readBook(conn, book(s), id)),
-    readPosition: (s) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId)),
+    readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
+    readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),
     save: (g) => {
       mkdirSync(config.dataDir, { recursive: true });
       writeFileSync(`${gridFile}.tmp`, JSON.stringify(g, null, 1));
@@ -77,8 +78,8 @@ async function main() {
         orderbook: marketOf(g!.config.symbol).marketPubkey,
         ourTrader: trader.toBase58(),
         meter,
-        onFill: (f) => void engine.onFill(f).then(syncStream),
-        onReconnect: () => void engine.check().then(syncStream),
+        onFill: (f) => void engine.onFill(f).then(syncStream).catch((e) => console.error("fill handling failed:", e)),
+        onReconnect: () => void engine.check().then(syncStream).catch((e) => console.error("book check failed:", e)),
         log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
       });
     } else if (!want && stream) {
@@ -90,7 +91,14 @@ async function main() {
   await engine.resume();
   syncStream();
   setInterval(() => void engine.check().then(syncStream, (e) => console.error("book check failed:", e)), config.bookCheckSeconds * 1000);
-  setInterval(() => meter.flush(), 60_000);
+  const flush = (final = false) => {
+    try {
+      meter.flush(final);
+    } catch (e) {
+      console.error("could not write RPC usage:", e);
+    }
+  };
+  setInterval(() => flush(), 60_000);
 
   const server = createServer({
     state: async () => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds }),
@@ -112,7 +120,7 @@ async function main() {
   server.listen(config.port, "127.0.0.1", () => console.log(`perps-grid on http://127.0.0.1:${config.port} (RPC usage: /rpc.html)`));
 
   const shutdown = () => {
-    meter.flush(true);
+    flush(true);
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

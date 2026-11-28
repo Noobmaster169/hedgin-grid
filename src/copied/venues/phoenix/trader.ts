@@ -187,12 +187,14 @@ export const updateTraderStateIx = (trader: PublicKey, ex: Pick<PhoenixExchange,
  * returns the account as the simulation leaves it. Throws if the simulation fails: there is no fallback
  * to the stored account.
  */
-export async function readSettledTrader(conn: Connection, trader: PublicKey, ex: Pick<PhoenixExchange, "perpAssetMap" | "tail">, payer: PublicKey) {
+export async function readSettledTrader(conn: Connection, trader: PublicKey, ex: Pick<PhoenixExchange, "perpAssetMap" | "tail">, payer: PublicKey, minContextSlot?: number) {
   const message = new TransactionMessage({ payerKey: payer, recentBlockhash: PublicKey.default.toBase58(), instructions: [updateTraderStateIx(trader, ex)] }).compileToV0Message();
   const r = await conn.simulateTransaction(new VersionedTransaction(message), {
     sigVerify: false,
     replaceRecentBlockhash: true,
     commitment: "confirmed",
+    // perps-grid: never read the position from a node older than the book it is checked against
+    ...(minContextSlot ? { minContextSlot } : {}),
     accounts: { encoding: "base64", addresses: [trader.toBase58()] },
   });
   const a = r.value.accounts?.[0];

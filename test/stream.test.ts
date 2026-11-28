@@ -56,3 +56,20 @@ describe("fromYellowstone", () => {
     expect(extractOurFills(raw!, MAKER)).toEqual(extractOurFills(FILL_TX, MAKER));
   });
 });
+
+describe("startFillStream", () => {
+  it("closing while the subscription is still connecting tears it down once it arrives", async () => {
+    const { Meter } = await import("../src/meter.js");
+    let release!: () => void;
+    const ended: string[] = [];
+    const fakeStream = { on: () => fakeStream, write: () => true, end: () => ended.push("end"), destroy: () => ended.push("destroy"), cancel: () => ended.push("cancel") };
+    const client = { connect: async () => undefined, subscribe: () => new Promise((r) => (release = () => r(fakeStream))) };
+    const { startFillStream } = await import("../src/stream.js");
+    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: "o", meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: () => {}, onReconnect: () => {}, log: () => {}, clientFactory: () => client as never });
+    await new Promise((r) => setTimeout(r, 10));
+    s.close();
+    release();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(ended).toContain("cancel");
+  });
+});
