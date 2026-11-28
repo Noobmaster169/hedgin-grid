@@ -204,6 +204,10 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
     const frame = `${symbol}:${tf}`;
     if (candles.length && framedFor.current !== frame) {
       framedFor.current = frame;
+      // a new market or timeframe starts on auto-fit: a manual price scale from the last one (after a drag)
+      // would stay on the old prices (e.g. SOL's $70 while BTC trades at $59k)
+      chart.current?.priceScale("right").applyOptions({ autoScale: true });
+      setFree(false);
       chart.current?.timeScale().setVisibleLogicalRange({ from: Math.max(0, candles.length - 150), to: candles.length + 8 });
     }
   }, [candles, symbol, tf, exhausted]);

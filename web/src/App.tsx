@@ -81,7 +81,7 @@ export default function App() {
     [form, market, mark],
   );
   const showGrid = grid && grid.status !== "stopped" && grid.config.symbol === symbol;
-  const lines = useMemo(() => (showGrid ? linesForGrid(grid) : Number.isFinite(form.lower) && Number.isFinite(form.upper) && form.upper > form.lower ? previewLines(form.lower, form.upper, form.levels || 1, mark) : []), [showGrid, grid, form, mark]);
+  const lines = useMemo(() => (showGrid ? linesForGrid(grid) : form.for === symbol && Number.isFinite(form.lower) && Number.isFinite(form.upper) && form.upper > form.lower ? previewLines(form.lower, form.upper, form.levels || 1, mark) : []), [showGrid, grid, form, mark]);
   const markers = useMemo(() => (grid && grid.config.symbol === symbol ? markersForFills(grid) : []), [grid, symbol]);
   const pick = (s: string) => {
     setPicked(s);
