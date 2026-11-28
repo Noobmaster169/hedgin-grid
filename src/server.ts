@@ -1,0 +1,127 @@
+import { type IncomingMessage, type Server, type ServerResponse, createServer as httpServer } from "node:http";
+import type { GridConfig } from "./grid.js";
+import type { Range } from "./meter.js";
+
+/** What the server calls; main.ts wires the engine and the meter. */
+export interface ServerDeps {
+  state(): Promise<unknown>;
+  start(cfg: GridConfig): Promise<{ ok: true } | { error: string }>;
+  stop(): Promise<void>;
+  rpcUsage(range: Range): unknown;
+  /** A file of the page, or null. */
+  page(path: string): { type: string; body: Buffer } | null;
+}
+
+const RANGES: Range[] = ["1h", "24h", "7d", "30d"];
+const MAX_BODY = 16 * 1024;
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+const hostName = (host: string) => host.replace(/:\d+$/, "").toLowerCase();
+
+/** Sent on every response: no other site may frame the page; the page loads only its own files. */
+const SECURITY = {
+  "x-frame-options": "DENY",
+  "content-security-policy": "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+  "x-content-type-options": "nosniff",
+  "cache-control": "no-store",
+};
+
+const num = (v: unknown) => typeof v === "number" && Number.isFinite(v);
+
+/** Checks a Start request; nothing runs on an error (pure). Range rules live in buildGrid. */
+export function parseGridConfig(raw: unknown): GridConfig | { error: string } {
+  const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  if (typeof b.symbol !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(b.symbol)) return { error: "symbol is required (letters and digits)" };
+  for (const k of ["lower", "upper", "levels", "usdPerOrder"] as const) if (!num(b[k])) return { error: `${k} must be a number` };
+  return { symbol: b.symbol.toUpperCase(), lower: b.lower as number, upper: b.upper as number, levels: b.levels as number, usdPerOrder: b.usdPerOrder as number };
+}
+
+/**
+ * Only the page itself may call the API (copied from delta-neutral): the Host must be local (stops DNS
+ * rebinding), a POST must be JSON (forces a CORS preflight, never granted), and an Origin must be ours.
+ */
+function refuse(req: IncomingMessage): { status: number; error: string } | null {
+  const host = req.headers.host ?? "";
+  if (!LOCAL_HOSTS.has(hostName(host))) return { status: 403, error: "only localhost may use this server" };
+  if (req.method === "POST") {
+    if (!(req.headers["content-type"] ?? "").toLowerCase().startsWith("application/json")) return { status: 415, error: "content-type must be application/json" };
+    const origin = req.headers.origin;
+    if (origin !== undefined && origin !== `http://${host}`) return { status: 403, error: "requests from other sites are refused" };
+  }
+  return null;
+}
+
+const jsonSafe = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
+
+function send(res: ServerResponse, status: number, value: unknown) {
+  res.writeHead(status, { ...SECURITY, "content-type": "application/json; charset=utf-8" });
+  res.end(jsonSafe(value));
+}
+
+function readBody(req: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (c: Buffer) => {
+      size += c.length;
+      if (size > MAX_BODY) {
+        reject(new Error("body too large"));
+        req.destroy();
+      } else chunks.push(c);
+    });
+    req.on("end", () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {});
+      } catch {
+        reject(new Error("body is not JSON"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+/** The pages' HTTP server. The caller listens on 127.0.0.1 only: whoever reaches it can trade. */
+export function createServer(deps: ServerDeps): Server {
+  return httpServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const path = url.pathname;
+    const no = refuse(req);
+    if (no) {
+      req.resume();
+      return send(res, no.status, { error: no.error });
+    }
+    try {
+      if (req.method === "GET" && path === "/api/state") return send(res, 200, await deps.state());
+      if (req.method === "GET" && path === "/api/rpc-usage") {
+        const r = url.searchParams.get("range") as Range;
+        return send(res, 200, deps.rpcUsage(RANGES.includes(r) ? r : "24h"));
+      }
+      if (req.method === "POST" && (path === "/api/start" || path === "/api/stop")) {
+        let raw: unknown;
+        try {
+          raw = await readBody(req);
+        } catch (e) {
+          return send(res, 400, { error: (e as Error).message });
+        }
+        if (path === "/api/stop") {
+          await deps.stop();
+          return send(res, 200, { ok: true });
+        }
+        const cfg = parseGridConfig(raw);
+        if ("error" in cfg) return send(res, 400, cfg);
+        const r = await deps.start(cfg);
+        return send(res, "error" in r ? 400 : 200, r);
+      }
+      if (req.method === "GET" && !path.startsWith("/api/")) {
+        const name = path === "/" ? "/index.html" : path;
+        const file = /^\/[a-z]+\.(html|js|css)$/.test(name) ? deps.page(name) : null;
+        if (file) {
+          res.writeHead(200, { ...SECURITY, "content-type": file.type });
+          return res.end(file.body);
+        }
+      }
+      return send(res, 404, { error: "not found" });
+    } catch (e) {
+      return send(res, 500, { error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+}

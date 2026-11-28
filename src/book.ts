@@ -50,12 +50,12 @@ export async function readBook(conn: Connection, orderbook: PublicKey, traderId:
   return { orders: ourOrders(data, traderId), midTicks: bookMidTicks(data) };
 }
 
-/** The settled position (signed base lots) in one market, plus collateral in USD. */
-export async function readPosition(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, assetId: number): Promise<{ positionLots: number; collateralUsd: number }> {
-  const { info } = await readSettledTrader(conn, trader, ex, payer);
+/** The settled position (signed base lots) in one market, collateral in USD, and the slot it was read at. */
+export async function readPosition(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, assetId: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }> {
+  const { info, slot } = await readSettledTrader(conn, trader, ex, payer);
   const t = decodeTrader(info.data);
   const p = t.positions.entries.find((e) => Number(e.key) === assetId);
-  return { positionLots: p ? Number(p.value.baseLotPosition) : 0, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6 };
+  return { positionLots: p ? Number(p.value.baseLotPosition) : 0, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6, slot };
 }
 
 /** The market's mark price in USD from the perp asset map (1.6 MB: read only at Start). */

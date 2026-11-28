@@ -1,0 +1,125 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { PublicKey } from "@solana/web3.js";
+import { readBook, readMark, readPosition, resolveTraderId } from "./book.js";
+import type { PerpMarket } from "./copied/types.js";
+import { fetchPhoenixMarkets } from "./copied/venues/phoenix/api.js";
+import { phoenixTraderAddress } from "./copied/venues/phoenix/accounts.js";
+import { ConfigError } from "./config.js";
+import { createCtx } from "./ctx.js";
+import { Engine, type EngineDeps } from "./engine.js";
+import type { GridState } from "./grid.js";
+import { cancelAllTx, placeLimitTx } from "./orders.js";
+import { createServer } from "./server.js";
+import { type FillStream, startFillStream } from "./stream.js";
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const WEB = join(ROOT, "web");
+const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8" };
+
+async function main() {
+  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"));
+  const { meter, conn, config } = ctx;
+  meter.load();
+  const gridFile = join(config.dataDir, "grid.json");
+  const trader = phoenixTraderAddress(ctx.vault);
+  // the market list is a one-off read of Phoenix's API at startup (not Triton, not the live loop)
+  const markets = await fetchPhoenixMarkets();
+  const ex = await ctx.exchange();
+  await ctx.ix();
+  const marketOf = (symbol: string): PerpMarket => {
+    const m = markets.find((x) => x.symbol === symbol);
+    if (!m) throw new Error(`unknown market ${symbol}`);
+    if (!m.active) throw new Error(`market ${symbol} is not active`);
+    return m;
+  };
+  const book = (s: string) => new PublicKey(marketOf(s).marketPubkey);
+  let engine: Engine;
+  const symbol = () => engine.state().grid?.config.symbol ?? "";
+
+  const deps: EngineDeps = {
+    now: Date.now,
+    market: async (s) => marketOf(s),
+    mark: (s) => meter.withPurpose("startup", () => readMark(conn, ex, marketOf(s))),
+    place: async (a) => {
+      const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), a);
+      const out = await ctx.send(req);
+      return out.kind === "confirmed" ? { ok: true, signature: out.signature } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
+    },
+    resolveTraderId: (s, sig) => meter.withPurpose("startup", () => resolveTraderId(conn, sig, trader, book(s))),
+    cancelAll: async (s) => {
+      const out = await meter.withPurpose("cancel", async () => ctx.send(await cancelAllTx(await ctx.ix(), ex, marketOf(s))));
+      if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
+    },
+    readBook: (s, id) => meter.withPurpose("book-check", () => readBook(conn, book(s), id)),
+    readPosition: (s) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId)),
+    save: (g) => {
+      mkdirSync(config.dataDir, { recursive: true });
+      writeFileSync(`${gridFile}.tmp`, JSON.stringify(g, null, 1));
+      renameSync(`${gridFile}.tmp`, gridFile);
+    },
+    load: () => (existsSync(gridFile) ? (JSON.parse(readFileSync(gridFile, "utf8")) as GridState | null) : null),
+    log: (l) => console.log(`${new Date(l.t).toISOString()} ${l.msg}`),
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
+  engine = new Engine(deps);
+
+  let stream: FillStream | null = null;
+  /** The stream runs exactly while a grid runs with a known trader id. */
+  const syncStream = () => {
+    const g = engine.state().grid;
+    const want = g?.status === "running" && g.traderId !== null;
+    if (want && !stream) {
+      stream = startFillStream({
+        url: config.grpcUrl,
+        token: config.grpcToken,
+        orderbook: marketOf(g!.config.symbol).marketPubkey,
+        ourTrader: trader.toBase58(),
+        meter,
+        onFill: (f) => void engine.onFill(f).then(syncStream),
+        onReconnect: () => void engine.check().then(syncStream),
+        log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
+      });
+    } else if (!want && stream) {
+      stream.close();
+      stream = null;
+    }
+  };
+
+  await engine.resume();
+  syncStream();
+  setInterval(() => void engine.check().then(syncStream, (e) => console.error("book check failed:", e)), config.bookCheckSeconds * 1000);
+  setInterval(() => meter.flush(), 60_000);
+
+  const server = createServer({
+    state: async () => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds }),
+    start: async (cfg) => {
+      const r = await engine.start(cfg);
+      syncStream();
+      return r;
+    },
+    stop: async () => {
+      await engine.stop();
+      syncStream();
+    },
+    rpcUsage: (range) => meter.report(range),
+    page: (p) => {
+      const file = join(WEB, p);
+      return file.startsWith(WEB) && existsSync(file) ? { type: TYPES[extname(file)] ?? "application/octet-stream", body: readFileSync(file) } : null;
+    },
+  });
+  server.listen(config.port, "127.0.0.1", () => console.log(`perps-grid on http://127.0.0.1:${config.port} (RPC usage: /rpc.html)`));
+
+  const shutdown = () => {
+    meter.flush(true);
+    process.exit(0);
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+main().catch((e) => {
+  console.error(e instanceof ConfigError ? e.message : e);
+  process.exit(e instanceof ConfigError ? 2 : 1);
+});
