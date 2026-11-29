@@ -3,6 +3,7 @@
 // gridMargin (the numbers Start enforces); only the fee-per-trip figures are worked out here.
 import { buildGrid, usdPerTick } from "../../../src/grid.js";
 import { gridMargin } from "../../../src/margin.js";
+import { usd } from "./format";
 
 export interface Estimate {
   /** Investment × leverage ÷ grids: the notional of each order. */
@@ -63,7 +64,7 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
   if ("error" in g) return { error: /below one base lot/.test(g.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : g.error };
   const m = gridMargin(g, Math.round(P / usdPerTick(market)), C);
   // the bot refuses these at Start (its budget check): refuse them here too, with the same number
-  if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${maxLeverage}x. Raise the investment or lower the leverage.` };
+  if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${lev}x leverage on a ${maxLeverage}x market. Lower the leverage.` };
   const base = (lots: number) => lots / 10 ** d;
   const q = base(g.sizeLots);
   const spacing = (U - L) / N;
@@ -88,4 +89,16 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
     maxShortBase: base(m.shortLots),
     leverageUsed: m.leverage,
   };
+}
+
+/**
+ * Whether the vault has the investment free: Available is the collateral the running grids have not set aside
+ * (the bot's `account.freeUsd`), not the whole collateral. Null = fine, no investment typed yet, or the vault not read yet (Start checks it then).
+ */
+export function fundsProblem(investment: number, account: { collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null }): string | null {
+  if (!Number.isFinite(investment)) return null;
+  // the bot reads the vault only while a grid runs; before that, Start reads it and checks the budget itself
+  if (account.freeUsd === null || account.collateralUsd === null) return null;
+  if (investment <= account.freeUsd) return null;
+  return `Investment is more than the ${usd(account.freeUsd)} that is free. ${usd(account.allocatedUsd)} of your ${usd(account.collateralUsd)} collateral is set aside for the running grids.`;
 }
