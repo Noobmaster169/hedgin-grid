@@ -1,15 +1,28 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Engine } from "../../src/engine.js";
-import { engineStore } from "../../src/store/engineStore.js";
+import type { GridConfig } from "../../src/grid.js";
 import { AccountLocked, DatabaseUnreachable, openStore, type OpenedStore } from "../../src/store/open.js";
 import { type Db, migrate, openDb } from "../../src/store/pg.js";
 import { PgStore } from "../../src/store/pgStore.js";
-import { CFG, fakeExchange, T } from "../fakeExchange.js";
+import type { Store } from "../../src/store/store.js";
+import { flush, setup } from "../fakeChain.js";
+import { CFG, T } from "../fakeExchange.js";
 import { perpMarket } from "./store.contract.js";
 
 const URL = process.env.TEST_DATABASE_URL;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const quiet = { onLockGone: () => undefined, log: () => undefined };
+const cfg = (symbol: string): GridConfig => ({ ...CFG, symbol });
+/** Waits (up to 2 s) for `done`: a save on a real database takes more than a few turns. */
+const until = async (done: () => boolean) => {
+  for (let i = 0; i < 200 && !done(); i++) await sleep(10);
+};
+/** Runs `step` (a check) until `done`, a few times. */
+const settled = async (step: () => Promise<void>, done: () => boolean) => {
+  for (let i = 0; i < 50 && !done(); i++) {
+    await step();
+    await sleep(20);
+  }
+};
 
 describe.skipIf(!URL)("the service on Postgres", () => {
   const schema = `t_${Math.random().toString(36).slice(2, 10)}`;
@@ -81,24 +94,25 @@ describe.skipIf(!URL)("the service on Postgres", () => {
     expect(o.held()).toBe(false);
   });
 
-  it("kill and restart: the grid resumes from Postgres with no duplicate order", async () => {
+  it("kill and restart: the grids resume from Postgres with no duplicate order", async () => {
     const o = await open("vault-restart");
-    const { x, deps } = fakeExchange();
-    const ea = engineStore(o.store, o.accountId);
-    const a = new Engine({ ...deps, save: ea.save, load: ea.load });
-    expect(await a.start(CFG)).toEqual({ ok: true });
-    await a.onFill(x.fill(T(99), "s1:0"));
-    expect(x.placed).toHaveLength(21);
-    // a new process: a new store over its own pool, the same database and exchange
+    const a = await setup({ store: o.store, accountId: o.accountId });
+    const { chain } = a;
+    const sol = (await a.mgr.start(cfg("SOL"))) as { id: number };
+    const btc = (await a.mgr.start(cfg("BTC"))) as { id: number };
+    a.mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await until(() => chain.markets.SOL!.placed.length === 21);
+    expect(chain.markets.SOL!.placed).toHaveLength(21);
+    a.mgr.close();
+    // a new process: a new store over its own pool, the same database and chain
     const db2 = openDb(url);
     try {
-      const eb = engineStore(new PgStore(db2), o.accountId);
-      const b = new Engine({ ...deps, save: eb.save, load: eb.load });
-      await b.resume();
-      expect(x.placed).toHaveLength(21);
-      expect(b.state().grid?.e).toBe(9);
-      expect(b.state().grid?.status).toBe("running");
-      expect(eb.gridId()).toBe(ea.gridId());
+      const b = await setup({ chain, store: new PgStore(db2), accountId: o.accountId });
+      await b.mgr.resumeAll();
+      expect(chain.markets.SOL!.placed).toHaveLength(21);
+      expect(chain.markets.BTC!.placed).toHaveLength(20);
+      expect(b.mgr.live().map((g) => [g.id, g.state.status, g.state.e])).toEqual([[sol.id, "running", 9], [btc.id, "running", 10]]);
+      b.mgr.close();
     } finally {
       await db2.close();
     }
@@ -106,11 +120,17 @@ describe.skipIf(!URL)("the service on Postgres", () => {
 
   it("the database going away mid-run sends nothing and does not crash; when it returns a check recovers", async () => {
     let o = await open("vault-outage");
-    const { x, deps } = fakeExchange();
-    let es = engineStore(o.store, o.accountId);
-    const e = new Engine({ ...deps, save: (s, sync) => es.save(s, sync), load: () => es.load() });
-    expect(await e.start(CFG)).toEqual({ ok: true });
-    const placed = x.placed.length;
+    // the process opens the database again when it is back: the manager's store follows it
+    const store = new Proxy({} as Store, { get: (_t, k) => (o.store as unknown as Record<string | symbol, (...a: unknown[]) => unknown>)[k]!.bind(o.store) });
+    // no log lines to the store: the connection killed below must be the one a fill's save takes
+    const { chain, mgr } = await setup({ store, accountId: o.accountId, writes: { push: () => undefined } });
+    const { id } = (await mgr.start(cfg("SOL"))) as { id: number };
+    const sol = chain.markets.SOL!;
+    const placed = sol.placed.length;
+    const check = async () => {
+      mgr.connected();
+      await flush();
+    };
 
     // 1. the connection a fill's save takes is killed under it
     type Client = { query: (q: string) => Promise<{ rows: { pid: number }[] }> };
@@ -126,10 +146,12 @@ describe.skipIf(!URL)("the service on Postgres", () => {
       }
       return c;
     };
-    await e.onFill(x.fill(T(99), "s1:0"));
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    for (let i = 0; i < 200 && armed; i++) await sleep(10);
+    await flush();
     expect(armed).toBe(false);
-    expect(x.placed).toHaveLength(placed);
-    expect(e.state().grid?.e).toBe(10);
+    expect(sol.placed).toHaveLength(placed);
+    expect(mgr.live()[0]!.state.e).toBe(10);
     // every other connection of the pool is killed too (not the account lock's)
     await admin.pool.query(
       "select pg_terminate_backend(pid) from pg_stat_activity where application_name = $1 and pid not in (select pid from pg_locks where locktype = 'advisory')",
@@ -139,29 +161,28 @@ describe.skipIf(!URL)("the service on Postgres", () => {
     for (let i = 0; i < 200 && o.db.pool.idleCount > 0; i++) await sleep(10);
     expect(o.db.pool.idleCount).toBe(0);
     // a check finds the fill on the chain and places its counter order once its save commits
-    await e.check();
-    expect(e.state().grid?.e).toBe(9);
-    expect(x.placed).toHaveLength(placed + 1);
+    await settled(check, () => mgr.live()[0]!.state.e === 9 && sol.placed.length === placed + 1);
+    expect(mgr.live()[0]!.state.e).toBe(9);
+    expect(sol.placed).toHaveLength(placed + 1);
 
     // 2. the pool is closed: every save fails at once
-    const gridId = es.gridId();
     await o.close();
     opened.splice(opened.indexOf(o), 1);
-    const before = x.placed.length;
-    await e.onFill(x.fill(T(98), "s2:0"));
-    await e.check();
-    expect(x.placed).toHaveLength(before);
-    expect(e.state().grid?.status).toBe("running");
-    expect(x.logs.join("\n")).toMatch(/pool/i);
+    const before = sol.placed.length;
+    mgr.routeFill("SOL", chain.fill("SOL", T(98), "s2:0"));
+    await flush();
+    await check();
+    expect(sol.placed).toHaveLength(before);
+    expect(mgr.live()[0]!.state.status).toBe("running");
+    expect(sol.logs.join("\n")).toMatch(/pool/i);
 
     // 3. the database is back (the process opens it again): the next check recovers
     o = await open("vault-outage");
-    es = engineStore(o.store, o.accountId);
-    expect(await es.load()).not.toBeNull();
-    expect(es.gridId()).toBe(gridId);
-    await e.check();
-    expect(e.state().grid?.e).toBe(8);
-    expect(x.placed).toHaveLength(before + 1);
-    expect((await o.store.getGrid(gridId!))?.state.e).toBe(8);
+    expect((await o.store.getGrid(id))?.state.status).toBe("running");
+    await settled(check, () => mgr.live()[0]!.state.e === 8);
+    expect(mgr.live()[0]!.state.e).toBe(8);
+    expect(sol.placed).toHaveLength(before + 1);
+    expect((await o.store.getGrid(id))?.state.e).toBe(8);
+    mgr.close();
   });
 });

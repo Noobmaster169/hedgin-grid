@@ -12,8 +12,7 @@ import { Alerts } from "../src/alerts.js";
 import { LiveHub } from "../src/live.js";
 import { Meter } from "../src/meter.js";
 import { createServer } from "../src/server.js";
-import type { Store } from "../src/store/store.js";
-import { engineStore } from "../src/store/engineStore.js";
+import type { Store, SyncMarks } from "../src/store/store.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
 
 const port = Number(process.argv[2] ?? 8799);
@@ -36,8 +35,16 @@ await store.upsertMarkets([market], Date.now());
 const accountId = await store.ensureAccount({ vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", signer: "dev" });
 const meter = new Meter({ sink: { add: (rows) => store.addUsage(rows), since: (ms) => store.usageSince(ms) }, pricing: { perMillionCalls: 10, perGb: 0.08 } });
 setInterval(() => void meter.flush().catch((e) => console.error("could not write RPC usage:", e)), 60_000);
-/** The stored grid the engine is saving to: a new one for each Start. */
-const grids = engineStore(store, accountId);
+/** The stored grid the engine is saving to: a new row for each Start (told apart by its startedAt). Nothing to load: the store starts empty. */
+let row: { id: number; startedAt: number } | null = null;
+const grids = {
+  gridId: () => row?.id ?? null,
+  save: async (s: GridState, sync: SyncMarks) => {
+    if (row?.startedAt === s.startedAt) return store.saveGrid(row.id, s, sync);
+    row = { id: await store.createGrid(accountId, s, sync), startedAt: s.startedAt };
+  },
+  load: async () => null,
+};
 let n = 0;
 let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number; feeUsd: number } | null = null;
 let px = Math.round(mark0 / tickUsd);
