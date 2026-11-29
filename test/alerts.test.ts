@@ -131,7 +131,8 @@ describe("the account guard's alerts: exact texts on the worked example", () => 
   const down = [99, 98, 97, 96, 95, 94, 93, 92, 91, 90].reduce((s, p, i) => applyFill(s, { seq: `d${i}`, priceTicks: p * 100, lots: s.sizeLots, side: "buy" }).state, built);
   const sol = { id: 7, symbol: "SOL", budgetUsd: 2000 };
   const at = (collateral: number, price: number) => {
-    const grids = [{ g: down, priceTicks: price * 100 }];
+    // Phoenix's position after the ten buys: 49.8 SOL, a virtual quote of −$4,706.10
+    const grids = [{ g: down, priceTicks: price * 100, position: { lots: 4980, virtualQuoteUsd: -4706.1 } }];
     const a = accountMargin(grids, collateral);
     return guard(a, grids).map((f) => guardAlert(f, a, f.kind === "grid-over-budget" ? sol : null, 5));
   };
@@ -141,7 +142,7 @@ describe("the account guard's alerts: exact texts on the worked example", () => 
   });
 
   it("over-allocated: the budgets, the collateral and the shortfall", () => {
-    expect(at(1500, 88)).toEqual([{ id: "over-allocated", kind: "over-allocated", gridId: null, at: 5, dismissible: false, message: "Your grids' budgets no longer fit your collateral: $2000.00 is set aside but the vault has $1500.00 on Phoenix ($500.00 short). Add margin or stop a grid." }]);
+    expect(at(1500, 88)).toEqual([{ id: "over-allocated", kind: "over-allocated", gridId: null, at: 5, dismissible: false, message: "Your grids' budgets no longer fit your account: $1676.30 is set aside but the account's equity on Phoenix is about $1176.30 ($500.00 short). Add margin or stop a grid." }]);
   });
 
   it("at 50 with $2,300: margin low (equity $83.90, cancel margin $74.70) and the grid over its budget (−$216.10 left, $49.80 needed)", () => {

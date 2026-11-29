@@ -10,6 +10,7 @@ import { MemoryStore } from "../src/store/memoryStore.js";
 import type { Store } from "../src/store/store.js";
 import type { MarketSub, StreamFill } from "../src/stream.js";
 import { MARKET, T } from "./fakeExchange.js";
+import { notionalUsd } from "../src/grid.js";
 
 /** Two markets (SOL, BTC) on one fake chain and one account, behind a GridManager: the manager's and the restart tests' harness. */
 const market = (symbol: string, assetId: number): PerpMarket => ({
@@ -27,7 +28,33 @@ export const flush = async () => {
 /** One fake chain: a shared slot clock and one account, a book and a position per market. */
 export function fakeChain() {
   let slot = 100;
-  const m = (mk: PerpMarket) => ({ market: mk, book: [] as OurOrder[], position: 0, placed: [] as PlaceAction[], cancels: 0, bookReads: 0, minSlots: [] as number[], logs: [] as string[] });
+  /**
+   * `position` (lots) and `virtualQuote` (USD) as Phoenix keeps them; `price`: the market's price (ticks), the book's
+   * mid and where closes and strangers' trades land.
+   */
+  const m = (mk: PerpMarket) => ({ market: mk, book: [] as OurOrder[], position: 0, virtualQuote: 0, price: T(100), placed: [] as PlaceAction[], cancels: 0, bookReads: 0, minSlots: [] as number[], logs: [] as string[] });
+  /**
+   * A trade of `lots` (signed: + buys) at `priceTicks`, booked as Phoenix does: opening or adding moves the virtual
+   * quote by −lots × price; reducing realises P&L at the AVERAGE cost into the collateral and takes the reduced
+   * share of the virtual quote off. So collateral + Σ (virtual quote + position × price) is unchanged by a trade at
+   * the price.
+   */
+  const trade = (x: ReturnType<typeof m>, lots: number, priceTicks: number) => {
+    const usd = (n: number) => notionalUsd(x.market, priceTicks, n);
+    let rest = lots;
+    if (x.position !== 0 && Math.sign(rest) !== Math.sign(x.position)) {
+      const closed = Math.min(Math.abs(rest), Math.abs(x.position));
+      const share = x.virtualQuote * (closed / Math.abs(x.position));
+      c.collateral += share + Math.sign(x.position) * usd(closed);
+      x.virtualQuote -= share;
+      x.position += Math.sign(rest) * closed;
+      rest -= Math.sign(rest) * closed;
+    }
+    if (rest !== 0) {
+      x.virtualQuote -= Math.sign(rest) * usd(Math.abs(rest));
+      x.position += rest;
+    }
+  };
   const c = {
     markets: { SOL: m(SOL), BTC: m(BTC), ETH: m(ETH) } as Record<string, ReturnType<typeof m>>,
     /** Part of every signature this chain makes. */
@@ -54,19 +81,24 @@ export function fakeChain() {
       const x = c.markets[symbol]!;
       const i = x.book.findIndex((o) => o.priceTicks === priceTicks);
       const o = x.book.splice(i, 1)[0]!;
-      x.position += o.side === "buy" ? o.remainingLots : -o.remainingLots;
+      trade(x, o.side === "buy" ? o.remainingLots : -o.remainingLots, o.priceTicks);
       slot += 1;
       return { seq, side: o.side, priceTicks, lots: o.remainingLots, slot, positionAfterLots: x.position };
     },
-    /** Someone else's trade (or a liquidation) moves our position on `symbol`, a second later. */
+    /** Someone else's trade (or a liquidation) moves our position on `symbol` at the market's price, a second later. */
     move(symbol: string, lots: number) {
-      c.markets[symbol]!.position += lots;
+      const x = c.markets[symbol]!;
+      trade(x, lots, x.price);
       slot += 1;
       c.now += 1_000;
     },
     readAccount: async (_minSlot: number) => {
       c.accountReads++;
-      return { slot, collateralUsd: c.collateral, positions: new Map(Object.values(c.markets).map((x) => [x.market.assetId, x.position])) };
+      return { slot, collateralUsd: c.collateral, positions: new Map(Object.values(c.markets).filter((x) => x.position !== 0).map((x) => [x.market.assetId, { lots: x.position, virtualQuoteUsd: x.virtualQuote }])) };
+    },
+    /** Phoenix's equity of the account at each market's `price`: collateral + Σ (virtual quote + position × price). */
+    equity(): number {
+      return Object.values(c.markets).reduce((e, x) => e + x.virtualQuote + notionalUsd(x.market, x.price, x.position), c.collateral);
     },
     /**
      * `marketOf`: the manager's resolver, called on every chain call as main's deps do. Every send goes
@@ -130,12 +162,12 @@ export function fakeChain() {
         },
         closeMarket: async (s, side, lots) => {
           own(s);
-          const out = await send("close", [], false, () => void (x.position += side === "buy" ? lots : -lots));
+          const out = await send("close", [], false, () => trade(x, side === "buy" ? lots : -lots, x.price));
           if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
           return { ok: false, error: out.kind === "failed" ? out.error : "dry run", mayLand: out.kind === "failed" && out.mayLand === true };
         },
         takerFill: async () => null,
-        readBook: async (s, _id, minSlot) => (own(s), x.bookReads++, x.minSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
+        readBook: async (s, _id, minSlot) => (own(s), x.bookReads++, x.minSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: x.price, slot }),
         sleep: async () => undefined,
       };
     },

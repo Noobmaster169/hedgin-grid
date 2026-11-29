@@ -10,7 +10,7 @@ import { extname, join } from "node:path";
 import { AccountReader, keepAccountRead } from "../src/account.js";
 import { Alerts } from "../src/alerts.js";
 import { type ApiSources, apiDeps, botState } from "../src/api.js";
-import type { OurOrder, Side } from "../src/grid.js";
+import { type OurOrder, type Side, notionalUsd } from "../src/grid.js";
 import { LiveHub } from "../src/live.js";
 import { type ChainDeps, GridManager } from "../src/manager.js";
 import { Meter } from "../src/meter.js";
@@ -31,7 +31,26 @@ const rows = (Array.isArray(raw) ? raw : (raw.markets ?? [])) as Row[];
 const stats = (await (await fetch(`${API}/v1/markets/stats/latest`)).json()) as { markets: { symbol: string; mark_price: number }[] };
 
 /** One fake market: Phoenix's settings, our orders on its book, our position and its price (ticks). */
-interface Fake { market: PerpMarket; tickUsd: number; book: OurOrder[]; position: number; px: number; lastClose: { side: Side; lots: number; quoteUsd: number; feeUsd: number } | null }
+interface Fake { market: PerpMarket; tickUsd: number; book: OurOrder[]; position: number; virtualQuote: number; px: number; lastClose: { side: Side; lots: number; quoteUsd: number; feeUsd: number } | null }
+/** The fake account's collateral: P&L realised at average cost lands here, as on Phoenix. */
+let collateral = 5_000;
+/** A trade of `lots` (+ buys) at `ticks`, booked as Phoenix does: adding moves the virtual quote, reducing realises at average cost. */
+function trade(f: Fake, lots: number, ticks: number) {
+  const usd = (n: number) => notionalUsd(f.market, ticks, n);
+  let rest = lots;
+  if (f.position !== 0 && Math.sign(rest) !== Math.sign(f.position)) {
+    const closed = Math.min(Math.abs(rest), Math.abs(f.position));
+    const share = f.virtualQuote * (closed / Math.abs(f.position));
+    collateral += share + Math.sign(f.position) * usd(closed);
+    f.virtualQuote -= share;
+    f.position += Math.sign(rest) * closed;
+    rest -= Math.sign(rest) * closed;
+  }
+  if (rest !== 0) {
+    f.virtualQuote -= Math.sign(rest) * usd(Math.abs(rest));
+    f.position += rest;
+  }
+}
 const fakes = new Map<string, Fake>();
 for (const symbol of SYMBOLS) {
   const r = rows.find((m) => m.symbol === symbol)!;
@@ -42,7 +61,7 @@ for (const symbol of SYMBOLS) {
     takerFee: r.takerFee, makerFee: r.makerFee, tickSize: r.tickSize, baseLotsDecimals: r.baseLotsDecimals,
     maxLeverage: Math.max(1, ...(r.leverageTiers ?? []).map((t) => t.maxLeverage)), maintenanceFraction: 0.02, assetClass: "crypto", name: r.metadata?.name ?? symbol, logoUri: r.metadata?.logoUri ?? null,
   };
-  fakes.set(symbol, { market, tickUsd, book: [], position: 0, px: Math.round(mark / tickUsd), lastClose: null });
+  fakes.set(symbol, { market, tickUsd, book: [], position: 0, virtualQuote: 0, px: Math.round(mark / tickUsd), lastClose: null });
   console.log(`${symbol} mark ${mark}, tick $${tickUsd}, ${r.baseLotsDecimals} lot decimals`);
 }
 const markets = [...fakes.values()].map((f) => f.market);
@@ -82,7 +101,7 @@ const engineDeps = (symbol: string): ChainDeps => {
     cancelAll: async () => (meter.record("sendTransaction", 1, 1_200, "cancel", symbol), (f.book = []), ++slot),
     closeMarket: async (_s, side, lots) => {
       meter.record("sendTransaction", 1, 1_300, "close", symbol);
-      f.position += side === "buy" ? lots : -lots;
+      trade(f, side === "buy" ? lots : -lots, f.px);
       const quoteUsd = (lots / 10 ** f.market.baseLotsDecimals) * f.px * f.tickUsd;
       f.lastClose = { side, lots, quoteUsd, feeUsd: quoteUsd * f.market.takerFee };
       return { ok: true as const, signature: `devclose${++n}`, slot: ++slot };
@@ -93,7 +112,7 @@ const engineDeps = (symbol: string): ChainDeps => {
   };
 };
 /** One account read holds every fake market's position. */
-const account = new AccountReader(async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { slot, collateralUsd: 5_000, positions: new Map([...fakes.values()].map((f) => [f.market.assetId, f.position])) }));
+const account = new AccountReader(async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { slot, collateralUsd: collateral, positions: new Map([...fakes.values()].filter((f) => f.position !== 0).map((f) => [f.market.assetId, { lots: f.position, virtualQuoteUsd: f.virtualQuote }])) }));
 /** The fake stream follows what the manager asks for; its "fills" come from the random walk below. */
 let followed: MarketSub[] = [];
 const stream: FillStream = { setMarkets: (m) => void (followed = m), close: () => undefined };
@@ -124,7 +143,7 @@ setInterval(() => {
     mgr.routeTrades(symbol, [{ signature: `devtrade${++n}`, slot, takerSide: Math.random() < 0.5 ? "buy" : "sell", lots: 1 + Math.floor(Math.random() * 50), priceTicks: f.px, ours: false }]);
     if (!hit) continue;
     f.book = f.book.filter((o) => o !== hit);
-    f.position += hit.side === "buy" ? hit.remainingLots : -hit.remainingLots;
+    trade(f, hit.side === "buy" ? hit.remainingLots : -hit.remainingLots, hit.priceTicks);
     slot += 1;
     hub.setBlockTime(slot, Date.now());
     mgr.routeTrades(symbol, [{ signature: `devfill${slot}`, slot, takerSide: hit.side === "buy" ? "sell" : "buy", lots: hit.remainingLots, priceTicks: hit.priceTicks, ours: true }]);

@@ -6,9 +6,9 @@ import type { GridConfig, GridState } from "./grid.js";
 import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, STILL_STARTING, gridDeps, gridView, msg, starting, stateOf } from "./managed.js";
 import { type Found, type RepairHost, clearOrphan, closeExtras, settleOpenTxs } from "./repair.js";
 import { type ResumeHost, closeFailed, resumeLate, resumed, retryResume } from "./resume.js";
-import { allocatedUsd } from "./margin.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import type { StoredGrid } from "./store/store.js";
+import type { AccountMargin } from "./margin.js";
 import type { MarketTrade, StreamFill, StreamStatus } from "./stream.js";
 import { type AccountWatch, accountWatch, watchedEngine } from "./watch.js";
 
@@ -66,7 +66,9 @@ export class GridManager {
       ...this.o,
       chain: (gridId, market) => this.o.engineDeps(g.symbol, gridId, market),
       marketOf: () => this.marketOf(g),
-      othersAllocated: () => this.allocated() - this.share(g),
+      // a grid's Start: what the others' budgets hold, of the account's equity, from one set of numbers
+      othersAllocated: () => this.watch.totals(g).allocatedUsd,
+      equity: () => this.watch.equity(),
       ...(this.o.fetchFunding ? { funding: (s: string, since: number) => this.watch.fundingSince(s, since) } : {}),
       event: (kind, message, t) => this.event(g, kind, message, t),
       raise: (kind, message) => this.raise(kind, message, g),
@@ -92,14 +94,14 @@ export class GridManager {
     void this.o.alerts.raise(kind, message, Date.now(), g.id ?? undefined).then(() => this.o.hub.changed());
   }
 
-  /** A starting or running grid's claim on the collateral; 0 for the others. */
-  private share(g: Grid): number {
-    const s = stateOf(g);
-    return s && FOLLOWED.includes(s.status) ? allocatedUsd(s) : 0;
+  /** The account's totals now (`accountMargin` on the newest read; `read`: false before the first, collateral then 0). */
+  accountTotals(): { margin: AccountMargin; read: boolean } {
+    return { margin: this.watch.totals(), read: this.o.account.last() !== null };
   }
 
+  /** What the starting and running grids' budgets hold now: each one's budget left (`accountMargin`). */
   allocated(): number {
-    return this.grids.reduce((a, g) => a + this.share(g), 0);
+    return this.watch.totals().allocatedUsd;
   }
 
   /**

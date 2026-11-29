@@ -3,7 +3,7 @@ import { type BotState, type CloseResult, type LiveGrid, type Market, api, lotsT
 import type { Estimate } from "../lib/estimates.js";
 import { amount, pct, price, short, usd } from "../lib/format.js";
 import { type GridPhase, available as availableNow } from "../lib/gridsView.js";
-import { LIQ_HINT, LIQ_LABEL, NEEDED_HINT, NEEDED_LABEL, RESERVED_HINT, RESERVED_LABEL, liqPair } from "../lib/wording.js";
+import { FREE_HINT, LIQ_HINT, LIQ_LABEL, NEEDED_HINT, NEEDED_LABEL, RESERVED_HINT, RESERVED_LABEL, liqPair } from "../lib/wording.js";
 import { Dialog } from "./Dialog.js";
 import { closeOutcome } from "./modals/CloseChoice.js";
 
@@ -66,7 +66,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
   const maxLev = market?.maxLeverage ?? 1;
   const set = (k: keyof GridForm) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value === "" ? Number.NaN : Number(e.target.value) });
   const e = est && !("error" in est) ? est : null;
-  // what the running grids have not set aside is what a new grid may take (cross margin: one collateral for all)
+  // the equity no running grid's budget holds is what a new grid may take (cross margin: one account for all)
   // a fresh figure blocks an investment above it; an old one (or none) shows its age and blocks nothing
   const avail = availableNow(form.investment, account, bookCheckSeconds, Date.now());
   const funds = avail.problem;
@@ -125,7 +125,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
         <div className="mt-1.5 flex justify-between text-[12px]">
           <span className="relative flex items-center gap-1.5 text-muted">
             Available
-            <Hint text="Your Phoenix collateral that no running grid has set aside, as the bot last read it. The bot reads it again when you press Create." />
+            <Hint text={FREE_HINT} />
           </span>
           <span className={`num ${funds ? "text-danger" : avail.fresh ? "" : "text-muted"}`}>{avail.text}</span>
         </div>

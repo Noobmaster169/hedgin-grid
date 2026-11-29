@@ -112,7 +112,7 @@ export function guardAlert(f: GuardFinding, a: AccountMargin, grid: { id: number
   const alert = (id: string, kind: GuardKind, message: string, gridId: number | null = null): Alert => ({ id, kind, message, at: since, dismissible: false, gridId });
   switch (f.kind) {
     case "over-allocated":
-      return alert("over-allocated", f.kind, `Your grids' budgets no longer fit your collateral: ${usd(a.allocatedUsd)} is set aside but the vault has ${usd(a.collateralUsd)} on Phoenix (${usd(f.shortUsd)} short). Add margin or stop a grid.`);
+      return alert("over-allocated", f.kind, `Your grids' budgets no longer fit your account: ${usd(a.allocatedUsd)} is set aside but the account's equity on Phoenix is about ${usd(a.equityUsd)} (${usd(f.shortUsd)} short). Add margin or stop a grid.`);
     case "margin-low":
       return alert("margin-low", f.kind, `Account margin is low: equity is about ${usd(f.equityUsd)} and Phoenix cancels every resting order of the account below about ${usd(f.cancelMarginUsd)}. Add margin or stop a grid.`);
     case "grid-over-budget":

@@ -98,14 +98,15 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
 }
 
 /**
- * Whether the vault has the investment free: Available is the collateral the running grids have not set aside
- * (the bot's `account.freeUsd`), not the whole collateral. Null = fine, no investment typed yet, or the vault not read yet (Start checks it then).
+ * Whether the vault has the investment free: Available is the account's equity that no running grid's budget holds
+ * (the bot's `account.freeUsd`). Null = fine, no investment typed yet, or the vault not read yet (Start checks it then).
  */
-export function fundsProblem(investment: number, account: { collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null }): string | null {
+export function fundsProblem(investment: number, account: { equityUsd: number | null; allocatedUsd: number; freeUsd: number | null }): string | null {
   if (!Number.isFinite(investment)) return null;
-  // the bot reads the vault only while a grid runs; before that, Start reads it and checks the budget itself
-  if (account.freeUsd === null || account.collateralUsd === null) return null;
+  // before the bot has read the vault, Start reads it and checks the budget itself
+  if (account.freeUsd === null || account.equityUsd === null) return null;
   if (investment <= account.freeUsd) return null;
-  if (account.freeUsd <= 0) return `Nothing is free: all ${usd(account.collateralUsd)} of your collateral is set aside for the running grids.`;
-  return `Investment is more than the ${usd(account.freeUsd)} that is free. ${usd(account.allocatedUsd)} of your ${usd(account.collateralUsd)} collateral is set aside for the running grids.`;
+  const held = `${usd(account.allocatedUsd)} of the account's ${usd(account.equityUsd)} equity is set aside for the running grids.`;
+  if (account.freeUsd <= 0) return `Nothing is free: ${held}`;
+  return `Investment is more than the ${usd(account.freeUsd)} that is free. ${held}`;
 }

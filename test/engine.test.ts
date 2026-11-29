@@ -582,10 +582,26 @@ describe("Engine", () => {
     deps.market = async () => ({ ...MARKET, maxLeverage: 20, maintenanceFraction: 0.025 });
     deps.readPosition = async () => ({ positionLots: 0, collateralUsd: 5, slot: x.slot() });
     const r = await new Engine(deps).start(CFG);
-    expect(r).toEqual({ error: expect.stringContaining("the vault has $5.00 on Phoenix, $0.00 is set aside for the running grids, $5.00 is free") });
+    // no equity from the manager: the collateral it read stands in
+    expect(r).toEqual({ error: expect.stringContaining("the vault's equity on Phoenix is about $5.00, $0.00 is set aside for the running grids, $5.00 is free") });
     expect(x.placed).toHaveLength(0);
     expect(x.cancels).toBe(0);
     expect(x.saved).toBeNull();
+  });
+
+  it("start checks the budget against the equity the manager gives, and the collateral when it gives none", async () => {
+    const { deps } = fakeExchange(); // $1,000 of collateral
+    deps.allocated = () => 300;
+    deps.equity = () => 1200; // a long in profit: $900 free
+    expect(await new Engine(deps).start({ ...CFG, marginBudgetUsd: 950 })).toEqual({ error: expect.stringContaining("the vault's equity on Phoenix is about $1200.00, $300.00 is set aside for the running grids, $900.00 is free") });
+    const { deps: d2 } = fakeExchange();
+    d2.allocated = () => 300;
+    d2.equity = () => null; // not read yet: the $1,000 read at Start, $700 free
+    expect(await new Engine(d2).start({ ...CFG, marginBudgetUsd: 800 })).toEqual({ error: expect.stringContaining("about $1000.00, $300.00 is set aside for the running grids, $700.00 is free") });
+    const { deps: d3 } = fakeExchange();
+    d3.allocated = () => 300;
+    d3.equity = () => 1200;
+    expect(await new Engine(d3).start({ ...CFG, marginBudgetUsd: 850 })).toEqual({ ok: true });
   });
 
   it("start counts what the running grids already claim, and refuses a grid with no budget", async () => {

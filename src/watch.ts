@@ -1,8 +1,10 @@
 import { type Alert, guardAlert } from "./alerts.js";
 import type { Engine } from "./engine.js";
 import { type GridState, gridPnl } from "./grid.js";
+import type { AccountSnapshot } from "./account.js";
 import { type Grid, type ManagerOptions, OCCUPYING, stateOf } from "./managed.js";
-import { type PricedGrid, accountMargin, guard as guardFn } from "./margin.js";
+import type { PerpMarket } from "./phoenix/types.js";
+import { type AccountMargin, type PricedGrid, accountMargin, guard as guardFn } from "./margin.js";
 import type { FundingRow, Store } from "./store/store.js";
 import type { WriteQueue } from "./store/writeQueue.js";
 
@@ -68,6 +70,16 @@ export class AccountWatch {
 
   private error(what: string) {
     this.o.print(`${new Date(this.now()).toISOString()} [error] ${what}`);
+  }
+
+  /** The account's totals now (`accountMargin`), on the newest read (collateral 0 before it); `except`: one grid left out. */
+  totals(except?: object): AccountMargin {
+    return accountMargin(this.o.grids().filter((w) => w.key !== except), this.o.collateral() ?? 0);
+  }
+
+  /** The account's equity on Phoenix as the bot works it out, null before the first account read. */
+  equity(): number | null {
+    return this.o.collateral() === null ? null : this.totals().equityUsd;
   }
 
   /** The guard's alerts as of its last run. */
@@ -205,12 +217,17 @@ export class AccountWatch {
   }
 }
 
-/** The manager's starting, running and halted grids as the watch sees them; a failed resume has no price. */
-export function watched(grids: Grid[]): Watched[] {
+/**
+ * The manager's starting, running and halted grids as the watch sees them, each with its market's position in
+ * `account` (none before the first read; a market not in it holds none). A failed resume has no price.
+ */
+export function watched(grids: Grid[], account: AccountSnapshot | null, markets: PerpMarket[]): Watched[] {
   return grids.flatMap((g) => {
     const s = stateOf(g);
     if (!s || !OCCUPYING.includes(s.status)) return [];
-    return [{ key: g, id: g.id, symbol: g.symbol, g: s, priceTicks: g.failed ? null : g.engine.state().markTicks }];
+    const m = markets.find((x) => x.symbol === g.symbol) ?? g.market;
+    const position = account && m ? (account.positions.get(m.assetId) ?? { lots: 0, virtualQuoteUsd: 0 }) : null;
+    return [{ key: g, id: g.id, symbol: g.symbol, g: s, priceTicks: g.failed ? null : g.engine.state().markTicks, position }];
   });
 }
 
@@ -238,7 +255,7 @@ export function watchedEngine(w: AccountWatch, g: Grid): Pick<Engine, "onFill" |
 export function accountWatch(o: ManagerOptions, grids: () => Grid[], print: (line: string) => void): AccountWatch {
   const w = new AccountWatch({
     ...o,
-    grids: () => watched(grids()),
+    grids: () => watched(grids(), o.account.last(), o.markets()),
     collateral: () => o.account.last()?.collateralUsd ?? null,
     symbols: () => o.markets().map((m) => m.symbol),
     changed: () => o.hub.changed(),

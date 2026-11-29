@@ -4,6 +4,7 @@ import { useRecentVolume } from "../hooks/useRecentVolume";
 import type { BotState, Market } from "../lib/api";
 import { pct, price, usd } from "../lib/format";
 import { fundingCountdown, fundingOver, openInterestUsd } from "../lib/perps";
+import { FREE_HINT, SET_ASIDE_HINT } from "../lib/wording";
 import { TokenLogo } from "./TokenLogo";
 
 /** Market bar as on hedgin's perps screen: logo and symbol, mark with 24h change, then the market's details. */
@@ -101,8 +102,8 @@ export function Header({ symbol, market, stats, decimals, account, totalPnlUsd, 
           className="flex items-center gap-4 rounded px-2 py-0.5 text-left hover:bg-secondary"
         >
           <AccountItem label="Collateral" className="hidden xl:flex">{usd(account?.collateralUsd)}</AccountItem>
-          <AccountItem label="Set aside" className="hidden xl:flex">{usd(account?.allocatedUsd)}</AccountItem>
-          <AccountItem label="Free">{usd(account?.freeUsd)}</AccountItem>
+          <AccountItem label="Set aside" title={SET_ASIDE_HINT} className="hidden xl:flex">{usd(account?.allocatedUsd)}</AccountItem>
+          <AccountItem label="Free" title={FREE_HINT}>{usd(account?.freeUsd)}</AccountItem>
           <AccountItem label="P&L">
             <span className={totalPnlUsd === null ? "" : totalPnlUsd > 0 ? "text-up" : totalPnlUsd < 0 ? "text-down" : ""}>{totalPnlUsd === null ? "--" : `${totalPnlUsd > 0 ? "+" : ""}${usd(totalPnlUsd)}`}</span>
           </AccountItem>
@@ -116,9 +117,9 @@ export function Header({ symbol, market, stats, decimals, account, totalPnlUsd, 
   );
 }
 
-function AccountItem({ label, className = "flex", children }: { label: string; className?: string; children: React.ReactNode }) {
+function AccountItem({ label, title, className = "flex", children }: { label: string; title?: string; className?: string; children: React.ReactNode }) {
   return (
-    <span className={`${className} flex-col items-end leading-tight`}>
+    <span className={`${className} flex-col items-end leading-tight`} title={title}>
       <span className="text-[11px] text-muted">{label}</span>
       <span className="num whitespace-nowrap text-[12px]">{children}</span>
     </span>

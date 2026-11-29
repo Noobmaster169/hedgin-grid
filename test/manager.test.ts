@@ -637,7 +637,8 @@ describe("transactions left open at startup", () => {
     second.mgr.routeFill("BTC", chain.fill("BTC", T(99), "b1:0"));
     await flush();
     expect(placesOf(chain.markets.BTC!.placed)).toEqual(["sell@10"]);
-    expect(await second.mgr.start(cfg("ETH"))).toEqual({ ok: true, id: expect.any(Number) });
+    // BTC's budget now holds what its fill made at the price: ETH's budget fits under what is left
+    expect(await second.mgr.start(cfg("ETH", { marginBudgetUsd: 900 }))).toEqual({ ok: true, id: expect.any(Number) });
     expect(second.stream.current.map((m) => m.symbol).sort()).toEqual(["BTC", "ETH"]);
     fireWait(second);
     await flush();
@@ -836,6 +837,49 @@ describe("the account watch", () => {
       now: 0,
     });
 
+  it("free does not move when the grid trades or the price moves (Phoenix realising at average cost, the grid at the spread); equity is Phoenix's own", async () => {
+    const { chain, mgr } = await setup();
+    await mgr.start(cfg("SOL")); // budget $1,000 of $3,000
+    const x = chain.markets.SOL!;
+    let n = 0;
+    /** The price moves to `usd` (a stranger's trade there), then the account is read again. */
+    const at = async (usd: number) => {
+      x.price = T(usd);
+      mgr.routeTrades("SOL", [{ signature: `p${++n}`, slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(usd), ours: false }]);
+      chain.now += 2_000;
+      mgr.connected();
+      await flush();
+      const { margin, read } = mgr.accountTotals();
+      expect(read).toBe(true);
+      expect(margin.equityUsd).toBeCloseTo(chain.equity(), 6);
+      return margin;
+    };
+    const fill = async (usd: number) => {
+      mgr.routeFill("SOL", chain.fill("SOL", T(usd), `f${++n}:0`));
+      await flush();
+    };
+    const free0 = (await at(100)).freeUsd;
+    expect(free0).toBeCloseTo(2000, 6);
+    // a round trip: bought at 99, sold at 100
+    await fill(99);
+    expect((await at(99.5)).freeUsd).toBeCloseTo(free0, 6);
+    await fill(100);
+    expect((await at(100)).freeUsd).toBeCloseTo(free0, 6);
+    // ten buys down to 90 (an average of 94.5), the price at 88
+    for (const p of [99, 98, 97, 96, 95, 94, 93, 92, 91, 90]) await fill(p);
+    const low = await at(88);
+    expect(low.freeUsd).toBeCloseTo(free0, 6);
+    expect(x.virtualQuote).toBeCloseTo(-0.49 * 945, 6);
+    // two sells at 91 and 92: Phoenix realises (91 − 94.5) × 0.49 and (92 − 94.5) × 0.49 into the collateral, the
+    // grid books two $0.49 spreads; the grid's floating differs from Phoenix's unrealised, the totals do not
+    const collateral = chain.collateral;
+    await fill(91);
+    await fill(92);
+    expect(chain.collateral).toBeCloseTo(collateral + 0.49 * (91 - 94.5) + 0.49 * (92 - 94.5), 6);
+    for (const p of [95, 80, 104]) expect((await at(p)).freeUsd).toBeCloseTo(free0, 6);
+    mgr.close();
+  });
+
   it("the guard alerts and stops nothing", async () => {
     const { chain, mgr } = await setup();
     await mgr.start(cfg("SOL"));
@@ -849,7 +893,7 @@ describe("the account watch", () => {
     chain.now += 2_000; // past the reader's 1 s cache
     mgr.connected();
     await flush();
-    expect(mgr.guardAlerts()).toEqual([expect.objectContaining({ id: "over-allocated", kind: "over-allocated", dismissible: false, message: "Your grids' budgets no longer fit your collateral: $2000.00 is set aside but the vault has $1500.00 on Phoenix ($500.00 short). Add margin or stop a grid." })]);
+    expect(mgr.guardAlerts()).toEqual([expect.objectContaining({ id: "over-allocated", kind: "over-allocated", dismissible: false, message: "Your grids' budgets no longer fit your account: $2000.00 is set aside but the account's equity on Phoenix is about $1500.00 ($500.00 short). Add margin or stop a grid." })]);
     expect(mgr.live().map((g) => g.state.status)).toEqual(["running", "running"]);
     expect([chain.markets.SOL!.cancels, chain.markets.BTC!.cancels]).toEqual(cancels);
     // a fill still gets its counter order

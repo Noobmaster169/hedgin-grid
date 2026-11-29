@@ -71,7 +71,7 @@ describe("available (the setup form's free collateral)", () => {
   const acct = (at: number | null, freeUsd: number | null = 299.5) => ({ vault: "v", trader: "t", collateralUsd: freeUsd === null ? null : 1000, allocatedUsd: 700.5, freeUsd, initialMarginUsd: 0, equityUsd: freeUsd === null ? null : 1000, cancelMarginUsd: 0, maintenanceMarginUsd: 0, at });
 
   it("a fresh figure (under two book checks old) blocks an investment above it, with the reason", () => {
-    expect(available(300, acct(NOW - 59_000), 30, NOW)).toEqual({ text: "$299.50", fresh: true, problem: "Investment is more than the $299.50 that is free. $700.50 of your $1,000.00 collateral is set aside for the running grids." });
+    expect(available(300, acct(NOW - 59_000), 30, NOW)).toEqual({ text: "$299.50", fresh: true, problem: "Investment is more than the $299.50 that is free. $700.50 of the account's $1,000.00 equity is set aside for the running grids." });
     expect(available(200, acct(NOW - 59_000), 30, NOW)).toEqual({ text: "$299.50", fresh: true, problem: null });
   });
 

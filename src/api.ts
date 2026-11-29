@@ -3,7 +3,7 @@ import type { Alert, Alerts } from "./alerts.js";
 import { type GridPnl, type GridState, gridPnl } from "./grid.js";
 import type { LiveHub, LiveState } from "./live.js";
 import type { GridManager, GridView } from "./manager.js";
-import { type GridMargin, accountMargin } from "./margin.js";
+import type { GridMargin } from "./margin.js";
 import type { ServerDeps } from "./server.js";
 import { type GridSummaryState, type Store, summaryOf } from "./store/store.js";
 
@@ -27,9 +27,10 @@ export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; mar
 /** What `/api/state` and every server-sent event carry. */
 export interface BotState {
   /**
-   * The account's totals (`accountMargin`) over the grids pushed: `freeUsd` and `equityUsd` null before the first
-   * account read. `equityUsd`, `cancelMarginUsd` and `maintenanceMarginUsd` are the bot's estimates over its own
-   * grids, beside Phoenix's own figures.
+   * The account's totals (`accountMargin`, the manager's: Start checks against the same): `freeUsd` and `equityUsd`
+   * null before the first account read. `allocatedUsd` is the running grids' budgets left, `freeUsd` the equity
+   * none of them holds. `equityUsd`, `cancelMarginUsd` and `maintenanceMarginUsd` are the bot's estimates over its
+   * grids' markets, beside Phoenix's own figures.
    */
   account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; at: number | null };
   /** Every live and halted grid, oldest first. */
@@ -42,7 +43,7 @@ export interface BotState {
 
 /** Everything the API reads and acts through: `main` and the dev server build it from the same parts. */
 export interface ApiSources {
-  manager: Pick<GridManager, "live" | "allocated" | "start" | "stop" | "closePosition"> & Partial<Pick<GridManager, "pushFailed" | "guardAlerts">>;
+  manager: Pick<GridManager, "live" | "allocated" | "accountTotals" | "start" | "stop" | "closePosition"> & Partial<Pick<GridManager, "pushFailed" | "guardAlerts">>;
   store: Pick<Store, "listGridSummaries" | "getGrid" | "fillsPage" | "events" | "pnlSnapshots">;
   accountId: number;
   account: Pick<AccountReader, "last" | "lastAt">;
@@ -75,24 +76,17 @@ function minimal(g: GridView): LiveGrid | null {
   return { id: g.id, grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], note: "view-error" };
 }
 
-/**
- * Each grid's entry is built on its own: one that throws is shown as `minimal` (or left out), its error logged
- * once. `ok`: the views whose entry was built in full.
- */
-function pushedAll(src: ApiSources, views: GridView[]): { grids: LiveGrid[]; ok: GridView[] } {
-  const ok: GridView[] = [];
-  const grids = views.flatMap((g) => {
+/** Each grid's entry is built on its own: one that throws is shown as `minimal` (or left out), its error logged once. */
+function pushedAll(src: ApiSources, views: GridView[]): LiveGrid[] {
+  return views.flatMap((g) => {
     try {
-      const entry = pushed(g);
-      ok.push(g);
-      return [entry];
+      return [pushed(g)];
     } catch (e) {
       src.manager.pushFailed?.(g.id, msg(e));
       const m = minimal(g);
       return m ? [m] : [];
     }
   });
-  return { grids, ok };
 }
 
 /** A row of `GET /api/grids`. */
@@ -109,11 +103,11 @@ export function alertList(src: ApiSources, views: GridView[] = src.manager.live(
 /** The full state push. Every margin figure comes from `margin.ts`: the grids' own and the account's totals. */
 export function botState(src: ApiSources): BotState {
   const views = src.manager.live();
-  const { grids, ok } = pushedAll(src, views);
+  const grids = pushedAll(src, views);
   const collateralUsd = src.account.last()?.collateralUsd ?? null;
-  // before the first read the totals are worked out on no collateral: only what doesn't depend on it is shown
-  const t = accountMargin(ok.map((g) => ({ g: g.state, priceTicks: g.markTicks })), collateralUsd ?? 0);
-  const known = collateralUsd !== null;
+  // the manager's own numbers (Start checks against the same); before the first read only what doesn't depend on it is shown
+  const { margin: t, read } = src.manager.accountTotals();
+  const known = read && collateralUsd !== null;
   return {
     account: { vault: src.vault, trader: src.trader, collateralUsd, allocatedUsd: t.allocatedUsd, freeUsd: known ? t.freeUsd : null, initialMarginUsd: t.initialMarginUsd, equityUsd: known ? t.equityUsd : null, cancelMarginUsd: t.cancelMarginUsd, maintenanceMarginUsd: t.maintenanceMarginUsd, at: src.account.lastAt() },
     grids,

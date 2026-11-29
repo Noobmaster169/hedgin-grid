@@ -105,7 +105,7 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     const tight = { ...MARGIN_IN, lower: 100, upper: 120, investment: 400, leverage: 25 };
     expect(model(tight).m.requiredMarginUsd).toBeCloseTo((99.6 * 110.5) / 25, 9);
     // and Start refuses the same grid, with the same number
-    expect(startCheck(model(tight).g, T(100.3), { collateralUsd: 1e6, allocatedUsd: 0 })).toEqual({ error: expect.stringContaining("needs $440.23 of initial margin at 25x, more than its budget of $400.00: its short side, 99.6 SOL with every sell filled, valued at $110.50") });
+    expect(startCheck(model(tight).g, T(100.3), { equityUsd: 1e6, allocatedUsd: 0 })).toEqual({ error: expect.stringContaining("needs $440.23 of initial margin at 25x, more than its budget of $400.00: its short side, 99.6 SOL with every sell filled, valued at $110.50") });
     expect(estimate(tight)).toEqual({ error: "Investment is below the margin this grid needs: $440.23 at 25x leverage on a 25x market. Lower the leverage." });
     // $450 at 22x: 493 lots, 98.6 × 110.5 ÷ 25 = $435.81 ≤ $450
     const fits = { ...tight, investment: 450, leverage: 22 };
@@ -115,12 +115,13 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
   });
 
   it("Available is what is free: an investment above it is an error naming the free amount", () => {
-    const account = { collateralUsd: 1000, allocatedUsd: 700.5, freeUsd: 299.5 };
+    const account = { equityUsd: 1000, allocatedUsd: 700.5, freeUsd: 299.5 };
     expect(fundsProblem(299.5, account)).toBeNull();
-    expect(fundsProblem(300, account)).toBe("Investment is more than the $299.50 that is free. $700.50 of your $1,000.00 collateral is set aside for the running grids.");
-    // before the bot has read the vault (no grid runs) the page can't tell: Start reads it and checks
-    expect(fundsProblem(10, { collateralUsd: null, allocatedUsd: 0, freeUsd: null })).toBeNull();
+    expect(fundsProblem(300, account)).toBe("Investment is more than the $299.50 that is free. $700.50 of the account's $1,000.00 equity is set aside for the running grids.");
+    // before the bot has read the vault the page can't tell: Start reads it and checks
+    expect(fundsProblem(10, { equityUsd: null, allocatedUsd: 0, freeUsd: null })).toBeNull();
     expect(fundsProblem(Number.NaN, account)).toBeNull();
-    expect(fundsProblem(10, { collateralUsd: 1000, allocatedUsd: 1000, freeUsd: 0 })).toBe("Nothing is free: all $1,000.00 of your collateral is set aside for the running grids.");
+    expect(fundsProblem(10, { equityUsd: 1000, allocatedUsd: 1000, freeUsd: 0 })).toBe("Nothing is free: $1,000.00 of the account's $1,000.00 equity is set aside for the running grids.");
+    expect(fundsProblem(10, { equityUsd: 900, allocatedUsd: 1000, freeUsd: -100 })).toBe("Nothing is free: $1,000.00 of the account's $900.00 equity is set aside for the running grids.");
   });
 });

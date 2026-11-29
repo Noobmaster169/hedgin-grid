@@ -69,14 +69,17 @@ export async function readBook(conn: Connection, orderbook: PublicKey, traderId:
   return { orders: ourOrders(value.data, traderId), midTicks: bookMidTicks(value.data), slot: context.slot };
 }
 
-/** Every market's settled position (assetId → signed base lots; zero ones left out), the collateral in USD and the slot read at. */
+/**
+ * Every market's settled position (assetId → signed base lots and virtual quote in USD; zero ones left out), the
+ * collateral in USD and the slot read at. One quote lot is 1e-6 USD.
+ */
 export async function readAccount(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, minContextSlot = 0): Promise<AccountSnapshot> {
   const { info, slot } = await readSettledTrader(conn, trader, ex, payer, minContextSlot);
   const t = decodeTrader(info.data);
-  const positions = new Map<number, number>();
+  const positions: AccountSnapshot["positions"] = new Map();
   for (const e of t.positions.entries) {
     const lots = Number(e.value.baseLotPosition);
-    if (lots !== 0) positions.set(Number(e.key), lots);
+    if (lots !== 0) positions.set(Number(e.key), { lots, virtualQuoteUsd: Number(e.value.virtualQuoteLotPosition) / 1e6 });
   }
   return { slot, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6, positions };
 }

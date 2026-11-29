@@ -33,8 +33,10 @@ export interface EngineDeps {
   readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
   readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
-  /** What the running grids already claim of the collateral (USD), so a new grid's budget must fit the rest. Default 0. */
+  /** What the running grids' budgets already hold (USD), so a new grid's budget must fit the rest. Default 0. */
   allocated?(): number;
+  /** The account's equity on Phoenix (USD), what `allocated` is taken from; absent or null: the collateral read at Start. */
+  equity?(): number | null;
   /** Asks for a book check soon (main runs one about 2 s later; repeated asks collapse into one). */
   requestCheck(): void;
   /** Something the operator must see: shown in red on the page until dismissed. */
@@ -317,7 +319,7 @@ export class Engine {
       if ("error" in built) return built;
       // refused before anything on the market is touched
       const { collateralUsd } = await this.deps.readPosition(cfg.symbol, this.txSlot);
-      const check = startCheck(built, Math.round(mark / usdPerTick(market)), { collateralUsd, allocatedUsd: this.deps.allocated?.() ?? 0 });
+      const check = startCheck(built, Math.round(mark / usdPerTick(market)), { equityUsd: this.deps.equity?.() ?? collateralUsd, allocatedUsd: this.deps.allocated?.() ?? 0 });
       if ("error" in check) return check;
       // clear anything left on the market (an earlier grid whose cancel failed), then measure from today's position
       await this.cancelAll(cfg.symbol);

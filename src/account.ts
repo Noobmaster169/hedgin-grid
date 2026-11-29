@@ -1,12 +1,17 @@
+import type { AccountPosition } from "./margin.js";
+
 /** The vault's settled trader on Phoenix: every market's position and the collateral, from one read. */
 export interface AccountSnapshot {
   slot: number;
   collateralUsd: number;
-  /** assetId → signed base lots; a market with no key holds no position. */
-  positions: Map<number, number>;
+  /**
+   * assetId → the position as Phoenix keeps it: signed base lots and its virtual quote (USD, negative for a long;
+   * Phoenix's unrealised P&L is virtual quote + lots at the mark). A market with no key holds no position.
+   */
+  positions: Map<number, AccountPosition>;
 }
 
-const copy = (s: AccountSnapshot): AccountSnapshot => ({ ...s, positions: new Map(s.positions) });
+const copy = (s: AccountSnapshot): AccountSnapshot => ({ ...s, positions: new Map([...s.positions].map(([k, p]) => [k, { ...p }])) });
 
 /** How long a snapshot serves later requests (at or below its slot) without a new read. */
 const FRESH_MS = 1_000;

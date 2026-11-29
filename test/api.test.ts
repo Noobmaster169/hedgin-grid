@@ -54,7 +54,7 @@ describe("the API's sources", () => {
     expect(s.account.allocatedUsd).toBeGreaterThan(0);
     // the account's totals are margin.ts's, over the grids pushed at their marks
     const views = mgr.live();
-    expect(s.account).toMatchObject(accountMargin(views.map((v) => ({ g: v.state, priceTicks: v.markTicks })), 3000));
+    expect(s.account).toMatchObject(accountMargin(views.map((v) => ({ g: v.state, priceTicks: v.markTicks, position: { lots: 0, virtualQuoteUsd: 0 } })), 3000));
     mgr.close();
   });
 
@@ -186,7 +186,7 @@ describe("the API's sources", () => {
     const v = mgr.live()[0]!;
     const fills: FillRecord[] = Array.from({ length: 500 }, (_, i) => ({ t: i, side: "buy", priceTicks: T(99), lots: 1, counter: null, seq: `s${i}:0` }));
     const big: GridView = { ...v, state: { ...v.state, fills, appliedSeqs: Array.from({ length: 1000 }, (_, i) => `${"x".repeat(80)}${i}:0`) } };
-    const s = botState({ ...src, manager: { ...src.manager, live: () => [big], allocated: () => 0 } as ApiSources["manager"] });
+    const s = botState({ ...src, manager: { ...src.manager, live: () => [big], allocated: () => 0, accountTotals: () => mgr.accountTotals() } as ApiSources["manager"] });
     const g = s.grids[0]!.grid;
     expect(g).not.toHaveProperty("appliedSeqs");
     expect(g.fills.map((f) => f.t)).toEqual(Array.from({ length: 100 }, (_, i) => 400 + i));
@@ -198,7 +198,7 @@ describe("the API's sources", () => {
     const { src, mgr } = await api();
     await mgr.start(cfg("SOL"));
     const v = mgr.live()[0]!;
-    const s = botState({ ...src, manager: { ...src.manager, live: () => [{ ...v, pnl: null, margin: null, resumeFailed: true }], allocated: () => 0 } as ApiSources["manager"] });
+    const s = botState({ ...src, manager: { ...src.manager, live: () => [{ ...v, pnl: null, margin: null, resumeFailed: true }], allocated: () => 0, accountTotals: () => mgr.accountTotals() } as ApiSources["manager"] });
     expect(s.alerts).toEqual([{ id: `resume-failed:${v.id}`, kind: "resume-failed", gridId: v.id, at: null, dismissible: false, message: `Grid #${v.id} on SOL could not be loaded at startup, so its orders are not being managed. Press Stop to try again, or Close position to cancel its orders and close the position.` }]);
     mgr.close();
   });
@@ -210,7 +210,7 @@ describe("the API's sources", () => {
     const [v, w] = mgr.live();
     // a stored state with no fills: the push's slice of its fills throws
     const bad: GridView = { ...v!, state: { ...v!.state, fills: undefined as unknown as FillRecord[] } };
-    const manager = { live: () => [bad, w!], allocated: () => mgr.allocated(), pushFailed: (id: number, m: string) => mgr.pushFailed(id, m) } as unknown as ApiSources["manager"];
+    const manager = { live: () => [bad, w!], allocated: () => mgr.allocated(), accountTotals: () => mgr.accountTotals(), pushFailed: (id: number, m: string) => mgr.pushFailed(id, m) } as unknown as ApiSources["manager"];
     const s = botState({ ...src, manager });
     expect(s.grids[0]).toEqual({ id: sol.id, grid: { config: v!.state.config, status: "running", market: v!.state.market, resting: {}, fills: [], levelTicks: [] }, pnl: null, margin: null, view: { midTicks: null, positionLots: null, collateralUsd: null, at: null }, log: [], note: "view-error" });
     expect(s.grids[1]!.grid.config.symbol).toBe("BTC");
@@ -231,7 +231,7 @@ describe("the API's sources", () => {
     const v = mgr.live()[0]!;
     expect(botState(src).grids[0]).not.toHaveProperty("note");
     for (const note of ["resuming", "resume-failed", "view-error"] as const) {
-      const s = botState({ ...src, manager: { ...src.manager, live: () => [{ ...v, note }], allocated: () => 0 } as ApiSources["manager"] });
+      const s = botState({ ...src, manager: { ...src.manager, live: () => [{ ...v, note }], allocated: () => 0, accountTotals: () => mgr.accountTotals() } as ApiSources["manager"] });
       expect(s.grids[0]!.note).toBe(note);
     }
     mgr.close();

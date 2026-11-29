@@ -119,8 +119,10 @@ export interface DepsHost {
   /** The grid's chain deps, from `main`: `gridId()` its row id, `market()` its market as the manager resolves it. */
   chain(gridId: () => number | null, market: () => PerpMarket): ChainDeps;
   marketOf(): PerpMarket;
-  /** What the other grids claim of the collateral. */
+  /** What the other grids' budgets hold now. */
   othersAllocated(): number;
+  /** The account's equity on Phoenix as the bot works it out; null before the first account read. */
+  equity(): number | null;
   /** The grid's funding since its start, from the stored rows (`AccountWatch.fundingSince`); absent: funding is not read. */
   funding?(symbol: string, sinceMs: number): Promise<number | null>;
   event(kind: string, message: string, t?: number): void;
@@ -154,10 +156,11 @@ export function gridDeps(h: DepsHost, g: Grid): EngineDeps {
       mine(s);
       const { assetId } = h.marketOf();
       const a = await account.read(minSlot);
-      return { positionLots: a.positions.get(assetId) ?? 0, collateralUsd: a.collateralUsd, slot: a.slot };
+      return { positionLots: a.positions.get(assetId)?.lots ?? 0, collateralUsd: a.collateralUsd, slot: a.slot };
     },
     // a grid's Start is checked against what the other grids hold
     allocated: () => h.othersAllocated(),
+    equity: () => h.equity(),
     ...(h.funding ? { funding: h.funding } : {}),
     requestCheck: () => g.feed?.checkSoon(),
     log: (l) => h.event(l.kind, l.msg, l.t),

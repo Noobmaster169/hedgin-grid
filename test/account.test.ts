@@ -7,7 +7,7 @@ function chain() {
   const read = (minSlot: number) => new Promise<AccountSnapshot>((resolve, reject) => void calls.push({ minSlot, resolve, reject }));
   return { calls, read };
 }
-const snap = (slot: number, lots = 5): AccountSnapshot => ({ slot, collateralUsd: 1000, positions: new Map([[1, lots]]) });
+const snap = (slot: number, lots = 5): AccountSnapshot => ({ slot, collateralUsd: 1000, positions: new Map([[1, { lots, virtualQuoteUsd: -lots }]]) });
 
 describe("AccountReader", () => {
   it("onRead is told once per good read, with the newest snapshot, before the callers resume; a throwing listener harms no caller; a failed read tells nobody", async () => {
@@ -90,7 +90,7 @@ describe("AccountReader", () => {
     expect(c.calls).toHaveLength(2);
     expect(c.calls[1]!.minSlot).toBe(21);
     c.calls[1]!.resolve(snap(21, 7));
-    expect((await later).positions.get(1)).toBe(7);
+    expect((await later).positions.get(1)?.lots).toBe(7);
   });
 
   it("a read that fails is not cached", async () => {
@@ -114,10 +114,10 @@ describe("AccountReader", () => {
     const both = Promise.all([r.read(1), r.read(1)]);
     c.calls[0]!.resolve(snap(5));
     const [a, b] = await both;
-    a.positions.set(1, 999);
-    a.positions.set(2, 3);
-    expect(b.positions.get(1)).toBe(5);
-    expect((await r.read(5)).positions).toEqual(new Map([[1, 5]]));
+    a.positions.set(2, { lots: 3, virtualQuoteUsd: 0 });
+    a.positions.get(1)!.lots = 999;
+    expect(b.positions.get(1)).toEqual({ lots: 5, virtualQuoteUsd: -5 });
+    expect((await r.read(5)).positions).toEqual(new Map([[1, { lots: 5, virtualQuoteUsd: -5 }]]));
     expect(r.last()?.positions.get(2)).toBeUndefined();
   });
 });
