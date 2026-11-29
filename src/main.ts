@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
-import { AccountReader } from "./account.js";
+import { AccountReader, keepAccountRead } from "./account.js";
 import { readAccount, readBook, readMark, readRawTx, readTop, resolveTraderId } from "./book.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import { fetchFundingSince, fetchPhoenixMarkets } from "./phoenix/api.js";
@@ -192,6 +192,10 @@ async function main() {
   manager = grids;
   const sources: ApiSources = { manager: grids, store: store(), accountId, account, hub, alerts, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, maxGrids: config.maxGrids };
   api = sources;
+  // the account is read whether or not a grid runs (the page's Collateral, Set aside, Free): once now, then every
+  // book check interval, each good read pushed; a failed first read is logged and startup goes on
+  const accountReads = keepAccountRead(account, config.bookCheckSeconds * 1000, () => hub.changed(), (m) => console.error(stamp(m)));
+  await accountReads.first;
   // transactions a previous process sent and never saw settle: looked up before any grid's first check
   await grids.settleOpenTxs((sigs) => meter.withPurpose("startup", () => signatureStatuses(conn, sigs)));
   await grids.resumeAll();
@@ -234,6 +238,7 @@ async function main() {
     // nothing more is sent from here on: no timer, no stream, no send, before the lock is let go
     stopping = true;
     for (const t of timers) clearInterval(t);
+    accountReads.stop();
     grids.close();
     stream.close();
     flush(true);

@@ -60,3 +60,23 @@ export class AccountReader {
     return this.cached?.at ?? null;
   }
 }
+
+/**
+ * Keeps the account read whether or not a grid runs: once now (`first`, which never rejects: a failure is
+ * logged and startup goes on), then every `ms` through the shared reader (a grid's own read in the same second
+ * is shared). Each good read calls `onRead` (the state push). `stop` ends the timer at shutdown.
+ */
+export function keepAccountRead(reader: AccountReader, ms: number, onRead: () => void, log: (msg: string) => void): { first: Promise<void>; stop(): void } {
+  const once = () =>
+    reader.read(0).then(
+      () => {
+        onRead();
+      },
+      (e: unknown) => {
+        log(`account read failed (the last figures stay, with their age): ${e instanceof Error ? e.message : String(e)}`);
+      },
+    );
+  const first = once();
+  const t = setInterval(() => void once(), ms);
+  return { first, stop: () => clearInterval(t) };
+}

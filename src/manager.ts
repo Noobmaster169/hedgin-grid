@@ -17,7 +17,13 @@ import type { FillStream, MarketTrade, StreamFill, StreamStatus } from "./stream
  * `resumeFailed`: its resume finished with no state (an unreadable row, a store that did not answer): listed
  * with its stored state, unmanaged, until its Stop resumes it or Close position closes it.
  */
-export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[]; resumeFailed: boolean }
+/**
+ * `note`, for the page: `resuming` while its resume waits or runs (Stop answers "still starting up"),
+ * `resume-failed` once its resume failed, `view-error` when its P&L or margin could not be computed (it runs on).
+ * Absent otherwise.
+ */
+export type GridNote = "resuming" | "resume-failed" | "view-error";
+export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[]; resumeFailed: boolean; note?: GridNote }
 /** What `main` builds for one market: everything of `EngineDeps` that reaches the chain. The manager adds the rest. */
 export type ChainDeps = Omit<EngineDeps, "save" | "load" | "readPosition" | "allocated" | "requestCheck" | "log" | "alert" | "missedFills" | "changed">;
 
@@ -481,13 +487,21 @@ export class GridManager {
         const budget = grid.config.marginBudgetUsd;
         const margin = !g.failed && budget !== undefined && budget > 0 && s.markTicks !== null ? gridMargin(grid, s.markTicks, budget) : null;
         g.viewError = null;
-        return [{ id: g.id, state: grid, pnl: g.failed ? null : s.pnl, margin, view: s.view, log: s.fills, resumeFailed: g.failed }];
+        return [{ id: g.id, state: grid, pnl: g.failed ? null : s.pnl, margin, view: s.view, log: s.fills, resumeFailed: g.failed, ...this.note(g) }];
       } catch (e) {
         if (g.viewError !== msg(e)) this.event(g, "error", `could not compute the grid's P&L or margin: ${msg(e)}`);
         g.viewError = msg(e);
-        return [{ id: g.id, state: grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], resumeFailed: g.failed }];
+        return [{ id: g.id, state: grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], resumeFailed: g.failed, ...this.note(g) }];
       }
     }).sort((a, b) => a.id - b.id);
+  }
+
+  /** The grid's `note` for the page: its resume first (waiting or in flight, then failed), then a view that threw. */
+  private note(g: Grid): { note?: GridNote } {
+    if (g.waiting !== null || g.resuming) return { note: "resuming" };
+    if (g.failed) return { note: "resume-failed" };
+    if (g.viewError !== null) return { note: "view-error" };
+    return {};
   }
 
   private feedOf(symbol: string): MarketFeed | null {

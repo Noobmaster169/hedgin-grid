@@ -648,11 +648,14 @@ describe("transactions left open at startup", () => {
     const { chain, sol, second, reads } = await waiting();
     await second.mgr.resumeAll();
     const refusal = { status: 409, error: "the grid is still starting up; try again in a moment" };
+    // listed as resuming while it waits, with no note once resumed
+    expect(second.mgr.live().map((g) => [g.state.config.symbol, g.note])).toEqual([["SOL", "resuming"], ["BTC", undefined]]);
     expect(await second.mgr.stop(sol.id, {})).toEqual(refusal);
     expect(await second.mgr.closePosition("SOL")).toEqual(refusal);
     expect(chain.markets.SOL!.cancels).toBe(1);
     fireWait(second);
     await flush();
+    expect(second.mgr.live().find((g) => g.id === sol.id)).not.toHaveProperty("note");
     expect(await second.mgr.stop(sol.id, {})).toEqual({ ok: true });
     expect(chain.markets.SOL!.bookReads).toBe(reads.SOL + 2);
     expect(chain.markets.SOL!.cancels).toBe(2);
@@ -711,6 +714,7 @@ describe("transactions left open at startup", () => {
     const { sol, btc, second, chain } = await failedResume();
     const views = second.mgr.live();
     expect(views.map((g) => [g.id, g.state.status, g.resumeFailed, g.pnl, g.margin])).toEqual([[sol.id, "running", true, null, null], [btc.id, "running", false, expect.anything(), expect.anything()]]);
+    expect(views.map((g) => g.note)).toEqual(["resume-failed", undefined]);
     expect(second.stream.current.map((m) => m.symbol)).toEqual(["BTC"]);
     expect(await second.mgr.start(cfg("SOL"))).toEqual({ error: "a grid is already running on SOL; stop it first" });
     expect(second.mgr.allocated()).toBeCloseTo(2 * allocatedUsd(views[1]!.state), 6);
@@ -775,6 +779,8 @@ describe("transactions left open at startup", () => {
     mgr.live();
     await flush();
     expect(views.map((g) => [g.state.config.symbol, g.pnl === null, g.margin === null])).toEqual([["SOL", true, true], ["BTC", false, btcBefore!.margin === null]]);
+    // the page keeps its running panel (and Stop) for it, with a note instead of "resuming"
+    expect(views.map((g) => g.note)).toEqual(["view-error", undefined]);
     expect(views[1]).toEqual(btcBefore);
     const errors = (await store.events(sol.id, { limit: 100 })).filter((e) => e.kind === "error");
     expect(errors).toHaveLength(1);

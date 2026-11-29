@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { AccountReader, type AccountSnapshot } from "../src/account.js";
+import { describe, expect, it, vi } from "vitest";
+import { AccountReader, type AccountSnapshot, keepAccountRead } from "../src/account.js";
 
 /** A read function whose calls are resolved or rejected by hand. */
 function chain() {
@@ -90,5 +90,53 @@ describe("AccountReader", () => {
     expect(b.positions.get(1)).toBe(5);
     expect((await r.read(5)).positions).toEqual(new Map([[1, 5]]));
     expect(r.last()?.positions.get(2)).toBeUndefined();
+  });
+});
+
+describe("keepAccountRead", () => {
+  it("reads the account at once and every interval whether or not a grid runs, pushing after each good read", async () => {
+    vi.useFakeTimers();
+    try {
+      let n = 0;
+      let fail = false;
+      const r = new AccountReader(async () => {
+        n++;
+        if (fail) throw new Error("rpc down");
+        return snap(n);
+      }, () => Date.now());
+      const pushes: number[] = [];
+      const logs: string[] = [];
+      const k = keepAccountRead(r, 20_000, () => pushes.push(r.last()!.slot), (m) => logs.push(m));
+      await k.first;
+      expect(n).toBe(1);
+      expect(pushes).toEqual([1]);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(pushes).toEqual([1, 2]);
+      // a failed read is logged, not pushed, and the timer goes on
+      fail = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(pushes).toEqual([1, 2]);
+      expect(logs).toEqual([expect.stringContaining("rpc down")]);
+      fail = false;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(pushes).toEqual([1, 2, 4]);
+      k.stop();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(n).toBe(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a failed first read is logged and startup goes on", async () => {
+    const r = new AccountReader(async () => {
+      throw new Error("no rpc");
+    });
+    const logs: string[] = [];
+    const k = keepAccountRead(r, 20_000, () => {}, (m) => logs.push(m));
+    await expect(k.first).resolves.toBeUndefined();
+    k.stop();
+    expect(logs).toEqual([expect.stringContaining("no rpc")]);
+    expect(r.last()).toBeNull();
   });
 });

@@ -173,4 +173,16 @@ describe("the API's sources", () => {
     expect(s.alerts).toEqual([{ id: `resume-failed:${v.id}`, kind: "resume-failed", gridId: v.id, at: null, dismissible: false, message: `Grid #${v.id} on SOL could not be loaded at startup, so its orders are not being managed. Press Stop to try again, or Close position to cancel its orders and close the position.` }]);
     mgr.close();
   });
+
+  it("each grid of the push carries the manager's note only when it has one", async () => {
+    const { src, mgr } = await api();
+    await mgr.start(cfg("SOL"));
+    const v = mgr.live()[0]!;
+    expect(botState(src).grids[0]).not.toHaveProperty("note");
+    for (const note of ["resuming", "resume-failed", "view-error"] as const) {
+      const s = botState({ ...src, manager: { ...src.manager, live: () => [{ ...v, note }], allocated: () => 0 } as ApiSources["manager"] });
+      expect(s.grids[0]!.note).toBe(note);
+    }
+    mgr.close();
+  });
 });

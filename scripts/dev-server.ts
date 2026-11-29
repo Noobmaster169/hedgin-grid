@@ -7,7 +7,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
 import { extname, join } from "node:path";
-import { AccountReader } from "../src/account.js";
+import { AccountReader, keepAccountRead } from "../src/account.js";
 import { Alerts } from "../src/alerts.js";
 import { type ApiSources, apiDeps, botState } from "../src/api.js";
 import type { OurOrder, Side } from "../src/grid.js";
@@ -104,6 +104,8 @@ const mgr = new GridManager({ store, accountId, markets: () => markets, maxGrids
 mgr.setStreamStatus("live");
 sources = { manager: mgr, store, accountId, account, hub, alerts, vault: VAULT, trader: "dev", bookCheckSeconds: 20, maxGrids: 5 };
 hub.setRpcProjected(meter.report("24h").projected30dUsd);
+// as main.ts: the account is read whether or not a grid runs
+await keepAccountRead(account, 20_000, () => hub.changed(), (m) => console.error(m)).first;
 
 /** One step of each followed market's random walk: a stranger's trade at the new price, and a fill of ours it crosses. */
 setInterval(() => {

@@ -22,7 +22,7 @@ const full = (s: GridState): GridJson => {
 };
 
 /** A live or halted grid in the state push: the manager's `GridView` with `state` named `grid`. */
-export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView["view"]; log: GridView["log"] }
+export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView["view"]; log: GridView["log"]; note?: GridView["note"] }
 
 /** What `/api/state` and every server-sent event carry. */
 export interface BotState {
@@ -50,7 +50,7 @@ export interface ApiSources {
   now?(): number;
 }
 
-const liveGrid = (g: GridView): LiveGrid => ({ id: g.id, grid: full(g.state), pnl: g.pnl, margin: g.margin, view: g.view, log: g.log });
+const liveGrid = (g: GridView): LiveGrid => ({ id: g.id, grid: full(g.state), pnl: g.pnl, margin: g.margin, view: g.view, log: g.log, ...(g.note ? { note: g.note } : {}) });
 /** In the push: the newest fills only. */
 const pushed = (g: GridView): LiveGrid => {
   const x = liveGrid(g);
