@@ -57,6 +57,7 @@ erDiagram
         numeric taker_fee
         int max_leverage
         numeric maintenance_fraction
+        bigint tier_max_lots "largest position the top leverage applies to"
         boolean active
         timestamptz refreshed_at
     }
@@ -76,6 +77,8 @@ erDiagram
         int base_lots_decimals "frozen at start"
         numeric maker_fee "frozen at start"
         numeric taker_fee "frozen at start"
+        int max_leverage "frozen at start"
+        numeric maintenance_fraction "frozen at start"
         bigint_array level_ticks "levels + 1 prices, ascending"
         bigint size_lots
         int e0 "empty level at start"
@@ -93,6 +96,7 @@ erDiagram
         text stopped_by "user, stop-below, stop-above"
         bigint checked_slot
         bigint tx_slot
+        bigint fill_slot "last stream fill applied"
         timestamptz last_look_at
         timestamptz started_at
         timestamptz stopped_at
@@ -206,9 +210,11 @@ schema does not have to change when there are several (and so that every other r
 ### `market`
 
 Phoenix's settings for a market, as last read from its API. A cache, not a source of truth for a
-running grid: a grid copies the four fields it calculates with into its own row when it starts, so a
+running grid: a grid copies the six fields it calculates with into its own row when it starts, so a
 change on Phoenix never silently changes a running grid's maths.
 
+- `tier_max_lots` is `leverageTiers[0].maxSizeBaseLots`: the largest position the top leverage
+  (`max_leverage`) applies to. Start refuses a grid whose worst side is larger.
 - **Written** at startup and once an hour from `GET /v1/view/exchange/markets` (upsert by `symbol`).
 - **Read** by the market picker, by Start (to build the grid and check margin), and by the feed to
   know which orderbook account to subscribe to.
@@ -221,12 +227,12 @@ Start on the same market is a new row. This is today's `GridState` minus its thr
 | Group | Columns | Notes |
 |---|---|---|
 | What the user set | `lower_usd`, `upper_usd`, `levels`, `usd_per_order`, `stop_below_usd`, `stop_above_usd`, `margin_budget_usd` | never change after Start |
-| Frozen market | `tick_size`, `base_lots_decimals`, `maker_fee`, `taker_fee` | copied from `market` at Start |
+| Frozen market | `tick_size`, `base_lots_decimals`, `maker_fee`, `taker_fee`, `max_leverage`, `maintenance_fraction` | copied from `market` at Start; the last two are the margin rules the budget is checked with |
 | Layout | `level_ticks`, `size_lots`, `e0` | computed once by `buildGrid` |
 | Where it is | `e`, `status`, `trader_id`, `base_position_lots` | `e` moves with every full fill |
 | Money | `round_trips`, `spread_usd`, `cash_usd`, `fees_usd`, `funding_usd`, `closed` | the P&L inputs; total = spread − fees + funding + floating |
 | Why it ended | `halt_kind`, `halt_reason`, `stopped_by`, `stopped_at` | |
-| Sync marks | `checked_slot`, `tx_slot`, `last_look_at` | today these live in memory and are lost on restart |
+| Sync marks | `checked_slot`, `tx_slot`, `fill_slot`, `last_look_at` | today these live in memory and are lost on restart. `fill_slot` is the slot of the last stream fill applied (0 before any) |
 
 - **One live grid per account and market**: a unique index on `(account_id, symbol)` where `status`
   is `starting` or `running`. Phoenix nets positions per market and the vault can only cancel all of a

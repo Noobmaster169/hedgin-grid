@@ -4,7 +4,7 @@ import bs58 from "bs58";
 import { ConfigError } from "./errors.js";
 
 /** The settings that come from the environment: the secrets and what differs per deployment. */
-export const ENV_KEYS = ["VAULT_ADDRESS", "RPC_URL", "DELEGATE_PRIVATE_KEY", "DELEGATE_KEYPAIR_PATH", "GRPC_URL", "GRPC_TOKEN"] as const;
+export const ENV_KEYS = ["VAULT_ADDRESS", "RPC_URL", "DELEGATE_PRIVATE_KEY", "DELEGATE_KEYPAIR_PATH", "GRPC_URL", "GRPC_TOKEN", "DATABASE_URL"] as const;
 export type Env = Partial<Record<(typeof ENV_KEYS)[number], string>> & Record<string, string | undefined>;
 
 /** `KEY=value` lines; `#` comments, blank lines, optional `export`, optional quotes. Anything else is skipped. */

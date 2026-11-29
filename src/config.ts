@@ -29,6 +29,10 @@ const configSchema = z
     port: z.number().int().min(1).max(65_535).default(8787),
     /** Orders placed per transaction at Start and after a book check (about 300k compute units each). */
     ordersPerTx: z.number().int().min(1).max(4).default(4),
+    /** Postgres, where the grids, their orders and fills are kept. */
+    databaseUrl: z.string().min(1),
+    /** The most grids that may be live at once, so a mistake can't start twenty. */
+    maxGrids: z.number().int().min(1).max(20).default(5),
     /** Triton's published rates; the RPC page's cost is an estimate from these. */
     pricing: z.object({ perMillionCalls: z.number().nonnegative(), perGb: z.number().nonnegative() }).default({ perMillionCalls: 10, perGb: 0.08 }),
   })
@@ -41,6 +45,7 @@ const HINTS: Record<string, string> = {
   rpcUrl: "set RPC_URL in .env",
   grpcUrl: "set RPC_URL (Triton link) or GRPC_URL in .env",
   grpcToken: "the RPC_URL has no token path: set GRPC_TOKEN in .env",
+  databaseUrl: "set DATABASE_URL in .env",
 };
 
 function readRaw(path: string): Record<string, unknown> {
@@ -78,6 +83,7 @@ export function loadConfig(path: string, env: Env = {}): Config {
   else if (raw.grpcUrl === undefined && fromRpc) raw.grpcUrl = fromRpc.url;
   if (env.GRPC_TOKEN) raw.grpcToken = env.GRPC_TOKEN;
   else if (raw.grpcToken === undefined && fromRpc?.token) raw.grpcToken = fromRpc.token;
+  if (env.DATABASE_URL) raw.databaseUrl = env.DATABASE_URL;
   if (env.DELEGATE_KEYPAIR_PATH) raw.keypairPath = env.DELEGATE_KEYPAIR_PATH;
   const r = configSchema.safeParse(raw);
   if (!r.success) {

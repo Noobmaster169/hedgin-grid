@@ -8,7 +8,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && tsc -p web && vite build web",
+    "build": "tsc -p tsconfig.build.json && node -e \"require('node:fs').cpSync('src/store/migrations', 'dist/store/migrations', { recursive: true })\" && tsc -p web && vite build web",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "start": "node dist/main.js",
@@ -25,6 +25,7 @@
     "bn.js": "^5.2.5",
     "bs58": "^6.0.0",
     "lightweight-charts": "^5.0.9",
+    "pg": "^8.23.1",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "zod": "^3.25.76"
@@ -33,6 +34,7 @@
     "@tailwindcss/vite": "^4.3.5",
     "@types/bn.js": "^5.2.0",
     "@types/node": "^22.20.6",
+    "@types/pg": "^8.23.1",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^4.7.0",
