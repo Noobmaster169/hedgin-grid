@@ -292,6 +292,8 @@ export class Engine {
   start(cfg: GridConfig): Promise<{ ok: true } | { error: string }> {
     return this.run(async () => {
       if (this.grid?.status === "running" || this.grid?.status === "starting") return { error: "a grid is already running; stop it first" };
+      // a halted grid ends as stopped (its row is never left halted behind a newer grid)
+      if (this.grid?.status === "halted") return { error: "clear the halted grid first (Stop cancels its orders and lets you close or keep the position)" };
       await this.settle();
       const market = await this.deps.market(cfg.symbol);
       const mark = await this.deps.mark(cfg.symbol);

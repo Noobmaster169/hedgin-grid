@@ -23,6 +23,22 @@ describe("Engine", () => {
     expect(await e.start(CFG)).toEqual({ error: expect.stringMatching(/running/) });
   });
 
+  it("start is refused while the grid is halted, and works once Stop cleared it", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.position += 7; // a position change the grid cannot explain: the check halts
+    await e.check();
+    expect(e.state().grid?.status).toBe("halted");
+    const placed = x.placed.length;
+    const cancels = x.cancels;
+    expect(await e.start(CFG)).toEqual({ error: "clear the halted grid first (Stop cancels its orders and lets you close or keep the position)" });
+    expect(x.placed).toHaveLength(placed);
+    expect(x.cancels).toBe(cancels);
+    await e.stop();
+    expect(await e.start(CFG)).toEqual({ ok: true });
+  });
+
   it("start reports a bad grid without placing anything", async () => {
     const { x, deps } = fakeExchange();
     const e = new Engine(deps);
