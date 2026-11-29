@@ -162,7 +162,7 @@ export function applyFill(s0: GridState, f: Fill): { state: GridState; actions: 
   book(s, f.side, f.priceTicks, applied, s.market.makerFee);
   if (r.remainingLots > 0) return { state: s, actions: [] };
   delete s.resting[k];
-  if (r.counter) {
+  if (closesTrip(s, f.side, k)) {
     s.roundTrips += 1;
     s.spreadUsd += tripSpreadUsd(s, k, r);
   }
@@ -173,7 +173,15 @@ export function applyFill(s0: GridState, f: Fill): { state: GridState; actions: 
 }
 
 /**
- * What the round trip that a counter order at level `k` completes earned, before fees: the gap between the
+ * Whether a full fill at level `k` completes a round trip: it does when it reduces the grid's inventory (a
+ * sell while the grid is long, a buy while it is short), and opens one when it adds to it. The grid is long
+ * below its starting level and short above, so a sell at or below `e0` closes, and a buy at or above it.
+ * Counting every counter order's fill instead would count a re-entry after a trip as a second trip.
+ */
+const closesTrip = (s: GridState, side: Side, k: number) => (side === "sell" ? k <= s.e0 : k >= s.e0);
+
+/**
+ * What the round trip that an order at level `k` completes earned, before fees: the gap between the
  * price it rested at and the level its opening order filled at (the one below a sell, above a buy), on one
  * order's size. From the real tick prices, so it matches the quote the two fills moved.
  */
@@ -222,14 +230,39 @@ export function stopTrigger(cfg: GridConfig, priceUsd: number): "stop-below" | "
 }
 
 /**
- * A grid saved before P&L was tracked: its quote and fees are rebuilt from its fill records (the last 500;
- * older fills are gone, so a long-running grid starts its floating P&L from there).
+ * A grid saved before P&L was tracked: its quote is rebuilt from where it stands, its fees from the fill
+ * records it still has.
  */
 export function withPnlFields(g: GridState): GridState {
   if (g.cashUsd !== undefined) return { ...g, feesUsd: g.feesUsd ?? 0, fundingUsd: g.fundingUsd ?? 0, stoppedBy: g.stoppedBy ?? null, closed: g.closed ?? false };
+  // a pure grid's quote is its matched spread minus what its open inventory cost: the levels between the
+  // empty level and where it started, each bought (below) or sold (above) once. Exact whatever the history.
+  let cashUsd = g.spreadUsd;
+  for (let k = Math.min(g.e, g.e0); k <= Math.max(g.e, g.e0); k++) {
+    if (g.e < g.e0 && k < g.e0) cashUsd -= notionalUsd(g.market, g.levelTicks[k]!, g.sizeLots);
+    if (g.e > g.e0 && k > g.e0) cashUsd += notionalUsd(g.market, g.levelTicks[k]!, g.sizeLots);
+  }
+  // fees only from the records that are left (the last 500): older ones are unknown
   const acc = { market: g.market, cashUsd: 0, feesUsd: 0 };
   for (const f of g.fills ?? []) book(acc, f.side, f.priceTicks, f.lots, f.via === "close" ? g.market.takerFee : g.market.makerFee);
-  return { ...g, cashUsd: acc.cashUsd, feesUsd: acc.feesUsd, fundingUsd: 0, stoppedBy: null, closed: (g.fills ?? []).some((f) => f.via === "close") };
+  return { ...g, cashUsd, feesUsd: acc.feesUsd, fundingUsd: 0, stoppedBy: null, closed: false };
+}
+
+/**
+ * Partial fills a book check found on orders that still rest: where the book shows less remaining than the
+ * grid believed, on the same level and side. Their quote and maker fee, and a record each.
+ */
+export function partialsFound(before: GridState, after: GridState, t: number): { records: FillRecord[]; cashUsd: number; feesUsd: number } {
+  const acc = { market: before.market, cashUsd: 0, feesUsd: 0 };
+  const records: FillRecord[] = [];
+  for (const [k, a] of Object.entries(after.resting)) {
+    const b = before.resting[Number(k)];
+    if (!b || b.side !== a.side || b.priceTicks !== a.priceTicks || b.remainingLots <= a.remainingLots) continue;
+    const lots = b.remainingLots - a.remainingLots;
+    book(acc, a.side, a.priceTicks, lots, before.market.makerFee);
+    records.push({ t, side: a.side, priceTicks: a.priceTicks, lots, counter: null, via: "book" });
+  }
+  return { records, cashUsd: acc.cashUsd, feesUsd: acc.feesUsd };
 }
 
 /** The position a pure grid holds: its base, one order per level the empty level moved, and partial fills. */
@@ -254,9 +287,9 @@ export function missedFills(before: GridState, after: GridState, t: number): { r
     const r = before.resting[k];
     const side: Side = down ? "buy" : "sell";
     const target = down ? k + 1 : k - 1;
-    if (r?.counter) {
+    if (closesTrip(before, side, k)) {
       roundTrips += 1;
-      spreadUsd += tripSpreadUsd(before, k, r);
+      spreadUsd += tripSpreadUsd(before, k, r ?? { side, priceTicks: before.levelTicks[k]!, remainingLots: before.sizeLots, counter: true });
     }
     // what was still resting: a part the stream already reported is already booked
     const lots = r?.remainingLots ?? before.sizeLots;

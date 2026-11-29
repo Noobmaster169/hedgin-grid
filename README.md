@@ -39,12 +39,14 @@ What comes next:
 - **Before Start, the bot checks the vault's Phoenix collateral can carry the grid.** Worst case the price
   runs through every buy or every sell. Start is refused when the collateral can't open that side at the
   market's maximum leverage, when that side would be liquidated inside the grid's own range, or when a stop
-  price sits beyond the liquidation price it is meant to prevent. Nothing is placed on a refusal.
+  price sits beyond the liquidation price it is meant to prevent. A refusal touches nothing on the market.
 - **Stop prices (optional)** are set with the grid: one below the range, one above. A trade at or beyond one
   (or, with the stream down, the book's mid at a check) stops the grid, cancels its orders and closes the
-  grid's position at market. A red alert says what happened and whether the close went through.
+  grid's position at market, trying the close up to four times if the market moves away from it. A red
+  alert says what happened and whether the close went through. A halted grid has no stop: it is already
+  stopped, with its position left open for you to decide.
 - **P&L is the whole picture, not the spread alone.** Total = grid profit (completed round trips, at the real
-  tick prices) − Phoenix's fees + funding + floating P&L (what the open inventory has gained or lost at the
+  tick prices; a fill completes one only when it reduces the grid's inventory) − Phoenix's fees + funding + floating P&L (what the open inventory has gained or lost at the
   last traded price). Fees and the fills' quote are booked per fill; funding is read from Phoenix's funding
   history at each book check and covers the whole position on that market.
 - **The grid halts** when something doesn't add up, and cancels all its orders. The position is left as it is.

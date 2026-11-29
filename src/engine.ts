@@ -1,6 +1,6 @@
 import { closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
+import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
 import { startRisk } from "./risk.js";
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */
@@ -11,8 +11,10 @@ export interface EngineDeps {
   /**
    * Places every order of `actions` in ONE transaction (all land or none); `slot` = the slot it confirmed
    * in. `fast`: send at once, without simulating first (a fill's counter order).
+   * On a failure, `landed: "no"` only when the transaction certainly did not land (it failed simulation or
+   * failed on chain); absent when it may still have (expired or unreadable).
    */
-  place(actions: PlaceAction[], opts?: { fast?: boolean }): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string }>;
+  place(actions: PlaceAction[], opts?: { fast?: boolean }): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string; landed?: "no" }>;
   /** How many orders fit in one transaction (compute is the limit: about 300k units an order). Default 4. */
   placePerTx?: number;
   /** Our trader's book id from one of our confirmed placements; null when it can't be found. */
@@ -51,6 +53,8 @@ const KEEP_LOG = 200;
 const KEEP_FILLS = 500;
 const RECHECK_MS = 2_000;
 const PLACE_PER_TX = 4;
+/** Further attempts at the market close after a stop price, when the first one fails. */
+const STOP_CLOSE_RETRIES = 3;
 /** Transactions of one batch of placements sent at the same time. */
 const PLACE_CONCURRENCY = 4;
 type PlaceResult = Awaited<ReturnType<EngineDeps["place"]>>;
@@ -72,6 +76,8 @@ export class Engine {
   private checkedSlot = 0;
   /** Slot of our last confirmed place or cancel: a book read older than it can't show that order. */
   private txSlot = 0;
+  /** Slot of the last stream fill applied: a book read older than it would undo that fill. */
+  private fillSlot = 0;
   /** When the grid's state was last known to match the chain: its start, or the last book check. */
   private lastLookAt = 0;
   private view: { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null } = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
@@ -112,12 +118,21 @@ export class Engine {
     try {
       const f = await this.deps.takerFill(symbol, signature);
       const g = this.grid;
-      if (!f || f.lots <= 0 || !g || g.config.symbol !== symbol) return;
+      if (!g || g.config.symbol !== symbol) return;
+      if (!f || f.lots <= 0) {
+        this.log("the close's fill could not be read: the grid's P&L does not include this close");
+        return;
+      }
       const avgTicks = f.quoteUsd / (f.lots / 10 ** g.market.baseLotsDecimals) / usdPerTick(g.market);
-      const own = Math.min(f.lots, Math.abs(gridPnl(g, null).positionLots));
-      const share = own / f.lots;
-      const fee = f.feeUsd !== undefined ? { usd: f.feeUsd * share } : { rate: g.market.takerFee };
-      this.grid = { ...withFill(g, f.side, avgTicks, own, fee), closed: true };
+      const inventory = gridPnl(g, null).positionLots;
+      // only a close that reduces the grid's own inventory is the grid's: a whole-position close can run the other way
+      const reduces = inventory !== 0 && (inventory > 0 ? "sell" : "buy") === f.side;
+      const own = reduces ? Math.min(f.lots, Math.abs(inventory)) : 0;
+      if (own > 0) {
+        const fee = f.feeUsd !== undefined ? { usd: (f.feeUsd * own) / f.lots } : { rate: g.market.takerFee };
+        // `closed` (nothing left to float) only when the close took the whole inventory
+        this.grid = { ...withFill(g, f.side, avgTicks, own, fee), closed: own === Math.abs(inventory) };
+      }
       this.addFills([{ t: this.deps.now(), side: f.side, priceTicks: Math.round(avgTicks * 1e6) / 1e6, lots: f.lots, counter: null, via: "close", sig: signature }]);
       this.save();
     } catch (e) {
@@ -173,12 +188,13 @@ export class Engine {
       if (r.ok) {
         firstSignature ??= r.signature;
         this.txSlot = Math.max(this.txSlot, r.slot);
-      } else if (chunk.length > 1) {
-        // one bad order fails its whole transaction: send each alone so the good ones still land
+      } else if (chunk.length > 1 && r.landed === "no") {
+        // one bad order fails its whole transaction: send each alone so the good ones still land.
+        // Only when it certainly did not land: sending again what may have landed would double the orders
         for (const a of chunk) await send([a]);
       } else {
-        const a = chunk[0]!;
-        this.log(`place ${a.side} ${this.lotsText(a.lots)} @ ${this.price(a.priceTicks)} failed: ${r.error} (a book check retries it shortly)`);
+        const what = chunk.length > 1 ? `${chunk.length} orders` : `${chunk[0]!.side} ${this.lotsText(chunk[0]!.lots)} @ ${this.price(chunk[0]!.priceTicks)}`;
+        this.log(`place ${what} failed: ${r.error} (a book check looks at the book and retries shortly)`);
         this.deps.requestCheck();
       }
     };
@@ -219,14 +235,16 @@ export class Engine {
       const mark = await this.deps.mark(cfg.symbol);
       const built = buildGrid(cfg, market, mark, this.deps.now());
       if ("error" in built) return built;
+      // refused before anything on the market is touched
+      const risk = startRisk(built, (await this.deps.readPosition(cfg.symbol, this.txSlot)).collateralUsd);
+      if ("error" in risk) return risk;
       // clear anything left on the market (an earlier grid whose cancel failed), then measure from today's position
       await this.cancelAll(cfg.symbol);
       const base = await this.deps.readPosition(cfg.symbol, this.txSlot);
       const g = { ...built, basePositionLots: base.positionLots };
-      const risk = startRisk(g, base.collateralUsd);
-      if ("error" in risk) return risk;
       if (base.positionLots !== 0) this.log(`existing position of ${this.lotsTextFor(market, base.positionLots)} is the grid's starting point`);
       this.grid = g;
+      this.fillSlot = 0;
       this.lastTicks = null;
       this.stopping = false;
       this.checkedSlot = 0;
@@ -234,7 +252,8 @@ export class Engine {
       this.save();
       this.log(`start ${cfg.symbol} ${cfg.lower}–${cfg.upper}, ${cfg.levels} levels, ${this.lotsText(g.sizeLots)} per order, mark ${mark}`);
       const signature = await this.execute(initialActions(g));
-      const traderId = signature ? await this.deps.resolveTraderId(cfg.symbol, signature) : null;
+      // a read that throws is the same as an id that can't be found: halt, never run without one
+      const traderId = signature ? await this.deps.resolveTraderId(cfg.symbol, signature).catch((e) => (this.log(`could not read our trader id: ${msg(e)}`), null)) : null;
       if (traderId === null) {
         await this.cancelAll(cfg.symbol).catch((e) => this.log(`cancel all failed: ${msg(e)}`));
         this.grid = { ...g, status: "halted", haltKind: "startup", haltReason: "could not find our orders on the book after placing them (trader id unknown)" };
@@ -262,8 +281,15 @@ export class Engine {
     const g = this.grid;
     if (!g || g.status === "stopped") return { ok: true as const };
     await this.settle();
+    // one last look while the orders still rest: fills nothing has reported yet are booked with the book
+    // as evidence. Nothing is placed, and a state the grid can't explain is left as it is
+    if (g.status === "running" && g.traderId !== null) {
+      await this.guard("the last book check", async () => {
+        const { r, slot } = await this.readAndReconcile(this.grid!);
+        if (!r.actions.some((a) => a.kind === "halt")) this.absorb(this.grid!, r.state, slot);
+      });
+    }
     await this.cancelAll(g.config.symbol);
-    if (g.status === "running") await this.guard("the last position read", () => this.bookLastFills(g));
     this.grid = { ...this.grid!, status: "stopped", stoppedBy: by };
     this.save();
     if (!opts.close) {
@@ -273,25 +299,6 @@ export class Engine {
     this.log("stopped: all orders cancelled; closing the position at market");
     const whole = g.haltKind === "position";
     return { ok: true as const, closed: await this.close(g.config.symbol, whole ? null : g.basePositionLots) };
-  }
-
-  /**
-   * With the orders cancelled, the position says exactly which levels filled. Fills that landed in the
-   * moment of the stop (seen by neither the stream nor a check) are recorded here, so the grid's last
-   * state and its P&L match what a close will sell or buy back. A position the grid can't explain is left
-   * alone: the stop goes ahead either way.
-   */
-  private async bookLastFills(g: GridState) {
-    const pos = await this.deps.readPosition(g.config.symbol, this.txSlot);
-    this.view = { ...this.view, positionLots: pos.positionLots, collateralUsd: pos.collateralUsd, at: this.deps.now() };
-    const cur = this.grid!;
-    const partial = Object.values(cur.resting).some((r) => r.remainingLots !== cur.sizeLots);
-    const e = cur.e0 - (pos.positionLots - (cur.basePositionLots ?? 0)) / cur.sizeLots;
-    if (partial || !Number.isInteger(e) || e < 0 || e >= cur.levelTicks.length || e === cur.e) return;
-    const m = missedFills(cur, { ...cur, e }, this.deps.now());
-    this.grid = { ...cur, e, roundTrips: cur.roundTrips + m.roundTrips, spreadUsd: cur.spreadUsd + m.spreadUsd, cashUsd: (cur.cashUsd ?? 0) + m.cashUsd, feesUsd: (cur.feesUsd ?? 0) + m.feesUsd };
-    this.addFills(m.records.map((r) => ({ ...r, since: this.lastLookAt })));
-    this.log(`stop: ${m.records.length} fill${m.records.length > 1 ? "s" : ""} landed as the grid stopped, grid moved from level ${cur.e} to ${e}`);
   }
 
   /**
@@ -312,7 +319,14 @@ export class Engine {
           const at = this.price(priceTicks);
           this.log(`STOP PRICE reached: ${symbol} traded at ${at}, ${by === "stop-below" ? "at or below" : "at or above"} the stop. Stopping the grid and closing its position.`);
           const r = await this.stopNow({ close: true }, by);
-          const c = r.closed;
+          let c = r.closed;
+          // a fast market is when a stop fires and when a capped close misses: try again from a fresh book.
+          // Never after "may still land": that one may yet close the position by itself
+          for (let i = 0; i < STOP_CLOSE_RETRIES && c && "error" in c && !c.mayLand; i++) {
+            await this.deps.sleep(RECHECK_MS);
+            this.log(`close after the stop price failed; trying again (${i + 2} of ${STOP_CLOSE_RETRIES + 1})`);
+            c = await this.close(symbol, g.basePositionLots);
+          }
           const outcome = !c ? "" : "error" in c ? ` The close FAILED (${c.error}): the position is still open.` : "nothing" in c ? " There was no position to close." : ` Closed ${this.lotsText(c.lots)} at market.`;
           this.deps.alert?.("stop-triggered", `Stop price reached: ${symbol} traded at ${at}. The grid was stopped and its orders cancelled.${outcome}`);
         }
@@ -389,6 +403,7 @@ export class Engine {
       const before = this.grid.e;
       const s0 = this.grid;
       const r = applyFill(s0, f);
+      if (r.state !== s0) this.fillSlot = Math.max(this.fillSlot, f.slot);
       const placed = r.actions.find((a): a is PlaceAction => a.kind === "place");
       const record = { t: this.deps.now(), side: f.side, priceTicks: f.priceTicks, lots: f.lots, counter: placed ? { side: placed.side, priceTicks: placed.priceTicks } : null, sig: f.seq.split(":")[0]! };
       this.grid = r.state === this.grid ? r.state : { ...r.state, fills: [...(r.state.fills ?? []), record].slice(-KEEP_FILLS) };
@@ -415,7 +430,7 @@ export class Engine {
   private async readAndReconcile(g: GridState) {
     // the book no older than our last order; the position no older than the book: a fill between the
     // two reads can only make the check halt (and re-read), never double an order
-    const book = await this.deps.readBook(g.config.symbol, g.traderId!, this.txSlot);
+    const book = await this.deps.readBook(g.config.symbol, g.traderId!, Math.max(this.txSlot, this.fillSlot));
     const pos = await this.deps.readPosition(g.config.symbol, book.slot);
     this.view = { midTicks: book.midTicks, positionLots: pos.positionLots, collateralUsd: pos.collateralUsd, at: this.deps.now() };
     return { r: reconcile(g, book.orders, pos.positionLots), slot: pos.slot };
@@ -437,17 +452,7 @@ export class Engine {
         await this.deps.sleep(RECHECK_MS);
         ({ r, slot } = await this.readAndReconcile(g));
       }
-      this.checkedSlot = Math.max(this.checkedSlot, slot);
-      this.grid = r.state;
-      const since = this.lastLookAt;
-      this.lastLookAt = this.deps.now();
-      if (r.state.e !== g.e) {
-        const m = missedFills(g, r.state, this.deps.now());
-        this.deps.missedFills?.(m.records.length, since);
-        this.grid = { ...this.grid, roundTrips: this.grid.roundTrips + m.roundTrips, spreadUsd: this.grid.spreadUsd + m.spreadUsd, cashUsd: (this.grid.cashUsd ?? 0) + m.cashUsd, feesUsd: (this.grid.feesUsd ?? 0) + m.feesUsd };
-        this.addFills(m.records.map((r) => ({ ...r, since })));
-        this.log(`book check: fills the stream missed, grid moved from level ${g.e} to ${r.state.e}`);
-      }
+      this.absorb(g, r.state, slot);
       this.save();
       const places = r.actions.filter((a) => a.kind === "place").length;
       if (places && !r.actions.some((a) => a.kind === "halt")) this.log(`book check: placing ${places} missing order${places > 1 ? "s" : ""}`);
@@ -456,6 +461,25 @@ export class Engine {
       // a stop price the stream never showed a trade at (the stream was down): the book's mid reached it
       if (this.view.midTicks !== null && this.grid?.status === "running") this.onPrice(g.config.symbol, this.view.midTicks);
     }
+  }
+
+  /** Takes a book check's result as the grid's state, booking the fills and partial fills it found. */
+  private absorb(g: GridState, state: GridState, slot: number) {
+    this.checkedSlot = Math.max(this.checkedSlot, slot);
+    this.grid = state;
+    const since = this.lastLookAt;
+    this.lastLookAt = this.deps.now();
+    const p = partialsFound(g, state, this.deps.now());
+    if (p.records.length) {
+      this.grid = { ...this.grid, cashUsd: (this.grid.cashUsd ?? 0) + p.cashUsd, feesUsd: (this.grid.feesUsd ?? 0) + p.feesUsd };
+      this.addFills(p.records.map((r) => ({ ...r, since })));
+    }
+    if (state.e === g.e) return;
+    const m = missedFills(g, state, this.deps.now());
+    this.deps.missedFills?.(m.records.length, since);
+    this.grid = { ...this.grid, roundTrips: this.grid.roundTrips + m.roundTrips, spreadUsd: this.grid.spreadUsd + m.spreadUsd, cashUsd: (this.grid.cashUsd ?? 0) + m.cashUsd, feesUsd: (this.grid.feesUsd ?? 0) + m.feesUsd };
+    this.addFills(m.records.map((r) => ({ ...r, since })));
+    this.log(`book check: fills the stream missed, grid moved from level ${g.e} to ${state.e}`);
   }
 
   /** Reads the market's funding since the grid started, off the queue (Phoenix's API, not the RPC). */

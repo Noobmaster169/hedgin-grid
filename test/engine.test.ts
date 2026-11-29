@@ -10,7 +10,7 @@ const SIZE = 49;
 const T = (usd: number) => Math.round(usd * 100);
 
 /** An in-memory exchange: a book of our orders, a position, a slot clock and a saved grid. */
-function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = {}) {
+function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number; mayHaveLanded?: boolean } = {}) {
   let slot = 100;
   let failPlaces = opts.failPlaces ?? 0;
   const x = {
@@ -47,7 +47,7 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
       x.txs.push({ n: actions.length, fast: o?.fast === true });
       if (failPlaces > 0) {
         failPlaces--;
-        return { ok: false, error: "blockhash expired" };
+        return { ok: false, error: "custom program error", ...(opts.mayHaveLanded ? {} : { landed: "no" as const }) };
       }
       for (const a of actions) {
         x.placed.push(a);
@@ -774,6 +774,76 @@ describe("Engine", () => {
     // bought 0.49 at 99 and at 98, sold 0.98 at 97
     expect(st.pnl?.totalUsd).toBeCloseTo(-0.49 * 2 - 0.49, 9);
     expect(st.view.positionLots).toBe(0);
+  });
+  it("a transaction that may have landed is not sent again: the book check decides", async () => {
+    const { x, deps } = fakeExchange({ failPlaces: 1, mayHaveLanded: true });
+    await new Engine(deps).start(CFG);
+    expect(x.txs.filter((t) => t.n === 1)).toHaveLength(0);
+    expect(x.placed).toHaveLength(16);
+    expect(x.checkRequests).toBe(1);
+  });
+
+  it("a trader id read that throws halts the start instead of leaving a grid running without one", async () => {
+    const { x, deps } = fakeExchange();
+    deps.resolveTraderId = async () => {
+      throw new Error("429");
+    };
+    const e = new Engine(deps);
+    expect(await e.start(CFG)).toHaveProperty("error");
+    expect(e.state().grid?.status).toBe("halted");
+    expect(x.book).toHaveLength(0);
+  });
+
+  it("a partial fill only a book check saw is booked", async () => {
+    const { x, deps } = fakeExchange();
+    deps.market = async () => ({ ...MARKET, makerFee: 0 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const o = x.book.find((b) => b.priceTicks === T(99))!;
+    o.remainingLots -= 20;
+    x.position += 20;
+    await e.check();
+    expect(e.state().grid?.cashUsd).toBeCloseTo(-0.2 * 99, 9);
+    await e.onFill({ seq: "rest:0", side: "buy", priceTicks: T(99), lots: SIZE - 20, slot: x.slot() + 1, positionAfterLots: SIZE });
+    expect(e.state().grid?.cashUsd).toBeCloseTo(-0.49 * 99, 9);
+  });
+
+  it("a book read older than the last fill is never asked for", async () => {
+    const { x, deps } = fakeExchange({ failPlaces: 0 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const place = deps.place;
+    deps.place = async () => ({ ok: false, error: "x", landed: "no" });
+    const f = x.fill(T(99), "s1:0");
+    await e.onFill(f);
+    deps.place = place;
+    await e.check();
+    expect(x.bookMinSlots.at(-1)).toBeGreaterThanOrEqual(f.slot);
+  });
+
+  it("an outside position change at stop is not booked as fills", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    x.position = 0; // flattened by hand; the grid's orders still rest
+    await e.stop();
+    expect(e.state().grid?.roundTrips).toBe(0);
+    expect(e.state().grid?.e).toBe(9);
+  });
+
+  it("a close that fails after a stop price is tried again", async () => {
+    const { x, deps } = fakeExchange();
+    const close = deps.closeMarket;
+    let fails = 2;
+    deps.closeMarket = async (s, side, lots) => (fails-- > 0 ? { ok: false, error: "would not fill" } : close(s, side, lots));
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    await e.onFill(x.fill(T(99), "s1:0"));
+    e.onPrice("SOL", T(87));
+    await e.check();
+    expect(x.position).toBe(0);
+    expect(x.alerts.at(-1)).toMatch(/Closed 0\.49 at market/);
   });
 });
 

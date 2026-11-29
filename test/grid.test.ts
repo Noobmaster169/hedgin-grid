@@ -323,10 +323,12 @@ describe("P&L", () => {
     expect(p.totalUsd).toBeCloseTo(-0.49 - 0.49 * 99 * 0.0001 - 0.03, 9);
   });
 
-  it("a grid saved before P&L was tracked is rebuilt from its fill records", () => {
+  it("a grid saved before P&L was tracked is rebuilt from where it stands", () => {
     let s = applyFill(feeGrid(), fill("buy", T(99))).state;
-    s = { ...s, fills: [{ t: NOW, side: "buy", priceTicks: T(99), lots: SIZE, counter: null }] };
-    const old = { ...s } as Partial<GridState>;
+    s = applyFill(s, fill("sell", T(100))).state;
+    s = applyFill(s, fill("buy", T(99))).state;
+    s = applyFill(s, fill("buy", T(98))).state;
+    const old = { ...s, fills: [] } as Partial<GridState>;
     delete old.cashUsd;
     delete old.feesUsd;
     delete old.fundingUsd;
@@ -334,8 +336,7 @@ describe("P&L", () => {
     delete old.closed;
     const back = withPnlFields(old as GridState);
     expect(back.cashUsd).toBeCloseTo(s.cashUsd, 9);
-    expect(back.feesUsd).toBeCloseTo(s.feesUsd, 9);
-    expect(back).toMatchObject({ fundingUsd: 0, stoppedBy: null, closed: false });
+    expect(back).toMatchObject({ feesUsd: 0, fundingUsd: 0, stoppedBy: null, closed: false });
   });
 });
 
@@ -351,6 +352,30 @@ describe("grid profit", () => {
     expect(s.spreadUsd).toBeCloseTo(gap * (g.sizeLots / 100), 9);
     // flat again: every cent of it is matched, nothing floats
     expect(gridPnl(s, T(80)).floatingUsd).toBeCloseTo(0, 9);
+  });
+});
+
+describe("round trips", () => {
+  it("re-entering after a trip opens a new one; it is not a second trip", () => {
+    let s = applyFill(grid(), fill("buy", T(99))).state; // opens
+    s = applyFill(s, fill("sell", T(100))).state; // closes: trip 1
+    expect(s.roundTrips).toBe(1);
+    s = applyFill(s, fill("buy", T(99))).state; // opens again
+    expect(s.roundTrips).toBe(1);
+    // the inventory bought at 99 is worth what it cost: nothing floats at 99
+    expect(gridPnl(s, T(99)).floatingUsd).toBeCloseTo(0, 9);
+    s = applyFill(s, fill("sell", T(100))).state; // trip 2
+    expect(s.roundTrips).toBe(2);
+    expect(s.spreadUsd).toBeCloseTo(0.98, 9);
+  });
+
+  it("counts the short side the same way", () => {
+    let s = applyFill(grid(), fill("sell", T(101))).state;
+    expect(s.roundTrips).toBe(0);
+    s = applyFill(s, fill("buy", T(100))).state;
+    expect(s.roundTrips).toBe(1);
+    s = applyFill(s, fill("sell", T(101))).state;
+    expect(s.roundTrips).toBe(1);
   });
 });
 

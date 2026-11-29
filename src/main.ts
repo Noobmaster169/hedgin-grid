@@ -66,7 +66,11 @@ async function main() {
     place: async (actions, opts) => {
       const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), actions, opts);
       const out = await ctx.send(req);
-      return out.kind === "confirmed" ? { ok: true, signature: out.signature, slot: out.slot } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
+      if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
+      if (out.kind !== "failed") return { ok: false, error: "dry run", landed: "no" };
+      // certain only for a failed simulation (never sent) or an error the chain itself reported
+      const certain = !out.signature || (!out.mayLand && !/blockhash expired/.test(out.error));
+      return { ok: false, error: out.error, ...(certain ? { landed: "no" as const } : {}) };
     },
     resolveTraderId: (s, sig) => meter.withPurpose("startup", () => resolveTraderId(conn, sig, trader, book(s))),
     cancelAll: async (s) => {
@@ -144,7 +148,7 @@ async function main() {
         onTrades: (t) => {
           hub.addTrades(streamSymbol, t);
           // every trade marks the P&L and is checked against the grid's stop prices
-          engine.onPrice(streamSymbol, t[t.length - 1]!.priceTicks);
+          for (const x of t) engine.onPrice(streamSymbol, x.priceTicks);
         },
         onBlock: (blockhash, height) => ctx.hot.noteBlock(blockhash, height),
         onStatus: (st) => hub.setStream(st),
