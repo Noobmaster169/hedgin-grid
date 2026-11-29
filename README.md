@@ -7,6 +7,10 @@ opposite order one level away (a buy at $99 fills → sell at $100).
 
 Design: [docs/superpowers/specs/2026-11-27-perps-grid-design.md](docs/superpowers/specs/2026-11-27-perps-grid-design.md).
 
+What comes next:
+- [Multi-grid on Postgres](docs/superpowers/specs/2026-11-30-multi-grid-design.md): several grids at once, one per market, with its [data model](docs/multi-grid-data-model.md).
+- [A standalone grid product](docs/superpowers/specs/2026-11-30-grid-product-design.md): user-owned grids in a program, run by a relayer that can only place the grid's own orders.
+
 ## How it works
 
 - **Fills come from Triton's Dragon's Mouth gRPC stream.** It carries every confirmed transaction on the
