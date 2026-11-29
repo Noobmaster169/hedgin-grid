@@ -166,7 +166,13 @@ export function fromYellowstone(u: SubscribeUpdateTransaction): RawTx | null {
   };
 }
 
-export interface FillStream { close(): void }
+/** One market the stream follows: its transaction filter is named by `symbol` and matches `orderbook`. */
+export interface MarketSub { symbol: string; orderbook: string }
+export interface FillStream {
+  /** The markets to follow from now on: written on the open stream (unless the set is the same), and used by every reconnect. */
+  setMarkets(m: MarketSub[]): void;
+  close(): void;
+}
 export type StreamStatus = "connecting" | "live" | "offline";
 interface Teardown { cancel?(): void; destroy?(): void; end(): void }
 /** Ends a subscription for sure: cancel the call where the client supports it, else destroy, else half-close. */
@@ -176,46 +182,103 @@ const PING_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
 
 /**
- * Streams every confirmed, successful transaction touching the orderbook and hands our fills to
- * `onFill`. Reconnects forever with backoff; `onConnect` fires after every subscribe, the first one
- * included, so the caller can run a book check for anything that filled while the stream wasn't up
- * (an outage, or the start of a grid before its trader id was known). Every update is metered.
+ * Which market a transaction update belongs to, from the names of the filters it matched: the one current
+ * market among them, "ambiguous" when it matched more than one, or null when it matched none (a market just
+ * dropped whose update was already on its way, or a name that is not a market).
+ */
+function route(filters: string[], current: ReadonlySet<string>): { symbol: string } | { ambiguous: string[] } | null {
+  const hits = [...new Set(filters.filter((f) => current.has(f)))].sort();
+  if (hits.length === 1) return { symbol: hits[0]! };
+  return hits.length > 1 ? { ambiguous: hits } : null;
+}
+
+/**
+ * One subscription for every market the caller follows: every confirmed, successful transaction touching
+ * any of their orderbooks, with one transaction filter per market named by its symbol. Each update is routed
+ * by the filters it matched, so a fill reaches `onFill` with its own market's symbol, and a transaction that
+ * matched several markets delivers nothing (`onAmbiguous` instead). `setMarkets` rewrites the subscription on
+ * the open connection; with no markets the connection stays up for block updates. Reconnects forever with
+ * backoff; `onConnect` fires after every subscribe, the first one included, so the caller can run a book
+ * check for anything that filled while the stream wasn't up. Every update is metered, with its market.
  */
 export function startFillStream(opts: {
   url: string;
   token: string;
-  orderbook: string;
   ourTrader: string;
-  /** Every update is counted (`record` only). */
+  /** Every update is counted (`record` only), against its market's symbol ("" when it has none). */
   meter: Pick<Meter, "record">;
-  onFill: (f: StreamFill) => void;
-  /** Every trade on the market (any trader), one call per transaction that has any. */
-  onTrades?: (t: MarketTrade[]) => void;
+  onFill(symbol: string, f: StreamFill): void;
+  /** Every trade on a market (any trader), one call per transaction that has any. */
+  onTrades?(symbol: string, t: MarketTrade[]): void;
+  /** A transaction that matched more than one market: its fills were not applied. */
+  onAmbiguous(symbols: string[], signature: string): void;
   /** "connecting" before each (re)subscribe, "live" once subscribed, "offline" while waiting to retry. */
-  onStatus?: (s: StreamStatus) => void;
+  onStatus?(s: StreamStatus): void;
   /** Each confirmed block's time (ms), so trades show when they landed rather than when they arrived. */
-  onBlockTime?: (slot: number, ms: number) => void;
+  onBlockTime?(slot: number, ms: number): void;
   /** Each confirmed block's hash and height: a fresh blockhash for our own transactions, with no RPC call. */
-  onBlock?: (blockhash: string, blockHeight: number) => void;
-  onConnect: () => void;
-  log: (msg: string) => void;
+  onBlock?(blockhash: string, blockHeight: number): void;
+  onConnect(): void;
+  log(msg: string): void;
   /** Tests only: replaces the Yellowstone client. */
   clientFactory?: () => Pick<InstanceType<typeof Client.default>, "connect" | "subscribe">;
 }): FillStream {
   let closed = false;
   let current: Teardown | null = null;
+  /** The open stream, while subscribed: where a new set of markets is written. */
+  let open: { write(req: unknown, cb: () => void): unknown } | null = null;
   let ping: NodeJS.Timeout | null = null;
-  const request = {
+  /** The markets followed, sorted by symbol; `key` identifies the set. */
+  let markets: MarketSub[] = [];
+  let symbols: ReadonlySet<string> = new Set();
+  const keyOf = (m: MarketSub[]) => JSON.stringify(m.map((x) => [x.symbol, x.orderbook]));
+  let key = keyOf(markets);
+  /** The set the open stream's server side has: the subscribe's request or the last write. */
+  let sentKey: string | null = null;
+  // every block's meta (~2.5 small updates a second) carries its block time; on with or without markets
+  const blocksMeta = opts.onBlockTime || opts.onBlock ? { time: {} } : {};
+  /** The full request for the current set of markets. */
+  const request = () => ({
     accounts: {},
     slots: {},
-    transactions: { grid: { vote: false, failed: false, accountInclude: [opts.orderbook], accountExclude: [], accountRequired: [] } },
+    transactions: Object.fromEntries(markets.map((m) => [m.symbol, { vote: false, failed: false, accountInclude: [m.orderbook], accountExclude: [], accountRequired: [] }])),
     transactionsStatus: {},
     blocks: {},
-    // every block's meta (~2.5 small updates a second) carries its block time
-    blocksMeta: opts.onBlockTime || opts.onBlock ? { time: {} } : {},
+    blocksMeta,
     entry: {},
     accountsDataSlice: [],
     commitment: CommitmentLevel.CONFIRMED,
+  });
+  /** Brings the open stream's subscription to the current set, if it isn't there already. */
+  const sync = () => {
+    if (!open || sentKey === key) return;
+    sentKey = key;
+    open.write(request(), () => undefined);
+  };
+
+  const onData = (u: SubscribeUpdate) => {
+    const bytes = SubscribeUpdate.encode(u).finish().length;
+    if (u.transaction) {
+      const to = route(u.filters ?? [], symbols);
+      opts.meter.record("grpc:transactions", 1, bytes, "stream", to && "symbol" in to ? to.symbol : "");
+      if (!to) return;
+      if ("ambiguous" in to) {
+        const sig = u.transaction.transaction?.signature;
+        opts.onAmbiguous(to.ambiguous, sig ? bs58.encode(sig) : "");
+        return;
+      }
+      const raw = fromYellowstone(u.transaction);
+      if (!raw) return;
+      for (const f of extractOurFills(raw, opts.ourTrader)) opts.onFill(to.symbol, f);
+      const trades = extractMarketTrades(raw, opts.ourTrader);
+      if (trades.length) opts.onTrades?.(to.symbol, trades);
+    } else if (u.blockMeta) {
+      opts.meter.record("grpc:blocksMeta", 1, bytes, "stream", "");
+      const ts = u.blockMeta.blockTime?.timestamp;
+      if (ts) opts.onBlockTime?.(Number(u.blockMeta.slot), Number(ts) * 1000);
+      const height = u.blockMeta.blockHeight?.blockHeight;
+      if (u.blockMeta.blockhash && height !== undefined) opts.onBlock?.(u.blockMeta.blockhash, Number(height));
+    } else opts.meter.record(u.ping || u.pong ? "grpc:ping" : "grpc:other", 1, bytes, "stream", "");
   };
 
   const run = async () => {
@@ -228,7 +291,9 @@ export function startFillStream(opts: {
         const ClientCtor = ((Client as unknown as { default?: unknown }).default ?? Client) as typeof Client.default;
         const client = opts.clientFactory?.() ?? new ClientCtor(opts.url, opts.token, undefined);
         await client.connect();
-        const stream = await client.subscribe(request as never);
+        // the set as of this request: a setMarkets while it is in flight is written once the stream is open
+        const subscribedKey = key;
+        const stream = await client.subscribe(request() as never);
         if (closed) {
           // close() ran while we were connecting: nothing else will end this subscription
           teardown(stream as unknown as Teardown);
@@ -236,31 +301,18 @@ export function startFillStream(opts: {
         }
         current = stream as unknown as Teardown;
         await new Promise<void>((resolve, reject) => {
-          ping = setInterval(() => stream.write({ ...request, ping: { id: 1 } }, () => undefined), PING_MS);
-          if (!first) opts.meter.record("grpc:reconnects", 1, 0, "stream");
+          open = stream as unknown as NonNullable<typeof open>;
+          sentKey = subscribedKey;
+          sync();
+          // the ping re-sends the whole request: always the current set, never the one the stream opened with
+          ping = setInterval(() => stream.write({ ...request(), ping: { id: 1 } } as never, () => undefined), PING_MS);
+          if (!first) opts.meter.record("grpc:reconnects", 1, 0, "stream", "");
           opts.onConnect();
           first = false;
           backoff = 1_000;
           opts.log("fill stream connected");
           opts.onStatus?.("live");
-          stream.on("data", (u: SubscribeUpdate) => {
-            const bytes = SubscribeUpdate.encode(u).finish().length;
-            if (u.transaction) {
-              opts.meter.record("grpc:transactions", 1, bytes, "stream");
-              const raw = fromYellowstone(u.transaction);
-              if (raw) {
-                for (const f of extractOurFills(raw, opts.ourTrader)) opts.onFill(f);
-                const trades = extractMarketTrades(raw, opts.ourTrader);
-                if (trades.length) opts.onTrades?.(trades);
-              }
-            } else if (u.blockMeta) {
-              opts.meter.record("grpc:blocksMeta", 1, bytes, "stream");
-              const ts = u.blockMeta.blockTime?.timestamp;
-              if (ts) opts.onBlockTime?.(Number(u.blockMeta.slot), Number(ts) * 1000);
-              const height = u.blockMeta.blockHeight?.blockHeight;
-              if (u.blockMeta.blockhash && height !== undefined) opts.onBlock?.(u.blockMeta.blockhash, Number(height));
-            } else opts.meter.record(u.ping || u.pong ? "grpc:ping" : "grpc:other", 1, bytes, "stream");
-          });
+          stream.on("data", onData);
           stream.on("error", reject);
           stream.on("end", resolve);
           stream.on("close", resolve);
@@ -270,6 +322,8 @@ export function startFillStream(opts: {
       } finally {
         if (ping) clearInterval(ping);
         current = null;
+        open = null;
+        sentKey = null;
       }
       if (closed) break;
       opts.onStatus?.("offline");
@@ -280,6 +334,15 @@ export function startFillStream(opts: {
   };
   void run();
   return {
+    setMarkets(m) {
+      const next = [...m].sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
+      const nextKey = keyOf(next);
+      if (nextKey === key) return;
+      markets = next;
+      symbols = new Set(next.map((x) => x.symbol));
+      key = nextKey;
+      sync();
+    },
     close() {
       closed = true;
       if (current) teardown(current);

@@ -18,7 +18,7 @@ import type { Store } from "./store/store.js";
 import { WriteQueue } from "./store/writeQueue.js";
 import { CheckScheduler, LiveHub } from "./live.js";
 import { createServer } from "./server.js";
-import { type FillStream, extractOurTakerFills, startFillStream } from "./stream.js";
+import { type FillStream, type StreamStatus, extractOurTakerFills, startFillStream } from "./stream.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB = join(ROOT, "web", "dist");
@@ -184,43 +184,59 @@ async function main() {
   };
   engine = new Engine(deps);
 
-  /** The stream runs exactly while a grid starts or runs. */
+  /**
+   * The stream follows the grid's market exactly while it starts or runs, and no market otherwise (its
+   * connection stays up for block updates). The page shows it `off` while it follows no grid.
+   */
+  let streamStatus: StreamStatus = "connecting";
+  let streamMarket = "";
   function syncStream() {
     // shutting down: the stream stays closed
-    if (stopping) return;
+    if (stopping || !stream) return;
     const g = engine.state().grid;
     // from the moment a grid starts, before its trader id is known: fills that land while Start is still
     // placing orders wait in the engine's queue instead of being found by the first book check
-    const want = g?.status === "starting" || g?.status === "running";
-    if (want && !stream) {
-      const streamSymbol = g!.config.symbol;
-      stream = startFillStream({
-        url: config.grpcUrl,
-        token: config.grpcToken,
-        orderbook: marketOf(g!.config.symbol).marketPubkey,
-        ourTrader: trader.toBase58(),
-        meter: { record: (kind, calls, bytes, purpose) => meter.record(kind, calls, bytes, purpose, streamSymbol) },
-        onFill: (f) => void engine.onFill(f).then(syncStream).catch((e) => console.error("fill handling failed:", e)),
-        onTrades: (t) => {
-          hub.addTrades(streamSymbol, t);
-          // every trade marks the P&L and is checked against the grid's stop prices
-          for (const x of t) engine.onPrice(streamSymbol, x.priceTicks);
-        },
-        onBlock: (blockhash, height) => ctx.hot.noteBlock(blockhash, height),
-        onStatus: (st) => hub.setStream(st),
-        onBlockTime: (slot, ms) => hub.setBlockTime(slot, ms),
-        // on every connect, the first too: fills between placing the orders and the stream coming up are found at once
-        onConnect: () => void engine.check().then(syncStream).catch((e) => console.error("book check failed:", e)),
-        log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
-      });
-    } else if (!want && stream) {
-      stream.close();
-      stream = null;
-      hub.setStream("off");
-    }
+    const want = g?.status === "starting" || g?.status === "running" ? g.config.symbol : "";
+    if (want === streamMarket) return;
+    streamMarket = want;
+    stream.setMarkets(want ? [{ symbol: want, orderbook: marketOf(want).marketPubkey }] : []);
+    hub.setStream(want ? streamStatus : "off");
+    // as on a connect: anything that filled before the stream followed the market is found at once
+    if (want) soon.request();
   }
-
   await engine.resume();
+  // one stream for the life of the service, opened once the grid is loaded
+  stream = startFillStream({
+    url: config.grpcUrl,
+    token: config.grpcToken,
+    ourTrader: trader.toBase58(),
+    meter,
+    // a fill or trade of any market but the running grid's is not this grid's
+    onFill: (s, f) => {
+      if (s !== streamMarket) return;
+      void engine.onFill(f).then(syncStream).catch((e) => console.error("fill handling failed:", e));
+    },
+    onTrades: (s, t) => {
+      if (s !== streamMarket) return;
+      hub.addTrades(s, t);
+      // every trade marks the P&L and is checked against the grid's stop prices
+      for (const x of t) engine.onPrice(s, x.priceTicks);
+    },
+    // a transaction that touched several followed markets delivers no fill: the book check finds them
+    onAmbiguous: (symbols, sig) => {
+      console.error(stamp(`fill stream: transaction ${sig} touched ${symbols.join(", ")}; its fills are left to a book check`));
+      soon.request();
+    },
+    onBlock: (blockhash, height) => ctx.hot.noteBlock(blockhash, height),
+    onStatus: (st) => {
+      streamStatus = st;
+      if (streamMarket) hub.setStream(st);
+    },
+    onBlockTime: (slot, ms) => hub.setBlockTime(slot, ms),
+    // on every connect, the first too: fills between placing the orders and the stream coming up are found at once
+    onConnect: () => void engine.check().then(syncStream).catch((e) => console.error("book check failed:", e)),
+    log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
+  });
   syncStream();
   /** Stopped first on shutdown. */
   const timers: NodeJS.Timeout[] = [];
