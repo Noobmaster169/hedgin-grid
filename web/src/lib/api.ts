@@ -42,8 +42,13 @@ export interface GridView { midTicks: number | null; positionLots: number | null
 export interface GridMargin { longLots: number; shortLots: number; initialMarginUsd: number; requiredMarginUsd: number; requiredSide: "long" | "short"; requiredPriceUsd: number; budgetLeftUsd: number; liqDown: number | null; liqUp: number | null; leverage: number }
 /** A line of a grid's log, oldest first. */
 export interface LogLine { t: number; kind?: string; msg: string }
+/**
+ * What the bot says of a grid beyond its status: `resuming` while its resume after a restart waits or runs,
+ * `resume-failed` once that failed (unmanaged), `view-error` when its numbers could not be computed (it runs on).
+ */
+export type GridNote = "resuming" | "resume-failed" | "view-error";
 /** A live or halted grid in the state push: `grid.fills` holds its newest 100 fills (the rest: `api.fills`). */
-export interface LiveGrid { id: number; grid: GridStateJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView; log: LogLine[] }
+export interface LiveGrid { id: number; grid: GridStateJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView; log: LogLine[]; note?: GridNote }
 export interface BotState {
   /** `collateralUsd`/`at`: the last account read (null before the first); `freeUsd` = collateral − allocated. */
   account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; at: number | null };

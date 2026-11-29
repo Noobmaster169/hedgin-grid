@@ -1,6 +1,6 @@
 import type { ClosePlan } from "../../../../src/closePlan.js";
-import { type CloseResult, lotsToBase } from "../../lib/api";
-import { amount, usd } from "../../lib/format";
+import { type CloseResult, lotsToBase } from "../../lib/api.js";
+import { amount, usd } from "../../lib/format.js";
 
 /**
  * The CEX-style choice made when a grid stops: close at market, or keep the position. `plan` is the same

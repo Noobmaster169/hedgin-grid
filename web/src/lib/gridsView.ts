@@ -1,6 +1,8 @@
 // What the page shows of the bot's grids, read from the state push (pure). No margin or P&L is worked out here:
 // every figure is the bot's own (src/margin.ts, src/grid.ts); this only picks, orders and adds them up.
 import type { BotState, LiveGrid } from "./api.js";
+import { fundsProblem } from "./estimates.js";
+import { usd } from "./format.js";
 
 /** The live or halted grid of a market (one per market), never a stopped one. */
 export function gridFor(state: BotState | null, symbol: string): LiveGrid | null {
@@ -8,30 +10,51 @@ export function gridFor(state: BotState | null, symbol: string): LiveGrid | null
 }
 
 /**
- * How the page should show a grid:
- * - `failed`: its resume after a restart failed (the bot raises a `resume-failed` alert for it);
- * - `resuming`: still starting up after a restart (the bot lists it with no P&L and no margin yet);
- * - otherwise its own status.
+ * How the page should show a grid, from the bot's own `note` and status:
+ * - `failed`: its resume after a restart failed (`note: "resume-failed"`): unmanaged;
+ * - `halted`: its own status;
+ * - `resuming`: its resume after a restart waits or runs (`note: "resuming"`);
+ * - otherwise its own status. A `view-error` grid stays `running`: the panel shows "--" for its numbers.
  */
 export type GridPhase = "failed" | "resuming" | LiveGrid["grid"]["status"];
-export function gridPhase(state: BotState, g: LiveGrid): GridPhase {
-  if (state.alerts.some((a) => a.kind === "resume-failed" && a.gridId === g.id)) return "failed";
+export function gridPhase(g: LiveGrid): GridPhase {
+  if (g.note === "resume-failed") return "failed";
   if (g.grid.status === "halted" || g.grid.status === "stopped") return g.grid.status;
-  if (g.pnl === null && g.margin === null) return "resuming";
+  if (g.note === "resuming") return "resuming";
   return g.grid.status;
 }
 
-/** The account's grids together: total P&L, the sum of budgets and of budget left. A grid with none yet adds 0. */
-export function accountTotals(state: BotState): { totalPnlUsd: number; budgetsUsd: number; budgetLeftUsd: number } {
-  let totalPnlUsd = 0;
-  let budgetsUsd = 0;
-  let budgetLeftUsd = 0;
+/**
+ * The account's grids together: total P&L and the sum of budget left. Null when any live or halted grid has
+ * no figure for it yet (resuming, not loaded, numbers not computed): a partial sum is never shown as a total.
+ */
+export function accountTotals(state: BotState): { totalPnlUsd: number | null; budgetLeftUsd: number | null } {
+  let totalPnlUsd: number | null = 0;
+  let budgetLeftUsd: number | null = 0;
   for (const g of state.grids) {
-    if (g.pnl && Number.isFinite(g.pnl.totalUsd)) totalPnlUsd += g.pnl.totalUsd;
-    budgetsUsd += g.grid.config.marginBudgetUsd ?? 0;
-    if (g.margin && Number.isFinite(g.margin.budgetLeftUsd)) budgetLeftUsd += g.margin.budgetLeftUsd;
+    if (g.grid.status === "stopped") continue;
+    totalPnlUsd = totalPnlUsd !== null && g.pnl && Number.isFinite(g.pnl.totalUsd) ? totalPnlUsd + g.pnl.totalUsd : null;
+    budgetLeftUsd = budgetLeftUsd !== null && g.margin && Number.isFinite(g.margin.budgetLeftUsd) ? budgetLeftUsd + g.margin.budgetLeftUsd : null;
   }
-  return { totalPnlUsd, budgetsUsd, budgetLeftUsd };
+  return { totalPnlUsd, budgetLeftUsd };
+}
+
+/**
+ * The setup form's Available: the bot's free collateral and whether Create may be blocked on it. The figure is
+ * fresh while its read is under two book-check intervals old: then an investment above it blocks Create. Older
+ * (or none yet) it is shown with its age and blocks nothing: the bot reads the vault again at Start and checks.
+ */
+export function available(investment: number, account: BotState["account"] | null, bookCheckSeconds: number, now: number): { text: string; fresh: boolean; problem: string | null } {
+  if (!account || account.freeUsd === null || account.collateralUsd === null || account.at === null) return { text: "--", fresh: false, problem: null };
+  const ageMs = Math.max(0, now - account.at);
+  if (ageMs <= 2 * bookCheckSeconds * 1000) return { text: usd(account.freeUsd), fresh: true, problem: fundsProblem(investment, account) };
+  return { text: `${usd(account.freeUsd)} · ${ago(ageMs)}`, fresh: false, problem: null };
+}
+
+/** "40 s ago", "12 min ago", "3 h ago", "2 d ago". */
+function ago(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  return s < 60 ? `${s} s ago` : s < 3600 ? `${Math.floor(s / 60)} min ago` : s < 86_400 ? `${Math.floor(s / 3600)} h ago` : `${Math.floor(s / 86_400)} d ago`;
 }
 
 export interface StripChip { id: number; symbol: string; status: GridPhase; totalUsd: number | null }
@@ -41,7 +64,7 @@ const URGENT: GridPhase[] = ["failed", "halted"];
 export function stripChips(state: BotState): StripChip[] {
   return state.grids
     .filter((g) => g.grid.status !== "stopped")
-    .map((g) => ({ id: g.id, symbol: g.grid.config.symbol, status: gridPhase(state, g), totalUsd: g.pnl?.totalUsd ?? null }))
+    .map((g) => ({ id: g.id, symbol: g.grid.config.symbol, status: gridPhase(g), totalUsd: g.pnl?.totalUsd ?? null }))
     .sort((a, b) => {
       const ua = URGENT.includes(a.status) ? URGENT.indexOf(a.status) : URGENT.length;
       const ub = URGENT.includes(b.status) ? URGENT.indexOf(b.status) : URGENT.length;

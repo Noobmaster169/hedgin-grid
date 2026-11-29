@@ -1,11 +1,11 @@
 import { type ReactNode, useState } from "react";
-import { type BotState, type CloseResult, type LiveGrid, type Market, api, lotsToBase, priceDecimals } from "../lib/api";
-import { type Estimate, fundsProblem } from "../lib/estimates";
-import { amount, pct, price, short, usd } from "../lib/format";
-import type { GridPhase } from "../lib/gridsView";
-import { LIQ_HINT, LIQ_LABEL, NEEDED_HINT, NEEDED_LABEL, RESERVED_HINT, RESERVED_LABEL, liqPair } from "../lib/wording";
-import { Dialog } from "./Dialog";
-import { closeOutcome } from "./modals/CloseChoice";
+import { type BotState, type CloseResult, type LiveGrid, type Market, api, lotsToBase, priceDecimals } from "../lib/api.js";
+import type { Estimate } from "../lib/estimates.js";
+import { amount, pct, price, short, usd } from "../lib/format.js";
+import { type GridPhase, available as availableNow } from "../lib/gridsView.js";
+import { LIQ_HINT, LIQ_LABEL, NEEDED_HINT, NEEDED_LABEL, RESERVED_HINT, RESERVED_LABEL, liqPair } from "../lib/wording.js";
+import { Dialog } from "./Dialog.js";
+import { closeOutcome } from "./modals/CloseChoice.js";
 
 /** What the user sets up, CEX-style; the bot is sent investment × leverage ÷ grids as its $ per order. */
 /** `stopBelow` / `stopAbove` are optional: NaN (an empty box) = no stop on that side. */
@@ -51,14 +51,14 @@ export function GridPanel({ state, g, phase, symbol, market, mark, form, setForm
             </div>
           )}
           {g && state && phase === "failed" && <Failed g={g} message={state.alerts.find((a) => a.kind === "resume-failed" && a.gridId === g.id)?.message ?? null} open={open} refresh={refresh} />}
-          {!g && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} account={state?.account ?? null} simulated={!!state?.simulated} />}
+          {!g && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} account={state?.account ?? null} bookCheckSeconds={state?.bookCheckSeconds ?? 0} simulated={!!state?.simulated} />}
         </div>
       )}
     </div>
   );
 }
 
-function Setup({ symbol, market, mark, form, setForm, est, open, refresh, account, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; /** The bot's account totals (null before the first state). */ account: BotState["account"] | null; simulated: boolean }) {
+function Setup({ symbol, market, mark, form, setForm, est, open, refresh, account, bookCheckSeconds, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; /** The bot's account totals (null before the first state). */ account: BotState["account"] | null; /** How often the bot reads the vault: a figure older than two of these is not trusted to block Create. */ bookCheckSeconds: number; simulated: boolean }) {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -67,8 +67,9 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
   const set = (k: keyof GridForm) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value === "" ? Number.NaN : Number(e.target.value) });
   const e = est && !("error" in est) ? est : null;
   // what the running grids have not set aside is what a new grid may take (cross margin: one collateral for all)
-  const available = account?.freeUsd ?? null;
-  const funds = account ? fundsProblem(form.investment, account) : null;
+  // a fresh figure blocks an investment above it; an old one (or none) shows its age and blocks nothing
+  const avail = availableNow(form.investment, account, bookCheckSeconds, Date.now());
+  const funds = avail.problem;
   const stopBelow = Number.isFinite(form.stopBelow) ? form.stopBelow : undefined;
   const stopAbove = Number.isFinite(form.stopAbove) ? form.stopAbove : undefined;
   // the bot checks these again (and against the liquidation price) before it places anything
@@ -124,9 +125,9 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
         <div className="mt-1.5 flex justify-between text-[12px]">
           <span className="relative flex items-center gap-1.5 text-muted">
             Available
-            <Hint text="The vault's collateral on Phoenix that the running grids have not set aside: their budgets plus what they have made or paid so far. The bot reads it while a grid runs; with none running it shows -- and the bot checks it when you press Create." />
+            <Hint text="Your Phoenix collateral that no running grid has set aside, as the bot last read it. The bot reads it again when you press Create." />
           </span>
-          <span className={`num ${funds ? "text-danger" : ""}`}>{usd(available)}</span>
+          <span className={`num ${funds ? "text-danger" : avail.fresh ? "" : "text-muted"}`}>{avail.text}</span>
         </div>
       </section>
       <section>
@@ -190,7 +191,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
       </button>
       <div className="mt-auto flex flex-col gap-2 pt-2">
         {problem && <p className="text-[12px] text-danger">{problem}</p>}
-        {!est && <p className="text-[12px] text-muted">Waiting for the price…</p>}
+        {!est && (market && (market.maintenanceFraction === undefined || !market.maxLeverage) ? <p className="text-[12px] text-danger">Phoenix publishes no margin rules for this market, so the bot will not run a grid on it.</p> : <p className="text-[12px] text-muted">Waiting for the price…</p>)}
         <button type="button" onClick={() => (setErr(null), setConfirming(true))} disabled={!e || !mark || !!problem} className="rounded bg-up py-3 text-[14px] font-semibold text-white hover:bg-up-hover disabled:opacity-40">
           Create
         </button>
@@ -297,7 +298,10 @@ const PHASE_BADGE: Partial<Record<GridPhase, { text: string; cls: string }>> = {
   resuming: { text: "Resuming…", cls: "bg-warning/10 text-warning" },
 };
 
-/** A grid that runs, is still starting (no Stop until its orders are placed) or is resuming after a restart (no numbers yet). */
+/**
+ * A grid that runs, is still starting (no Stop until its first orders are placed) or is resuming after a restart
+ * (no numbers yet). Every grid whose status is running has Stop: the bot answers "still starting up" itself when it must.
+ */
 function Running({ g: live, phase, mark, open }: { g: LiveGrid; phase: GridPhase; mark: number | undefined; open(m: ModalName): void }) {
   const g = live.grid;
   const d = priceDecimals(g.market);
@@ -317,6 +321,7 @@ function Running({ g: live, phase, mark, open }: { g: LiveGrid; phase: GridPhase
         </span>
         <span className="text-[12px] text-muted">since {new Date(g.startedAt).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit" })}</span>
       </div>
+      {live.note === "view-error" && <p className="rounded border border-warning/40 bg-warning/10 p-2.5 text-[12px] text-warning">The bot could not work out this grid's numbers just now (see its log). The grid itself keeps running.</p>}
       {phase === "resuming" ? (
         <p className="rounded border border-border p-3 text-[12px] text-muted">Resuming… The bot is reloading this grid after a restart and checking its orders on Phoenix. Its numbers show once that is done.</p>
       ) : pnl ? (
@@ -374,7 +379,7 @@ function Running({ g: live, phase, mark, open }: { g: LiveGrid; phase: GridPhase
         <button type="button" onClick={() => open("levels")} className="rounded bg-secondary py-2.5 font-medium hover:bg-secondary-hover">
           Grid levels
         </button>
-        {phase === "running" && (
+        {g.status === "running" && (
           <button type="button" onClick={() => open("stop")} className="rounded bg-danger py-3 text-[14px] font-semibold text-white hover:brightness-110">
             Stop
           </button>
@@ -424,7 +429,7 @@ function Failed({ g, message, open, refresh }: { g: LiveGrid; message: string | 
       ) : (
         <div className="mt-3 flex gap-2">
           <button type="button" onClick={() => open("stop")} className="flex-1 rounded bg-secondary py-2 font-medium hover:bg-secondary-hover" title="Load the grid again, then stop it">
-            Stop (retry)
+            Stop (try again)
           </button>
           <button type="button" onClick={() => (setResult(null), setConfirming(true))} className="flex-1 rounded border border-danger/60 py-2 font-semibold text-danger hover:bg-danger/10">
             Close position

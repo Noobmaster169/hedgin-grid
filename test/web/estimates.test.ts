@@ -121,5 +121,6 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     // before the bot has read the vault (no grid runs) the page can't tell: Start reads it and checks
     expect(fundsProblem(10, { collateralUsd: null, allocatedUsd: 0, freeUsd: null })).toBeNull();
     expect(fundsProblem(Number.NaN, account)).toBeNull();
+    expect(fundsProblem(10, { collateralUsd: 1000, allocatedUsd: 1000, freeUsd: 0 })).toBe("Nothing is free: all $1,000.00 of your collateral is set aside for the running grids.");
   });
 });

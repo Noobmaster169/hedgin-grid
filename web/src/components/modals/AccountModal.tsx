@@ -13,7 +13,7 @@ export function AccountModal({ open, onClose, account, budgetLeftUsd, view }: { 
   const m = view?.margins;
   const lines: Line[] = [
     { label: "Collateral", bot: usd(account?.collateralUsd), phoenix: usd(view?.collateral) },
-    { label: "Initial margin", bot: usd(account?.initialMarginUsd), phoenix: usd(m?.initialMargin), hint: "What is reserved for positions and resting orders, every market together" },
+    { label: "Initial margin", bot: usd(account?.initialMarginUsd), phoenix: usd(m?.initialMargin), hint: "What is reserved for positions and resting orders. The bot's figure covers its grids only; Phoenix's covers the whole account, so a position held outside the grids makes them differ." },
     { label: "Portfolio value", bot: null, phoenix: usd(view?.equity) },
     { label: "Maintenance margin", bot: null, phoenix: usd(m?.maintenanceMargin), hint: "Below this the account is liquidated" },
     { label: "Cancel margin", bot: null, phoenix: usd(m?.cancelMargin), hint: "Below this Phoenix cancels the account's orders" },
@@ -49,7 +49,7 @@ export function AccountModal({ open, onClose, account, budgetLeftUsd, view }: { 
           </tr>
         </tbody>
       </table>
-      <p className="mt-3 text-[12px] text-muted">The bot's figures are its own estimates from Phoenix's rules; Phoenix's are what Phoenix enforces. If they differ by more than a few percent, trust Phoenix and tell the developer.</p>
+      <p className="mt-3 text-[12px] text-muted">The bot's figures are its own estimates from Phoenix's rules; Phoenix's are what Phoenix enforces. If they differ by more than a few percent with no position outside the grids, trust Phoenix and tell the developer.</p>
     </Dialog>
   );
 }

@@ -106,5 +106,6 @@ export function fundsProblem(investment: number, account: { collateralUsd: numbe
   // the bot reads the vault only while a grid runs; before that, Start reads it and checks the budget itself
   if (account.freeUsd === null || account.collateralUsd === null) return null;
   if (investment <= account.freeUsd) return null;
+  if (account.freeUsd <= 0) return `Nothing is free: all ${usd(account.collateralUsd)} of your collateral is set aside for the running grids.`;
   return `Investment is more than the ${usd(account.freeUsd)} that is free. ${usd(account.allocatedUsd)} of your ${usd(account.collateralUsd)} collateral is set aside for the running grids.`;
 }

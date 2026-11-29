@@ -42,7 +42,7 @@ export default function App() {
   // the selected market: chosen in the picker, the grids strip or an alert; the panel shows its grid, if any
   const [symbol, setSymbol] = useState(readSymbol);
   const live = gridFor(state, symbol);
-  const phase = state && live ? gridPhase(state, live) : null;
+  const phase = live ? gridPhase(live) : null;
   const grid = live?.grid ?? null;
   // a grid that just stopped leaves the push: the stop dialog keeps it to show what the stop did
   const lastLive = useRef(live);
