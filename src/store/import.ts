@@ -1,0 +1,168 @@
+import { type FillRecord, type GridState, type MarketParams, withPnlFields } from "../grid.js";
+import { type GridMargin, gridMargin } from "../margin.js";
+import type { PerpMarket } from "../phoenix/types.js";
+import { type Store, type SyncMarks, type UsageRow, fillKey, frozenMarket } from "./store.js";
+
+/**
+ * The one-off move from the previous version's files (`data/grid.json`, `data/rpc-usage.jsonl`) to the
+ * store. Pure apart from the store: the caller reads the files, the market and the mark (`importCli.ts`).
+ */
+
+/** The import will not run: nothing was written. */
+export class ImportRefused extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ImportRefused";
+  }
+}
+
+export interface ImportOptions {
+  accountId: number;
+  /** The grid as `readGridFile` returns it, or null when there is none. */
+  grid: GridState | null;
+  /** The lines of `rpc-usage.jsonl`. */
+  usageLines: string[];
+  /** The grid's market as Phoenix lists it now (margin rules, fees the file lacks). Unused without a grid. */
+  market: PerpMarket | null;
+  /** The mark at import, in ticks: the assumed margin budget is measured at it. */
+  markTicks: number;
+  now: number;
+}
+
+export interface ImportResult {
+  gridId: number | null;
+  fills: number;
+  usageRows: number;
+  usageMinutes: number;
+  /** Usage lines that could not be read (blank lines are not counted). */
+  skippedLines: number;
+  /** Why the usage was not (all) written; the grid stays imported. */
+  usageError: string | null;
+  /** The budget the import assumed (the grid had none), the mark it used and the grid's margin with it. */
+  budget: { budgetUsd: number; markTicks: number; margin: GridMargin } | null;
+}
+
+const USAGE_BATCH = 500;
+const NO_MARKS = { checkedSlot: 0, txSlot: 0, fillSlot: 0 };
+
+export async function importJson(store: Store, o: ImportOptions): Promise<ImportResult> {
+  // everything is checked before anything is written
+  const prepared = o.grid ? prepareGrid(o.grid, o.market, o.markTicks) : null;
+  const usage = usageRowsFrom(o.usageLines);
+  const grids = await store.listGrids(o.accountId, { limit: 1 });
+  if (grids.length) throw new ImportRefused(`the account already has ${grids.length} grid in the database (id ${grids[0]!.id}): the import has run before, or the new bot has started a grid. Nothing was imported.`);
+  if (usage.rows.length && (await store.usageSince(0)).length) throw new ImportRefused("the database already holds RPC usage: the import has run before, or the new bot has run. Nothing was imported.");
+  let gridId: number | null = null;
+  if (prepared) {
+    const sync: SyncMarks = { ...NO_MARKS, lastLookAt: o.now };
+    // the grid row refers to its market's row
+    await store.upsertMarkets([o.market!], o.now);
+    // one transaction: the grid, its resting orders and its fills
+    gridId = await store.createGrid(o.accountId, prepared.state, sync);
+  }
+  let written = 0;
+  let usageError: string | null = null;
+  try {
+    for (let i = 0; i < usage.rows.length; i += USAGE_BATCH) {
+      const batch = usage.rows.slice(i, i + USAGE_BATCH);
+      await store.addUsage(batch);
+      written += batch.length;
+    }
+  } catch (e) {
+    usageError = e instanceof Error ? e.message : String(e);
+  }
+  return { gridId, fills: prepared?.state.fills.length ?? 0, usageRows: written, usageMinutes: usage.minutes, skippedLines: usage.skipped, usageError, budget: prepared?.budget ?? null };
+}
+
+/**
+ * The file's grid as the store keeps it: P&L fields rebuilt (`withPnlFields`), a `seq` on every fill
+ * record (the store's own fallback, `fillKey`, set once so the engine and the store agree on it), the
+ * market frozen with the margin rules and fees the file lacks taken from the current market, and a margin
+ * budget of twice its initial margin at the mark when it has none. Throws `ImportRefused`.
+ */
+export function prepareGrid(file: GridState, market: PerpMarket | null, markTicks: number): { state: GridState; budget: ImportResult["budget"] } {
+  const sym = file.config?.symbol;
+  if (file.status === "starting" || (file.status === "running" && file.traderId === null)) {
+    throw new ImportRefused(`the ${sym} grid in grid.json was caught while it was starting (running, no trader id): start the old bot again and let it finish, or stop the grid there, then import.`);
+  }
+  if (!["running", "halted", "stopped"].includes(file.status)) throw new ImportRefused(`the grid in grid.json has an unknown status ${JSON.stringify(file.status)}`);
+  if (!market) throw new ImportRefused(`no current market was given for the ${sym} grid`);
+  if (market.symbol !== sym) throw new ImportRefused(`the market given is ${market.symbol}, the grid is on ${sym}`);
+  const own = file.market as Partial<MarketParams>;
+  if (own.tickSize !== market.tickSize || own.baseLotsDecimals !== market.baseLotsDecimals) {
+    throw new ImportRefused(`${sym}'s tick size or lot size changed since the grid started (grid ${own.tickSize}/${own.baseLotsDecimals}, now ${market.tickSize}/${market.baseLotsDecimals}): its levels would not mean the same prices`);
+  }
+  const pick = <K extends keyof MarketParams>(k: K): MarketParams[K] => (own[k] ?? market[k as keyof PerpMarket]) as MarketParams[K];
+  const merged: MarketParams = { tickSize: market.tickSize, baseLotsDecimals: market.baseLotsDecimals, makerFee: pick("makerFee"), takerFee: pick("takerFee"), maxLeverage: pick("maxLeverage"), maintenanceFraction: pick("maintenanceFraction") };
+  const m = frozenMarket(merged);
+  if (!(m.maxLeverage! > 0) || !(m.maintenanceFraction! >= 0)) throw new ImportRefused(`${sym}: margin rules unknown (no max leverage or maintenance margin for this market), so the grid's margin budget can't be worked out`);
+  const s0 = withPnlFields({
+    ...file,
+    market: m,
+    fills: withSeqs(file.fills ?? []),
+    appliedSeqs: file.appliedSeqs ?? [],
+    haltKind: file.haltKind ?? null,
+    basePositionLots: file.basePositionLots ?? 0,
+  });
+  if (s0.config.marginBudgetUsd !== undefined) return { state: s0, budget: null };
+  if (!(markTicks > 0) || !Number.isFinite(markTicks)) throw new ImportRefused(`no usable mark for ${sym} (${markTicks} ticks)`);
+  const budgetUsd = Math.ceil(gridMargin(s0, markTicks, 1).initialMarginUsd * 2);
+  const state = { ...s0, config: { ...s0.config, marginBudgetUsd: budgetUsd } };
+  return { state, budget: { budgetUsd, markTicks, margin: gridMargin(state, markTicks, budgetUsd) } };
+}
+
+/** Every record gets the store's fallback key unless it has one; a key two records share gets `#2`, `#3`… */
+function withSeqs(fills: FillRecord[]): FillRecord[] {
+  const taken = new Set<string>();
+  return fills.map((f, i) => {
+    const base = fillKey(f, i);
+    let seq = base;
+    for (let n = 2; taken.has(seq); n++) seq = `${base}#${n}`;
+    taken.add(seq);
+    return { ...f, seq };
+  });
+}
+
+const count = (v: unknown): v is { calls: number; bytes: number; billable?: number } =>
+  !!v && typeof v === "object" && Number.isFinite((v as { calls: unknown }).calls) && Number.isFinite((v as { bytes: unknown }).bytes) &&
+  ((v as { billable?: unknown }).billable === undefined || Number.isFinite((v as { billable: unknown }).billable));
+const counts = (v: unknown): v is Record<string, { calls: number; bytes: number; billable?: number }> =>
+  v === undefined || (!!v && typeof v === "object" && !Array.isArray(v) && Object.values(v).every(count));
+
+/**
+ * The previous version's `rpc-usage.jsonl`: one line per finished minute,
+ * `{"minute":<ms>,"byKind":{<kind>:{"calls","bytes"}},"byPurpose":{<purpose>:{"calls","bytes","billable"}}}`.
+ * Rows of no market (`symbol: ""`), the same minute's lines added together; a kind is billed per call
+ * unless it is gRPC (as the meter counts it). Lines that are not such an object are skipped and counted.
+ */
+export function usageRowsFrom(lines: string[]): { rows: UsageRow[]; minutes: number; skipped: number } {
+  const rows = new Map<string, UsageRow>();
+  const minutes = new Set<number>();
+  let skipped = 0;
+  const add = (minute: number, dimension: UsageRow["dimension"], key: string, calls: number, bytes: number, billableCalls: number) => {
+    const id = `${minute}|${dimension}|${key}`;
+    const r = rows.get(id);
+    if (r) Object.assign(r, { calls: r.calls + calls, bytes: r.bytes + bytes, billableCalls: r.billableCalls + billableCalls });
+    else rows.set(id, { minute, symbol: "", dimension, key, calls, bytes, billableCalls });
+  };
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let b: unknown;
+    try {
+      b = JSON.parse(line);
+    } catch {
+      skipped++;
+      continue;
+    }
+    const x = b as { minute?: unknown; byKind?: unknown; byPurpose?: unknown } | null;
+    if (!x || typeof x !== "object" || !Number.isFinite(x.minute) || !counts(x.byKind) || !counts(x.byPurpose)) {
+      skipped++;
+      continue;
+    }
+    const minute = x.minute as number;
+    minutes.add(minute);
+    for (const [k, v] of Object.entries(x.byKind ?? {})) add(minute, "kind", k, v.calls, v.bytes, k.startsWith("grpc:") ? 0 : v.calls);
+    for (const [k, v] of Object.entries(x.byPurpose ?? {})) add(minute, "purpose", k, v.calls, v.bytes, v.billable ?? 0);
+  }
+  return { rows: [...rows.values()], minutes: minutes.size, skipped };
+}

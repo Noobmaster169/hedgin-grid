@@ -112,3 +112,20 @@ export async function fetchFundingSince(vault: string, symbol: string, sinceMs: 
   }
   return usd;
 }
+
+const statsLatest = z.object({ markets: z.array(z.object({ symbol: z.string(), mark_price: num }).passthrough()) });
+
+/** One market's mark price (USD) in Phoenix's `GET /v1/markets/stats/latest`; null when it is not there. Pure. */
+export function parseMark(raw: unknown, symbol: string): number | null {
+  const r = statsLatest.safeParse(raw);
+  if (!r.success) return null;
+  const mark = r.data.markets.find((m) => m.symbol === symbol)?.mark_price;
+  return mark !== undefined && mark > 0 ? mark : null;
+}
+
+/** The market's mark price (USD) from Phoenix's public API; throws when it can't be read. */
+export async function fetchMark(symbol: string, fetchFn: typeof fetch = fetch): Promise<number> {
+  const mark = parseMark(await getJson(`${PHOENIX_API}/v1/markets/stats/latest`, fetchFn), symbol);
+  if (mark === null) throw new Error(`Phoenix's market stats have no mark price for ${symbol}`);
+  return mark;
+}

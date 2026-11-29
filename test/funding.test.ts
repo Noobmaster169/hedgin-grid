@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fetchFundingSince, parsePhoenixMarkets, sumFunding } from "../src/phoenix/api.js";
+import { fetchFundingSince, fetchMark, parseMark, parsePhoenixMarkets, sumFunding } from "../src/phoenix/api.js";
 
 const ev = (timestamp: string, symbol: string, fundingPayment: string) => ({ timestamp, symbol, fundingPayment, fundingRatePercentage: "0.001", positionSize: "1", positionSide: "Long" });
 const SINCE = Date.parse("2026-11-28T10:30:00Z");
@@ -44,5 +44,34 @@ describe("parsePhoenixMarkets", () => {
   it("leaves the tier size out when the market lists no tiers", () => {
     const [m] = parsePhoenixMarkets([row]);
     expect(m).not.toHaveProperty("tierMaxLots");
+  });
+});
+
+describe("parseMark", () => {
+  // the shape of Phoenix's GET /v1/markets/stats/latest (the page's market stats read the same fields)
+  const sample = {
+    markets: [
+      { symbol: "SOL", mark_price: 137.42, oracle_price: 137.4, prev_day_mark_price: 140.1, day_volume_usd: 1.2e7, open_interest: 52000, current_funding_rate: 0.00001 },
+      { symbol: "BTC", mark_price: 91234.5, oracle_price: 91230, prev_day_mark_price: 90000, day_volume_usd: 3e7, open_interest: 120, current_funding_rate: -0.00002 },
+    ],
+  };
+
+  it("reads one market's mark price", () => {
+    expect(parseMark(sample, "SOL")).toBe(137.42);
+    expect(parseMark(sample, "BTC")).toBe(91234.5);
+  });
+
+  it("is null for a market not listed, a zero mark or a shape it doesn't know", () => {
+    expect(parseMark(sample, "ETH")).toBeNull();
+    expect(parseMark({ markets: [{ symbol: "SOL", mark_price: 0 }] }, "SOL")).toBeNull();
+    expect(parseMark({ data: [] }, "SOL")).toBeNull();
+  });
+
+  it("fetchMark reads the stats endpoint and throws when the market has no mark", async () => {
+    const urls: string[] = [];
+    const fetchFn = (async (url: string) => (urls.push(url), new Response(JSON.stringify(sample)))) as unknown as typeof fetch;
+    expect(await fetchMark("SOL", fetchFn)).toBe(137.42);
+    expect(urls).toEqual(["https://perp-api.phoenix.trade/v1/markets/stats/latest"]);
+    await expect(fetchMark("ETH", fetchFn)).rejects.toThrow(/no mark price for ETH/);
   });
 });

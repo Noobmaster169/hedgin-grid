@@ -12,6 +12,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "start": "node dist/main.js",
+    "import-json": "node dist/store/importCli.js",
     "spike": "tsx scripts/spike-dump.ts",
     "dev:web": "vite web"
   },
