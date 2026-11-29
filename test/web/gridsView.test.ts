@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Alert, BotState, LiveGrid } from "../../web/src/lib/api.js";
 import { accountTotals, available, gridFor, gridPhase, stripChips } from "../../web/src/lib/gridsView.js";
 
-const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
+const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, positionMarginUsd: 0, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
 const PNL = { matchedUsd: 1, feesUsd: 0.1, fundingUsd: 0, floatingUsd: 0, totalUsd: 0.9, positionLots: 0 };
 function grid(id: number, symbol: string, status: LiveGrid["grid"]["status"], over: Partial<LiveGrid> = {}, budget = 100): LiveGrid {
   return {
@@ -17,7 +17,7 @@ function grid(id: number, symbol: string, status: LiveGrid["grid"]["status"], ov
 }
 const alert = (gridId: number, kind: Alert["kind"]): Alert => ({ id: `${kind}:${gridId}`, kind, message: "m", at: null, dismissible: false, gridId });
 function state(grids: LiveGrid[], alerts: Alert[] = []): BotState {
-  return { account: { vault: "v", trader: "t", collateralUsd: 1000, allocatedUsd: 300, freeUsd: 700, initialMarginUsd: 8, at: 1 }, grids, alerts, live: { stream: "live", streamSince: 0, trades: {}, rpcProjected30dUsd: null }, bookCheckSeconds: 30, maxGrids: 5 };
+  return { account: { vault: "v", trader: "t", collateralUsd: 1000, allocatedUsd: 300, freeUsd: 700, initialMarginUsd: 8, equityUsd: 1000, cancelMarginUsd: 6, maintenanceMarginUsd: 4, at: 1 }, grids, alerts, live: { stream: "live", streamSince: 0, trades: {}, rpcProjected30dUsd: null }, bookCheckSeconds: 30, maxGrids: 5 };
 }
 
 describe("gridFor", () => {
@@ -68,7 +68,7 @@ describe("gridPhase", () => {
 
 describe("available (the setup form's free collateral)", () => {
   const NOW = 10_000_000;
-  const acct = (at: number | null, freeUsd: number | null = 299.5) => ({ vault: "v", trader: "t", collateralUsd: freeUsd === null ? null : 1000, allocatedUsd: 700.5, freeUsd, initialMarginUsd: 0, at });
+  const acct = (at: number | null, freeUsd: number | null = 299.5) => ({ vault: "v", trader: "t", collateralUsd: freeUsd === null ? null : 1000, allocatedUsd: 700.5, freeUsd, initialMarginUsd: 0, equityUsd: freeUsd === null ? null : 1000, cancelMarginUsd: 0, maintenanceMarginUsd: 0, at });
 
   it("a fresh figure (under two book checks old) blocks an investment above it, with the reason", () => {
     expect(available(300, acct(NOW - 59_000), 30, NOW)).toEqual({ text: "$299.50", fresh: true, problem: "Investment is more than the $299.50 that is free. $700.50 of your $1,000.00 collateral is set aside for the running grids." });

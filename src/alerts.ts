@@ -4,21 +4,31 @@
  * missed while it was live, a failed or unconfirmed close, a stop price reached) stay until someone dismisses them.
  */
 import type { GridState } from "./grid.js";
+import type { AccountMargin, GuardFinding } from "./margin.js";
 import type { Store } from "./store/store.js";
 
-export type AlertKind = "halt" | "resume-failed" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid";
-export type EventKind = Exclude<AlertKind, "halt" | "resume-failed" | "stream-down">;
+/** The account guard's findings (`margin.ts`), shown while they hold. */
+export type GuardKind = "over-allocated" | "margin-low" | "grid-over-budget";
+export type AlertKind = "halt" | "resume-failed" | "stream-down" | GuardKind | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid";
+export type EventKind = Exclude<AlertKind, "halt" | "resume-failed" | "stream-down" | GuardKind>;
 /** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). `gridId`: the grid it is about; null for the account's (the stream) or one raised with no grid. */
 export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean; gridId: number | null }
 
 export const STREAM_DOWN_ALERT_MS = 120_000;
+/** Ends the halt alert of a grid whose orders vanished while the account's margin was low. */
+export const PHOENIX_CANCELS = " Phoenix cancels an account's orders when its equity falls below its cancel margin.";
 const SHOW_EVENTS = 20;
 /** Events kept in memory, the newest; older ones stay open in the store. */
 const KEEP_EVENTS = 200;
 
 export interface AlertInputs {
-  /** `resumeFailed`: its resume at startup left it with no state (see `GridView`). */
-  grids: { id: number; symbol: string; status: GridState["status"]; haltReason: string | null; resumeFailed?: boolean }[];
+  /**
+   * `resumeFailed`: its resume at startup left it with no state (see `GridView`). `marginLowHalt`: it halted
+   * because none of its orders were on the book while the account's margin was low (Phoenix's cancel).
+   */
+  grids: { id: number; symbol: string; status: GridState["status"]; haltReason: string | null; resumeFailed?: boolean; marginLowHalt?: boolean }[];
+  /** The account guard's alerts as of its last run (`guardAlert`). */
+  guard?: Alert[];
   stream: "off" | "connecting" | "live" | "offline";
   /** When the stream got its current status (ms). */
   streamSince: number;
@@ -75,12 +85,38 @@ export class Alerts {
         out.push({ id: `resume-failed:${g.id}`, kind: "resume-failed", message: `Grid #${g.id} on ${g.symbol} could not be loaded at startup, so its orders are not being managed. Press Stop to try again, or Close position to cancel its orders and close the position.`, at: null, dismissible: false, gridId: g.id });
         continue;
       }
-      if (g.status === "halted") out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.`, at: null, dismissible: false, gridId: g.id });
+      if (g.status === "halted") out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.${g.marginLowHalt ? PHOENIX_CANCELS : ""}`, at: null, dismissible: false, gridId: g.id });
     }
+    out.push(...(s.guard ?? []));
     if (s.grids.some((g) => g.status === "running" || g.status === "starting") && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {
       const mins = Math.floor((s.now - s.streamSince) / 60_000);
       out.push({ id: "stream-down", kind: "stream-down", message: `Fill stream down for ${mins} min: fills reach the grid only through book checks (every 5 min) until it reconnects.`, at: s.streamSince, dismissible: false, gridId: null });
     }
     return [...out, ...this.events.slice(-SHOW_EVENTS).reverse()];
+  }
+}
+
+const usd = (n: number) => `$${n.toFixed(2)}`;
+/** `−$12.34` below zero (one that rounds to 0.00 shows unsigned). */
+const signedUsd = (n: number) => {
+  const t = Math.abs(n).toFixed(2);
+  return n < 0 && t !== "0.00" ? `−$${t}` : `$${t}`;
+};
+
+/**
+ * One finding of the account guard as an alert: it clears when the guard no longer finds it. Every figure is
+ * `margin.ts`'s, formatted. `grid`: the grid a `grid-over-budget` finding is about (null for the others);
+ * `since`: when the finding began.
+ */
+export function guardAlert(f: GuardFinding, a: AccountMargin, grid: { id: number; symbol: string; budgetUsd: number } | null, since: number | null): Alert | null {
+  const alert = (id: string, kind: GuardKind, message: string, gridId: number | null = null): Alert => ({ id, kind, message, at: since, dismissible: false, gridId });
+  switch (f.kind) {
+    case "over-allocated":
+      return alert("over-allocated", f.kind, `Your grids' budgets no longer fit your collateral: ${usd(a.allocatedUsd)} is set aside but the vault has ${usd(a.collateralUsd)} on Phoenix (${usd(f.shortUsd)} short). Add margin or stop a grid.`);
+    case "margin-low":
+      return alert("margin-low", f.kind, `Account margin is low: equity is about ${usd(f.equityUsd)} and Phoenix cancels every resting order of the account below about ${usd(f.cancelMarginUsd)}. Add margin or stop a grid.`);
+    case "grid-over-budget":
+      if (!grid) return null;
+      return alert(`grid-over-budget:${grid.id}`, f.kind, `${grid.symbol} grid #${grid.id} has used up its budget: ${signedUsd(f.budgetLeftUsd)} is left of ${usd(grid.budgetUsd)}, below the ${usd(f.maintenanceUsd)} its position needs. It is now leaning on the rest of the account.`, grid.id);
   }
 }

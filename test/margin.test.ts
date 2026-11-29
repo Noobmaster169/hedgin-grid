@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type GridConfig, type GridState, type MarketParams, applyFill, buildGrid, gridPnl } from "../src/grid.js";
-import { type GridMargin, accountMargin, allocatedUsd, gridMargin, startCheck } from "../src/margin.js";
+import { CANCEL_OF_INITIAL, MAINTENANCE_OF_INITIAL, MARGIN_LOW_FACTOR, accountMargin, allocatedUsd, gridMargin, guard, startCheck } from "../src/margin.js";
 
 // SOL-like: $0.01 ticks, 100 lots a SOL, 25x, 2% maintenance (Phoenix's 50% of initial at 25x).
 // Grid 90–110, 20 levels, $500 an order at a 100.3 mark → 498 lots an order, 10 buys at 90…99, 10 sells at 101…110.
@@ -220,10 +220,104 @@ it("allocated is budget + matched − fees + funding, and ignores floating", () 
   expect(allocatedUsd({ ...g, config: { ...g.config, marginBudgetUsd: undefined } })).toBe(0);
 });
 
+// The plan's grid after ten buys filled down to 90 (49.8 SOL long at an average of 94.5, cash −4706.10), the
+// price at 88: 20 sells rest (91…110), no buys.
+const down = [99, 98, 97, 96, 95, 94, 93, 92, 91, 90].reduce((s, p, i) => fill(s, p, "buy", `d${i}`), g);
+
+describe("positionMarginUsd: the inventory alone, at the price, over max leverage", () => {
+  it("long: |inventory| × price ÷ max leverage, whatever rests", () => {
+    expect(gridPnl(down, null).positionLots).toBe(4980);
+    expect(gridMargin(down, T(88), 2000).positionMarginUsd).toBeCloseTo((49.8 * 88) / 25, 9); // 175.296
+  });
+  it("short: the same on the absolute inventory", () => {
+    const s = fill(fill(g, 101, "sell", "a"), 102, "sell", "b");
+    expect(gridMargin(s, T(103), 2000).positionMarginUsd).toBeCloseTo((9.96 * 103) / 25, 9);
+  });
+  it("no inventory: 0, though orders rest", () => {
+    expect(m.positionMarginUsd).toBe(0);
+    expect(m.initialMarginUsd).toBeGreaterThan(0);
+  });
+  it("unknown max leverage: NaN, as the initial margin", () => {
+    expect(gridMargin(down, T(88), 2000).positionMarginUsd).not.toBeNaN();
+    expect(gridMargin({ ...down, market: { tickSize: 100, baseLotsDecimals: 2 } }, T(88), 2000).positionMarginUsd).toBeNaN();
+  });
+});
+
 describe("accountMargin", () => {
-  it("free collateral is null before a read; a grid with no margin, or with unknown margin rules (NaN), adds 0", () => {
-    const m = (initialMarginUsd: number) => ({ initialMarginUsd }) as GridMargin;
-    expect(accountMargin({ collateralUsd: null, allocatedUsd: 100, margins: [] })).toEqual({ freeUsd: null, initialMarginUsd: 0 });
-    expect(accountMargin({ collateralUsd: 1000, allocatedUsd: 300, margins: [m(40), null, m(Number.NaN), m(40)] })).toEqual({ freeUsd: 700, initialMarginUsd: 80 });
+  it("equity is collateral plus the grids' floating P&L; margins are Phoenix's fractions of the summed initial margin", () => {
+    // the worked example: collateral 2500, the grid down at 88; BTC-like second grid fresh at its mark
+    const a = accountMargin([{ g: down, priceTicks: T(88) }], 2500);
+    expect(a.collateralUsd).toBe(2500);
+    expect(a.allocatedUsd).toBeCloseTo(2000, 9);
+    expect(a.freeUsd).toBeCloseTo(500, 9);
+    expect(gridPnl(down, T(88)).floatingUsd).toBeCloseTo(-323.7, 9); // −4706.10 + 49.8 × 88
+    expect(a.equityUsd).toBeCloseTo(2176.3, 9);
+    expect(a.initialMarginUsd).toBeCloseTo(175.296, 9); // worst side: 49.8 long, or −49.8 + 99.6 of sells
+    expect(a.cancelMarginUsd).toBeCloseTo(175.296 * 0.75, 9); // 131.472
+    expect(a.maintenanceMarginUsd).toBeCloseTo(175.296 * 0.5, 9); // 87.648
+    expect([CANCEL_OF_INITIAL, MAINTENANCE_OF_INITIAL]).toEqual([0.75, 0.5]);
+    const two = accountMargin([{ g: down, priceTicks: T(88) }, { g, priceTicks: T(100.3) }], 5000);
+    expect(two.equityUsd).toBeCloseTo(5000 - 323.7, 9);
+    expect(two.initialMarginUsd).toBeCloseTo(175.296 + (49.8 * 100.3) / 25, 9);
+    expect(two.allocatedUsd).toBeCloseTo(4000, 9);
+  });
+
+  it("a grid with no price adds no floating and no margin; a stopped grid adds nothing; a halted one keeps its inventory's margin but no budget", () => {
+    const a = accountMargin([{ g: down, priceTicks: null }], 2500);
+    expect([a.equityUsd, a.initialMarginUsd, a.allocatedUsd]).toEqual([2500, 0, 2000]);
+    expect(accountMargin([{ g: { ...down, status: "stopped" }, priceTicks: T(88) }], 2500)).toMatchObject({ equityUsd: 2500, initialMarginUsd: 0, allocatedUsd: 0, freeUsd: 2500 });
+    const h = accountMargin([{ g: { ...down, status: "halted" }, priceTicks: T(88) }], 2500);
+    expect(h.allocatedUsd).toBe(0);
+    expect(h.equityUsd).toBeCloseTo(2176.3, 9);
+    expect(h.initialMarginUsd).toBeCloseTo(175.296, 9);
+  });
+
+  it("a market whose margin rules are unknown (NaN) adds 0 to the initial margin", () => {
+    const a = accountMargin([{ g: { ...down, market: { tickSize: 100, baseLotsDecimals: 2 } }, priceTicks: T(88) }], 2500);
+    expect(a.initialMarginUsd).toBe(0);
+    expect(a.equityUsd).toBeCloseTo(2176.3, 9);
+  });
+});
+
+describe("guard", () => {
+  const one = (c: number, price: number) => {
+    const grids = [{ g: down, priceTicks: T(price) }];
+    return guard(accountMargin(grids, c), grids);
+  };
+
+  it("a healthy account has no findings (the worked example: collateral 2500, the grid 49.8 SOL long at 88)", () => {
+    expect(one(2500, 88)).toEqual([]);
+    expect(guard(accountMargin([{ g, priceTicks: T(100.3) }], 2000), [{ g, priceTicks: T(100.3) }])).toEqual([]);
+  });
+
+  it("budgets above the collateral are reported with the shortfall", () => {
+    expect(one(1500, 88)).toEqual([{ kind: "over-allocated", shortUsd: expect.closeTo(500, 9) }]);
+  });
+
+  it("equity within a quarter of the cancel margin is reported", () => {
+    // at 50: floating −4706.10 + 2490 = −2216.10; initial 49.8 × 50 ÷ 25 = 99.60, cancel 74.70, × 1.25 = 93.375
+    expect(MARGIN_LOW_FACTOR).toBe(1.25);
+    const low = one(2300, 50); // equity 83.90
+    expect(low).toContainEqual({ kind: "margin-low", equityUsd: expect.closeTo(83.9, 9), cancelMarginUsd: expect.closeTo(74.7, 9) });
+    expect(one(2310, 50).some((f) => f.kind === "margin-low")).toBe(false); // equity 93.90
+    // no initial margin, no cancel margin: never low
+    expect(guard(accountMargin([], 0), [])).toEqual([]);
+  });
+
+  it("a grid whose budget left is under its position's maintenance is reported, the others are not", () => {
+    // at 50: budget left 2000 − 4706.10 + 2490 = −216.10; the position's maintenance 0.5 × 99.60 = 49.80
+    const grids = [{ g, priceTicks: T(100.3) }, { g: down, priceTicks: T(50) }];
+    const f = guard(accountMargin(grids, 10_000), grids);
+    expect(f).toEqual([{ kind: "grid-over-budget", gridIndex: 1, budgetLeftUsd: expect.closeTo(-216.1, 9), maintenanceUsd: expect.closeTo(49.8, 9) }]);
+    // at the budget liquidation price (55.45) budget left meets maintenance: just above it, nothing
+    expect(gridMargin(down, T(88), 2000).liqDown).toBeCloseTo(55.45, 2);
+    expect(guard(accountMargin([{ g: down, priceTicks: T(55.5) }], 10_000), [{ g: down, priceTicks: T(55.5) }])).toEqual([]);
+    expect(guard(accountMargin([{ g: down, priceTicks: T(55.4) }], 10_000), [{ g: down, priceTicks: T(55.4) }])).toEqual([{ kind: "grid-over-budget", gridIndex: 0, budgetLeftUsd: expect.any(Number), maintenanceUsd: expect.any(Number) }]);
+  });
+
+  it("a grid with no inventory never has used up its budget, whatever its budget left", () => {
+    const broke = { ...g, feesUsd: 5000 }; // budget left 2000 − 5000 < 0, but nothing held
+    expect(gridMargin(broke, T(100.3), 2000).budgetLeftUsd).toBeLessThan(0);
+    expect(guard(accountMargin([{ g: broke, priceTicks: T(100.3) }], 10_000), [{ g: broke, priceTicks: T(100.3) }]).filter((f) => f.kind === "grid-over-budget")).toEqual([]);
   });
 });

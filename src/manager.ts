@@ -1,19 +1,18 @@
-import type { Alerts } from "./alerts.js";
+import type { Alert, Alerts } from "./alerts.js";
 import { type CloseResult, Engine, type EngineDeps } from "./engine.js";
 import type { TxStatus } from "./chain/send.js";
 import { MarketFeed } from "./feed.js";
 import type { GridConfig, GridState } from "./grid.js";
-import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, gridDeps, gridView, msg, stateOf } from "./managed.js";
+import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, STILL_STARTING, gridDeps, gridView, msg, starting, stateOf } from "./managed.js";
 import { type Found, type RepairHost, clearOrphan, closeExtras, settleOpenTxs } from "./repair.js";
 import { type ResumeHost, closeFailed, resumeLate, resumed, retryResume } from "./resume.js";
 import { allocatedUsd } from "./margin.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import type { StoredGrid } from "./store/store.js";
 import type { MarketTrade, StreamFill, StreamStatus } from "./stream.js";
+import { type AccountWatch, accountWatch, watchedEngine } from "./watch.js";
 
 export type { ChainDeps, GridNote, GridView } from "./managed.js";
-
-const STILL_STARTING = "the grid is still starting up; try again in a moment";
 
 /**
  * Every grid of the account, one per market. Owns their engines (one per grid, for its whole life) and
@@ -32,7 +31,12 @@ export class GridManager {
   /** By grid id, what `settleOpenTxs` found: its highest confirmed slot, and whether a transaction is still unknown. */
   private found: Found = new Map();
 
-  constructor(private readonly o: ManagerOptions) {}
+  /** The account guard, funding rows and P&L snapshots (`watch.ts`). */
+  private readonly watch: AccountWatch;
+
+  constructor(private readonly o: ManagerOptions) {
+    this.watch = accountWatch(o, () => this.grids, (line) => this.print(line));
+  }
 
   private print(line: string) {
     (this.o.print ?? console.log)(line);
@@ -50,7 +54,9 @@ export class GridManager {
 
   private create(symbol: string, stored: StoredGrid | null): Grid {
     const m = this.o.markets().find((x) => x.symbol === symbol);
-    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, closing: false, failed: false, chain: null, viewError: null, pushError: null };
+    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, closing: false, failed: false, chain: null, viewError: null, pushError: null,
+      // loaded already halted: it halted before this process, and the account's margin now says nothing of why
+      marginLowHalt: stored?.state.status === "halted" ? false : null };
     g.engine = new Engine(this.deps(g));
     return g;
   }
@@ -61,6 +67,7 @@ export class GridManager {
       chain: (gridId, market) => this.o.engineDeps(g.symbol, gridId, market),
       marketOf: () => this.marketOf(g),
       othersAllocated: () => this.allocated() - this.share(g),
+      ...(this.o.fetchFunding ? { funding: (s: string, since: number) => this.watch.fundingSince(s, since) } : {}),
       event: (kind, message, t) => this.event(g, kind, message, t),
       raise: (kind, message) => this.raise(kind, message, g),
       sync: () => this.sync(),
@@ -101,6 +108,7 @@ export class GridManager {
    * idle. Never throws.
    */
   private sync() {
+    for (const g of this.grids) this.watch.noteHalt(g);
     if (this.resuming || this.closed) return;
     try {
       const want = this.grids.filter((g) => g.id !== null && !g.waiting && !g.failed && FOLLOWED.includes(this.status(g)));
@@ -118,10 +126,9 @@ export class GridManager {
       const added = want.filter((g) => !g.feed);
       const before = want.length - added.length;
       added.forEach((g, j) => {
-        const engine = g.engine;
         g.feed = new MarketFeed({
           symbol: g.symbol,
-          engine,
+          engine: watchedEngine(this.watch, g),
           checkEveryMs: this.o.bookCheckMs,
           offsetMs: Math.round(((before + j) * this.o.bookCheckMs) / want.length),
           soonMs: this.o.soonMs,
@@ -153,6 +160,7 @@ export class GridManager {
     }
     g.feed?.close();
     this.grids = this.grids.filter((x) => x !== g);
+    this.watch.stopped(g);
     this.sync();
     this.o.hub.changed();
   }
@@ -189,8 +197,7 @@ export class GridManager {
   /** What a late or failed resume (`resume.ts`) may use of this manager. */
   private resumeHost(): ResumeHost {
     return {
-      store: this.o.store,
-      ...(this.o.setTimer ? { setTimer: this.o.setTimer } : {}),
+      ...this.o,
       closed: () => this.closed,
       event: (g, kind, message) => this.event(g, kind, message),
       sync: () => this.sync(),
@@ -255,16 +262,11 @@ export class GridManager {
     };
   }
 
-  /** Its resume is waiting or in flight, its Close position as a failed resume is, or (a Start's grid) its engine holds no state yet. */
-  private starting(g: Grid): boolean {
-    return g.waiting !== null || g.resuming || g.closing || (!g.failed && g.engine.current() === null);
-  }
-
   async stop(id: number, opts: { close?: boolean }): Promise<{ ok: true; closed?: CloseResult } | { error: string; status: 404 | 409 }> {
     const g = this.grids.find((x) => x.id === id);
     if (!g) return { error: `no live grid ${id}`, status: 404 };
     // nothing is reported done for a grid whose engine holds no state: try again once it has
-    if (this.starting(g)) return { error: STILL_STARTING, status: 409 };
+    if (starting(g)) return { error: STILL_STARTING, status: 409 };
     if (g.failed) {
       await retryResume(this.resumeHost(), g);
       if (g.failed) return { error: `grid #${id} could not be loaded (see the log); Close position cancels its orders and closes the position`, status: 409 };
@@ -281,7 +283,7 @@ export class GridManager {
     if (!this.o.markets().some((m) => m.symbol === symbol)) return Promise.resolve({ status: 400, error: `unknown market ${symbol}` });
     const here = () => this.grids.find((g) => g.symbol === symbol);
     const g = here();
-    if (g && this.starting(g)) return Promise.resolve({ status: 409, error: STILL_STARTING });
+    if (g && starting(g)) return Promise.resolve({ status: 409, error: STILL_STARTING });
     if (g?.failed) return closeFailed(this.resumeHost(), g, symbol);
     if (g) return g.engine.closePosition(symbol);
     // one at a time with Starts, so a Start on this market never runs beside it
@@ -296,12 +298,15 @@ export class GridManager {
     return this.grids.flatMap((g) => gridView(g, (m) => this.event(g, "error", m)) ?? []).sort((a, b) => a.id - b.id);
   }
 
+  /** The account guard's alerts as of its last run. */
+  guardAlerts(): Alert[] {
+    return this.watch.list();
+  }
+
   /** The state push could not build this grid's entry (its stored state is malformed): its event, once until the error changes. */
   pushFailed(id: number, message: string): void {
     const g = this.grids.find((x) => x.id === id);
-    if (!g || g.pushError === message) return;
-    g.pushError = message;
-    this.event(g, "error", `could not show the grid on the page: ${message}`);
+    if (g && g.pushError !== message) this.event(g, "error", `could not show the grid on the page: ${(g.pushError = message)}`);
   }
 
   private feedOf(symbol: string): MarketFeed | null {

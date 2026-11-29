@@ -17,7 +17,8 @@ export interface EventRow { id: number; gridId: number; kind: string; message: s
 export interface OrderTxRow { id: number; gridId: number; kind: "place" | "cancel" | "close"; signature: string; status: "sent" | "confirmed" | "failed" | "unknown"; levels: number[]; fast: boolean; computeUnits: number | null; microLamports: number | null; slot: number | null; error: string | null; sentAt: number; settledAt: number | null }
 export interface AlertRow { id: number; accountId: number; gridId: number | null; kind: string; message: string; at: number }
 export interface UsageRow { minute: number; symbol: string; dimension: "kind" | "purpose"; key: string; calls: number; bytes: number; billableCalls: number }
-export interface FundingRow { symbol: string; at: number; paymentUsd: number; ratePct: number; positionSize: number }
+/** One funding payment of the account: `ratePct` and `positionSize` as Phoenix gives them (null when it doesn't). */
+export interface FundingRow { symbol: string; at: number; paymentUsd: number; ratePct: number | null; positionSize: number | null }
 export interface Page { limit: number; before?: number }
 export interface Store {
   /** The account's id, creating its row if missing (its trader and signer are updated if they changed). */

@@ -4,6 +4,7 @@ import { type TxLog, type TxTag, placeResult, recordedSend, txLogOf } from "../s
 import type { OurOrder, PlaceAction } from "../src/grid.js";
 import { LiveHub } from "../src/live.js";
 import { type ChainDeps, GridManager } from "../src/manager.js";
+import type { ManagerOptions } from "../src/managed.js";
 import type { PerpMarket } from "../src/phoenix/types.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
 import type { Store } from "../src/store/store.js";
@@ -165,7 +166,7 @@ export function manualTimers() {
   return { t, setTimer, fire, live: () => t.list.filter((x) => x.live) };
 }
 
-export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: Store; maxGrids?: number; accountId?: number; markets?: () => PerpMarket[]; writes?: { push(what: string, write: () => Promise<void>): void } } = {}) {
+export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: Store; maxGrids?: number; accountId?: number; markets?: () => PerpMarket[]; writes?: { push(what: string, write: () => Promise<void>): void }; extra?: Partial<ManagerOptions> } = {}) {
   const chain = o.chain ?? fakeChain();
   const store = o.store ?? new MemoryStore();
   await store.upsertMarkets([SOL, BTC, ETH], 0);
@@ -175,6 +176,8 @@ export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: S
   const hub = new LiveHub({ snapshot: () => ({}), now: () => 0 });
   const alerts: string[] = [];
   const account = new AccountReader(chain.readAccount, () => chain.now);
+  /** Every line the manager printed. */
+  const printed: string[] = [];
   const writes = o.writes ?? { push: (_what: string, write: () => Promise<void>) => void write().catch(() => undefined) };
   const mgr = new GridManager({
     store,
@@ -190,9 +193,11 @@ export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: S
     writes,
     setTimer: timers.setTimer,
     print: (line) => {
+      printed.push(line);
       for (const x of Object.values(chain.markets)) if (line.includes(` ${x.market.symbol} `)) x.logs.push(line);
     },
+    ...o.extra,
   });
-  return { chain, store, accountId, stream, timers, hub, alerts, account, mgr };
+  return { chain, store, accountId, stream, timers, hub, alerts, account, mgr, printed };
 }
 

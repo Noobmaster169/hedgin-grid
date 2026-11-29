@@ -23,7 +23,7 @@ describe("the API's sources", () => {
     const { src, mgr } = await api();
     expect(Object.keys(botState(src)).sort()).toEqual(["account", "alerts", "bookCheckSeconds", "grids", "live", "maxGrids"]);
     // before anything was read: no collateral, nothing allocated
-    expect(botState(src).account).toEqual({ vault: "V", trader: "TR", collateralUsd: null, allocatedUsd: 0, freeUsd: null, initialMarginUsd: 0, at: null });
+    expect(botState(src).account).toEqual({ vault: "V", trader: "TR", collateralUsd: null, allocatedUsd: 0, freeUsd: null, initialMarginUsd: 0, equityUsd: null, cancelMarginUsd: 0, maintenanceMarginUsd: 0, at: null });
     await mgr.start(cfg("SOL"));
     const s = botState(src) as unknown as Record<string, unknown>;
     for (const old of ["grid", "pnl", "view", "fills", "vault", "trader", "sync", "markTicks", "id", "tradesSymbol"]) expect(s).not.toHaveProperty(old);
@@ -48,15 +48,44 @@ describe("the API's sources", () => {
     expect(b!.margin).toEqual(gridMargin({ ...b!.grid, appliedSeqs: [] }, T(100), 700));
     expect(a!.log.length).toBeGreaterThan(0);
     expect(s.alerts.map((x) => [x.kind, x.gridId])).toEqual([["halt", btc.id]]);
-    expect(s.account).toEqual({ vault: "V", trader: "TR", collateralUsd: 3000, allocatedUsd: mgr.allocated(), freeUsd: 3000 - mgr.allocated(), initialMarginUsd: a!.margin!.initialMarginUsd + b!.margin!.initialMarginUsd, at: expect.any(Number) });
+    const im = a!.margin!.initialMarginUsd + b!.margin!.initialMarginUsd;
+    const floating = s.grids.reduce((x, g) => x + g.pnl!.floatingUsd, 0);
+    expect(s.account).toEqual({ vault: "V", trader: "TR", collateralUsd: 3000, allocatedUsd: mgr.allocated(), freeUsd: 3000 - mgr.allocated(), initialMarginUsd: im, equityUsd: 3000 + floating, cancelMarginUsd: 0.75 * im, maintenanceMarginUsd: 0.5 * im, at: expect.any(Number) });
     expect(s.account.allocatedUsd).toBeGreaterThan(0);
+    // the account's totals are margin.ts's, over the grids pushed at their marks
+    const views = mgr.live();
+    expect(s.account).toMatchObject(accountMargin(views.map((v) => ({ g: v.state, priceTicks: v.markTicks })), 3000));
     mgr.close();
   });
 
-  it("the account's totals: free collateral null before a read; a grid with no margin yet adds 0 to the initial margin", () => {
-    const m = { initialMarginUsd: 40 } as Parameters<typeof accountMargin>[0]["margins"][number];
-    expect(accountMargin({ collateralUsd: null, allocatedUsd: 100, margins: [] })).toEqual({ freeUsd: null, initialMarginUsd: 0 });
-    expect(accountMargin({ collateralUsd: 1000, allocatedUsd: 300, margins: [m, null, m] })).toEqual({ freeUsd: 700, initialMarginUsd: 80 });
+  it("before the first account read: free collateral and equity are null, the margins are still the grids'", async () => {
+    const { src, mgr, account } = await api();
+    await mgr.start(cfg("SOL"));
+    mgr.connected(); // a book check: the grid has a price
+    await flush();
+    const before = { ...src, account: { last: () => null, lastAt: () => null } };
+    const s = botState(before);
+    expect(s.account).toMatchObject({ collateralUsd: null, freeUsd: null, equityUsd: null, allocatedUsd: mgr.allocated() });
+    expect(s.account.initialMarginUsd).toBeGreaterThan(0);
+    expect(s.account.cancelMarginUsd).toBeCloseTo(0.75 * s.account.initialMarginUsd, 9);
+    expect(account.last()).not.toBeNull();
+    mgr.close();
+  });
+
+  it("the account guard's alerts are in the push while they hold", async () => {
+    const { src, mgr, chain } = await api();
+    await mgr.start(cfg("SOL"));
+    chain.collateral = 400;
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(botState(src).alerts.map((a) => [a.id, a.gridId])).toEqual([["over-allocated", null]]);
+    chain.collateral = 3000;
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(botState(src).alerts).toEqual([]);
+    mgr.close();
   });
 
   it("alerts carry their grid's id", async () => {

@@ -19,6 +19,7 @@ const FRESH_MS = 1_000;
 export class AccountReader {
   private inflight: { minSlot: number; p: Promise<AccountSnapshot> }[] = [];
   private cached: { s: AccountSnapshot; at: number } | null = null;
+  private listeners: ((s: AccountSnapshot) => void)[] = [];
 
   constructor(
     private readonly readFn: (minSlot: number) => Promise<AccountSnapshot>,
@@ -44,10 +45,23 @@ export class AccountReader {
       (s) => {
         done();
         if (!this.cached || s.slot >= this.cached.s.slot) this.cached = { s, at };
+        const newest = this.cached!.s;
+        for (const l of this.listeners) {
+          try {
+            l(copy(newest));
+          } catch {
+            // a listener's trouble is its own: the read's callers still get their snapshot
+          }
+        }
       },
       done,
     );
     return entry.p;
+  }
+
+  /** `fn` is called after every good read (once per read, however many callers share it) with the newest snapshot, before the read's callers resume. */
+  onRead(fn: (s: AccountSnapshot) => void): void {
+    this.listeners.push(fn);
   }
 
   /** The newest snapshot read, or null before the first one. */

@@ -14,9 +14,9 @@ export function AccountModal({ open, onClose, account, budgetLeftUsd, view }: { 
   const lines: Line[] = [
     { label: "Collateral", bot: usd(account?.collateralUsd), phoenix: usd(view?.collateral) },
     { label: "Initial margin", bot: usd(account?.initialMarginUsd), phoenix: usd(m?.initialMargin), hint: "What is reserved for positions and resting orders. The bot's figure covers its grids only; Phoenix's covers the whole account, so a position held outside the grids makes them differ." },
-    { label: "Portfolio value", bot: null, phoenix: usd(view?.equity) },
-    { label: "Maintenance margin", bot: null, phoenix: usd(m?.maintenanceMargin), hint: "Below this the account is liquidated" },
-    { label: "Cancel margin", bot: null, phoenix: usd(m?.cancelMargin), hint: "Below this Phoenix cancels the account's orders" },
+    { label: "Equity (est.)", bot: usd(account?.equityUsd), phoenix: usd(view?.equity), hint: "The bot's: collateral plus its grids' floating P&L, an estimate over its grids only. Phoenix's: its portfolio value, the figure it enforces with." },
+    { label: "Maintenance margin (est.)", bot: usd(account?.maintenanceMarginUsd), phoenix: usd(m?.maintenanceMargin), hint: "Below this the account is liquidated. The bot's is half its initial margin, over its grids only." },
+    { label: "Cancel margin (est.)", bot: usd(account?.cancelMarginUsd), phoenix: usd(m?.cancelMargin), hint: "Below this Phoenix cancels every resting order of the account. The bot's is three quarters of its initial margin, over its grids only; it warns when equity comes within a quarter of it." },
     { label: "Risk state", bot: null, phoenix: m?.riskState ?? "--" },
     { label: "Set aside for grids", bot: usd(account?.allocatedUsd), phoenix: null, hint: "The running grids' budgets plus what they have made or paid so far" },
     { label: "Free", bot: usd(account?.freeUsd), phoenix: null, hint: "Collateral − set aside: what a new grid may take" },

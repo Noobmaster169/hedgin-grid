@@ -3,10 +3,10 @@ import type { Alerts } from "./alerts.js";
 import type { Engine, EngineDeps, EngineView, LogKind } from "./engine.js";
 import type { MarketFeed, SetTimer } from "./feed.js";
 import type { GridPnl, GridState } from "./grid.js";
-import { type GridMargin, gridMargin } from "./margin.js";
+import { type GridMargin, type guard, gridMargin } from "./margin.js";
 import type { LiveHub } from "./live.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { LiveGridExists, type Store, type StoredGrid } from "./store/store.js";
+import { type FundingRow, LiveGridExists, type Store, type StoredGrid } from "./store/store.js";
 import type { WriteQueue } from "./store/writeQueue.js";
 import type { FillStream } from "./stream.js";
 
@@ -21,9 +21,10 @@ export type GridNote = "resuming" | "resume-failed" | "view-error";
  * resume finished with no state (an unreadable row, a store that did not answer): listed with its stored
  * state, unmanaged, until its Stop resumes it or Close position closes it.
  */
-export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[]; resumeFailed: boolean; note?: GridNote }
+/** `markTicks`: the price its P&L is marked at (null before one, or for a failed resume). `marginLowHalt`: see `Grid`. */
+export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[]; resumeFailed: boolean; markTicks: number | null; note?: GridNote; marginLowHalt?: true }
 /** What `main` builds for one market: everything of `EngineDeps` that reaches the chain. The manager adds the rest. */
-export type ChainDeps = Omit<EngineDeps, "save" | "load" | "readPosition" | "allocated" | "requestCheck" | "log" | "alert" | "missedFills" | "changed">;
+export type ChainDeps = Omit<EngineDeps, "save" | "load" | "readPosition" | "allocated" | "requestCheck" | "log" | "alert" | "missedFills" | "changed" | "funding">;
 
 /** One grid the manager runs: its engine for its whole life, and its feed while it starts or runs. */
 export interface Grid {
@@ -60,12 +61,21 @@ export interface Grid {
   viewError: string | null;
   /** The last error building its entry of the state push (logged once until it changes). */
   pushError: string | null;
+  /** Halted: whether it halted on an empty book while the account's margin was low (null until looked at; see `AccountWatch.noteHalt`). */
+  marginLowHalt: boolean | null;
 }
 
 export const OCCUPYING: readonly (GridState["status"] | undefined)[] = ["starting", "running", "halted"];
 export const FOLLOWED: readonly (GridState["status"] | undefined)[] = ["starting", "running"];
 const EMPTY_VIEW: EngineView = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
 export const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+export const STILL_STARTING = "the grid is still starting up; try again in a moment";
+
+/** Its resume is waiting or in flight, its Close position as a failed resume is, or (a Start's grid) its engine holds no state yet. */
+export function starting(g: Grid): boolean {
+  return g.waiting !== null || g.resuming || g.closing || (!g.failed && g.engine.current() === null);
+}
 
 /** The grid's state: its engine's, or the stored one while its resume waits (or failed). */
 export function stateOf(g: Grid): GridState | null {
@@ -92,11 +102,11 @@ export function gridView(g: Grid, logError: (message: string) => void): GridView
     const budget = grid.config.marginBudgetUsd;
     const margin = !g.failed && budget !== undefined && budget > 0 && s.markTicks !== null ? gridMargin(grid, s.markTicks, budget) : null;
     g.viewError = null;
-    return { id: g.id, state: grid, pnl: g.failed ? null : s.pnl, margin, view: s.view, log: s.fills, resumeFailed: g.failed, ...note(g) };
+    return { id: g.id, state: grid, pnl: g.failed ? null : s.pnl, margin, view: s.view, log: s.fills, resumeFailed: g.failed, markTicks: g.failed ? null : s.markTicks, ...note(g), ...(g.marginLowHalt ? { marginLowHalt: true as const } : {}) };
   } catch (e) {
     if (g.viewError !== msg(e)) logError(`could not compute the grid's P&L or margin: ${msg(e)}`);
     g.viewError = msg(e);
-    return { id: g.id, state: grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], resumeFailed: g.failed, ...note(g) };
+    return { id: g.id, state: grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], resumeFailed: g.failed, markTicks: null, ...note(g), ...(g.marginLowHalt ? { marginLowHalt: true as const } : {}) };
   }
 }
 
@@ -111,6 +121,8 @@ export interface DepsHost {
   marketOf(): PerpMarket;
   /** What the other grids claim of the collateral. */
   othersAllocated(): number;
+  /** The grid's funding since its start, from the stored rows (`AccountWatch.fundingSince`); absent: funding is not read. */
+  funding?(symbol: string, sinceMs: number): Promise<number | null>;
   event(kind: string, message: string, t?: number): void;
   raise(kind: Parameters<Alerts["raise"]>[0], message: string): void;
   sync(): void;
@@ -146,6 +158,7 @@ export function gridDeps(h: DepsHost, g: Grid): EngineDeps {
     },
     // a grid's Start is checked against what the other grids hold
     allocated: () => h.othersAllocated(),
+    ...(h.funding ? { funding: h.funding } : {}),
     requestCheck: () => g.feed?.checkSoon(),
     log: (l) => h.event(l.kind, l.msg, l.t),
     alert: (kind, message) => h.raise(kind, message),
@@ -182,4 +195,10 @@ export interface ManagerOptions {
   setTimer?: SetTimer;
   /** One line of output (stdout by default). */
   print?(line: string): void;
+  /** The account's funding events at or after `sinceMs`, from Phoenix's funding history; absent: funding is not read. */
+  fetchFunding?(sinceMs: number): Promise<FundingRow[]>;
+  /** The account guard (`margin.ts`'s by default; a test may replace it). */
+  guard?: typeof guard;
+  /** The clock of the account watch: funding reads, snapshots, the guard's alerts (Date.now by default). */
+  now?(): number;
 }

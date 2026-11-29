@@ -10,6 +10,35 @@ function chain() {
 const snap = (slot: number, lots = 5): AccountSnapshot => ({ slot, collateralUsd: 1000, positions: new Map([[1, lots]]) });
 
 describe("AccountReader", () => {
+  it("onRead is told once per good read, with the newest snapshot, before the callers resume; a throwing listener harms no caller; a failed read tells nobody", async () => {
+    const c = chain();
+    const r = new AccountReader(c.read, () => 0);
+    const seen: number[] = [];
+    const order: string[] = [];
+    r.onRead(() => {
+      throw new Error("listener broke");
+    });
+    r.onRead((s) => (seen.push(s.slot), order.push("listener")));
+    const a = r.read(10).then(() => order.push("caller"));
+    const b = r.read(10);
+    c.calls[0]!.resolve(snap(12));
+    await Promise.all([a, b]);
+    expect(seen).toEqual([12]);
+    expect(order).toEqual(["listener", "caller"]);
+    // an older read landing after a newer one: the listener still gets the newest
+    const old = r.read(20);
+    const newer = r.read(30);
+    c.calls[2]!.resolve(snap(31));
+    await newer;
+    c.calls[1]!.resolve(snap(20));
+    await old;
+    expect(seen).toEqual([12, 31, 31]);
+    const failed = r.read(40).catch(() => undefined);
+    c.calls[3]!.reject(new Error("rpc down"));
+    await failed;
+    expect(seen).toEqual([12, 31, 31]);
+  });
+
   it("three callers within one read share it", async () => {
     const c = chain();
     const r = new AccountReader(c.read, () => 0);

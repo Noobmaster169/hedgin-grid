@@ -5,8 +5,11 @@ import { MemoryStore } from "../src/store/memoryStore.js";
 import type { OrderTxRow, StoredGrid } from "../src/store/store.js";
 import { allocatedUsd } from "../src/margin.js";
 import { CFG, T } from "./fakeExchange.js";
-import { buildGrid, type GridState } from "../src/grid.js";
-import { BTC, ETH, SOL, flush, setup } from "./fakeChain.js";
+import { buildGrid, gridPnl, type GridState } from "../src/grid.js";
+import { Alerts } from "../src/alerts.js";
+import { guard } from "../src/margin.js";
+import { BTC, ETH, SOL, fakeChain, flush, setup } from "./fakeChain.js";
+import type { PerpMarket } from "../src/phoenix/types.js";
 
 const cfg = (symbol: string, over: Partial<GridConfig> = {}): GridConfig => ({ ...CFG, symbol, ...over });
 const placesOf = (p: PlaceAction[]) => p.map((a) => `${a.side}@${a.level}`);
@@ -815,3 +818,273 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 });
+
+describe("the account watch", () => {
+  const H = 3_600_000;
+  /** A clock the watch reads; tests move it. */
+  const clock = () => {
+    const c = { t: 1_700_000_000_000 + 10 * H, now: () => c.t };
+    return c;
+  };
+  /** Alerts as the page gets them, from the manager's views and its guard. */
+  const listed = (mgr: GridManager) =>
+    new Alerts(new MemoryStore(), 1, () => undefined).list({
+      grids: mgr.live().map((g) => ({ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason, marginLowHalt: g.marginLowHalt === true })),
+      guard: mgr.guardAlerts(),
+      stream: "live",
+      streamSince: 0,
+      now: 0,
+    });
+
+  it("the guard alerts and stops nothing", async () => {
+    const { chain, mgr } = await setup();
+    await mgr.start(cfg("SOL"));
+    await mgr.start(cfg("BTC"));
+    mgr.connected();
+    await flush();
+    expect(mgr.guardAlerts()).toEqual([]);
+    const cancels = [chain.markets.SOL!.cancels, chain.markets.BTC!.cancels];
+    // the vault lost collateral: $2,000 of budgets on $1,500
+    chain.collateral = 1500;
+    chain.now += 2_000; // past the reader's 1 s cache
+    mgr.connected();
+    await flush();
+    expect(mgr.guardAlerts()).toEqual([expect.objectContaining({ id: "over-allocated", kind: "over-allocated", dismissible: false, message: "Your grids' budgets no longer fit your collateral: $2000.00 is set aside but the vault has $1500.00 on Phoenix ($500.00 short). Add margin or stop a grid." })]);
+    expect(mgr.live().map((g) => g.state.status)).toEqual(["running", "running"]);
+    expect([chain.markets.SOL!.cancels, chain.markets.BTC!.cancels]).toEqual(cancels);
+    // a fill still gets its counter order
+    chain.markets.SOL!.placed = [];
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    expect(placesOf(chain.markets.SOL!.placed)).toEqual(["sell@10"]);
+    // margin added back: the alert clears with the next read
+    chain.collateral = 3000;
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.guardAlerts()).toEqual([]);
+    mgr.close();
+  });
+
+  it("all orders gone on both markets with margin low: each grid halts on its own, and the alert says why", async () => {
+    const { chain, mgr } = await setup();
+    await mgr.start(cfg("SOL"));
+    await mgr.start(cfg("BTC"));
+    mgr.connected();
+    await flush();
+    // each grid: 10 orders of 0.49 a side at $100 → initial 4.9 × 100 ÷ 25 = $19.60; both $39.20, cancel $29.40
+    chain.collateral = 30;
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.guardAlerts().map((a) => a.id)).toEqual(["over-allocated", "margin-low"]);
+    expect(mgr.guardAlerts()[1]!.message).toBe("Account margin is low: equity is about $30.00 and Phoenix cancels every resting order of the account below about $29.40. Add margin or stop a grid.");
+    // Phoenix cancels every order of the account
+    chain.markets.SOL!.book = [];
+    chain.markets.BTC!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    const views = mgr.live();
+    expect(views.map((g) => [g.state.config.symbol, g.state.status, g.state.haltKind])).toEqual([["SOL", "halted", "book"], ["BTC", "halted", "book"]]);
+    const halts = listed(mgr).filter((a) => a.kind === "halt");
+    expect(halts).toHaveLength(2);
+    for (const h of halts) expect(h.message.endsWith(" Phoenix cancels an account's orders when its equity falls below its cancel margin.")).toBe(true);
+    mgr.close();
+  });
+
+  it("orders gone with the margin fine: the halt alert says nothing of Phoenix's cancel", async () => {
+    const { chain, mgr } = await setup();
+    await mgr.start(cfg("SOL"));
+    mgr.connected();
+    await flush();
+    chain.markets.SOL!.book = [];
+    mgr.connected();
+    await flush();
+    const [halt] = listed(mgr).filter((a) => a.kind === "halt");
+    expect(halt!.message).toBe("SOL grid halted: none of our orders are on the book (wrong trader id?). Its orders were cancelled; the position is left open.");
+    mgr.close();
+  });
+
+  it("a grid loaded already halted on an empty book: its alert says nothing of Phoenix's cancel, whatever the margin now", async () => {
+    const store = new MemoryStore();
+    await store.upsertMarkets([SOL, BTC, ETH]);
+    const accountId = await store.ensureAccount({ vault: "v", trader: "t", signer: "s" });
+    const halted = { ...(buildGrid(CFG, SOL, 100.3, 1) as GridState), status: "halted" as const, haltKind: "book" as const, haltReason: "none of our orders are on the book (wrong trader id?)", traderId: 7 };
+    await store.createGrid(accountId, halted, { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 });
+    const { chain, mgr } = await setup({ store, accountId });
+    await mgr.resumeAll();
+    await mgr.start(cfg("BTC"));
+    mgr.connected(); // BTC gets its price
+    await flush();
+    chain.collateral = 1; // margin low from here on
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.guardAlerts().map((a) => a.id)).toContain("margin-low");
+    const [halt] = listed(mgr).filter((a) => a.kind === "halt");
+    expect(halt!.message.endsWith("the position is left open.")).toBe(true);
+    mgr.close();
+  });
+
+  it("a trade that moves a grid's P&L by more than 1% of its budget runs the guard; a smaller one doesn't", async () => {
+    let runs = 0;
+    const { chain, mgr } = await setup({ extra: { guard: (a, g) => (runs++, guard(a, g)) } });
+    await mgr.start(cfg("SOL"));
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0")); // 0.49 SOL long
+    await flush();
+    mgr.connected();
+    await flush();
+    const trade = (usd: number) => mgr.routeTrades("SOL", [{ signature: `t${usd}`, slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(usd), ours: false }]);
+    trade(100); // the baseline: the guard last ran at $100
+    const after = runs;
+    trade(80); // 0.49 × $20 = $9.80, under $10 (1% of $1,000)
+    expect(runs).toBe(after);
+    trade(79.5); // $10.045 from the baseline
+    expect(runs).toBe(after + 1);
+    mgr.close();
+  });
+
+  it("a throwing guard does not stop a grid's fills, and is logged once", async () => {
+    const { chain, mgr, printed } = await setup({ extra: { guard: () => { throw new Error("guard broke"); } } });
+    await mgr.start(cfg("SOL"));
+    mgr.connected();
+    await flush();
+    chain.markets.SOL!.placed = [];
+    mgr.routeTrades("SOL", [{ signature: "t1", slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(90), ours: false }]);
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    expect(placesOf(chain.markets.SOL!.placed)).toEqual(["sell@10"]);
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.live()[0]!.state.status).toBe("running");
+    expect(printed.filter((l) => l.includes("account guard: guard broke"))).toHaveLength(1);
+    mgr.close();
+  });
+
+  it("funding is stored once per market and hour and summed from the grid's start", async () => {
+    const c = clock();
+    const start = 1_700_000_000_000; // the fake chain's clock: both grids' startedAt
+    const ev = (symbol: string, at: number, paymentUsd: number) => ({ symbol, at, paymentUsd, ratePct: 0.001, positionSize: 1 });
+    const history = [ev("SOL", start - H, -9), ev("SOL", start + H, -0.5), ev("SOL", start + 2 * H, 0.25), ev("BTC", start + H, -2), ev("ETH", start + H, -1), ev("DOGE", start + H, -4)];
+    const asked: number[] = [];
+    const fetchFunding = async (since: number) => (asked.push(since), history.filter((e) => e.at >= since));
+    const { mgr, store, accountId } = await setup({ extra: { fetchFunding, now: c.now } });
+    await mgr.start(cfg("SOL"));
+    await mgr.start(cfg("BTC"));
+    mgr.connected();
+    await flush();
+    // no rows yet: from the oldest start; the hour before it is stored but not counted
+    expect(asked).toEqual([start]);
+    expect(await store.fundingSum(accountId, "SOL", 0, null)).toBeCloseTo(-0.25, 9);
+    expect(mgr.live().map((g) => [g.state.config.symbol, g.state.fundingUsd])).toEqual([["SOL", -0.25], ["BTC", -2]]);
+    // a minute later: from an hour before the newest row; the hours already stored are not stored twice
+    history.push(ev("SOL", start + 3 * H, -0.1));
+    c.t += 61_000;
+    mgr.connected();
+    await flush();
+    expect(asked).toEqual([start, start + H]);
+    expect(await store.fundingSum(accountId, "SOL", start, null)).toBeCloseTo(-0.35, 9);
+    expect(mgr.live().map((g) => [g.state.config.symbol, g.state.fundingUsd])).toEqual([["SOL", -0.35], ["BTC", -2]]);
+    // only the markets the bot lists are stored (ETH is not in this one's list, DOGE is not even in the store)
+    expect(await store.fundingSum(accountId, "ETH", 0, null)).toBe(0);
+    expect(await store.fundingSum(accountId, "BTC", start, null)).toBe(-2);
+    mgr.close();
+  });
+
+  it("funding is fetched at most once a minute across the grids' checks", async () => {
+    const c = clock();
+    let n = 0;
+    const { mgr } = await setup({ extra: { fetchFunding: async () => (n++, []), now: c.now } });
+    await mgr.start(cfg("SOL"));
+    await mgr.start(cfg("BTC"));
+    mgr.connected();
+    await flush();
+    mgr.connected();
+    await flush();
+    expect(n).toBe(1);
+    c.t += 59_000;
+    mgr.connected();
+    await flush();
+    expect(n).toBe(1);
+    c.t += 2_000;
+    mgr.connected();
+    await flush();
+    expect(n).toBe(2);
+    mgr.close();
+  });
+
+  it("the first read with no funding rows asks from the oldest live grid's start", async () => {
+    const asked: number[] = [];
+    const { mgr } = await setup({ extra: { fetchFunding: async (since) => (asked.push(since), []), now: clock().now } });
+    await mgr.start(cfg("SOL"));
+    await mgr.start(cfg("BTC"));
+    const engines = (mgr as unknown as { grids: { symbol: string; engine: { grid: GridState } }[] }).grids;
+    const btc = engines.find((g) => g.symbol === "BTC")!.engine;
+    btc.grid = { ...btc.grid, startedAt: 1_600_000_000_000 };
+    mgr.connected();
+    await flush();
+    expect(asked).toEqual([1_600_000_000_000]);
+    mgr.close();
+  });
+
+  it("a funding read that fails leaves each grid's figure as it is and is logged once in 10 minutes", async () => {
+    const c = clock();
+    let n = 0;
+    const { mgr, printed } = await setup({ extra: { fetchFunding: async () => (n++, Promise.reject(new Error("503"))), now: c.now } });
+    await mgr.start(cfg("SOL"));
+    // a figure from before the rows existed
+    const engine = (mgr as unknown as { grids: { engine: { grid: GridState } }[] }).grids[0]!.engine;
+    engine.grid = { ...engine.grid, fundingUsd: -3 };
+    for (let i = 0; i < 3; i++) {
+      mgr.connected();
+      await flush();
+      c.t += 61_000;
+    }
+    expect(n).toBe(3);
+    expect(mgr.live()[0]!.state.fundingUsd).toBe(-3);
+    expect(printed.filter((l) => l.includes("could not read Phoenix's funding history"))).toHaveLength(1);
+    mgr.close();
+  });
+
+  it("a snapshot is written at each check and at stop", async () => {
+    const c = clock();
+    const chain = fakeChain();
+    // the close's taker fill is read back: 0.49 sold at $100
+    const engineDeps = (symbol: string, id: () => number | null, market: () => PerpMarket) => ({ ...chain.deps(symbol, market, id), takerFill: async () => ({ side: "sell" as const, lots: 49, quoteUsd: 49 }) });
+    const { mgr, store } = await setup({ chain, extra: { now: c.now, engineDeps } });
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    mgr.connected();
+    await flush();
+    let snaps = await store.pnlSnapshots(sol.id, { limit: 10 });
+    expect(snaps).toEqual([{ at: c.t, markTicks: T(100), pnl: gridPnlOf(mgr, T(100)) }]);
+    c.t += 1_000;
+    await mgr.stop(sol.id, { close: true });
+    await flush();
+    snaps = await store.pnlSnapshots(sol.id, { limit: 10 });
+    expect(snaps).toHaveLength(2);
+    expect(snaps[0]!.at).toBe(c.t);
+    expect(snaps[0]!.pnl.positionLots).toBe(0); // after its close
+    mgr.close();
+  });
+
+  it("no snapshot for a grid with no price: its book showed no mid and no trade priced it", async () => {
+    const chain = fakeChain();
+    const engineDeps = (symbol: string, id: () => number | null, market: () => PerpMarket) => {
+      const d = chain.deps(symbol, market, id);
+      return { ...d, readBook: async (s: string, t: number, minSlot: number) => ({ ...(await d.readBook(s, t, minSlot)), midTicks: null }) };
+    };
+    const { mgr, store } = await setup({ chain, extra: { engineDeps, now: clock().now } });
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    mgr.connected();
+    await flush();
+    expect(mgr.live()[0]!.markTicks).toBeNull();
+    expect(await store.pnlSnapshots(sol.id, { limit: 10 })).toEqual([]);
+    mgr.close();
+  });
+});
+
+const gridPnlOf = (mgr: GridManager, ticks: number) => gridPnl(mgr.live()[0]!.state, ticks);

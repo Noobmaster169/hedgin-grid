@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { PHOENIX_API } from "../constants.js";
+import type { FundingRow } from "../store/store.js";
 import type { AssetClass, PerpMarket } from "./types.js";
 import { getJson } from "./http.js";
 
@@ -73,44 +74,49 @@ export async function fetchPhoenixMarkets(fetchFn: typeof fetch = fetch): Promis
 }
 
 const fundingPage = z.object({
-  events: z.array(z.object({ timestamp: z.string(), symbol: z.string(), fundingPayment: numish })),
+  events: z.array(z.object({ timestamp: z.string(), symbol: z.string(), fundingPayment: numish, fundingRatePercentage: numish.nullish(), positionSize: numish.nullish() })),
   nextCursor: z.string().nullish(),
   hasMore: z.boolean().default(false),
 });
 const FUNDING_PAGE = 100;
-const FUNDING_MAX_PAGES = 10;
+/** 5,000 events: about 200 days of one market's hourly funding. */
+const FUNDING_MAX_PAGES = 50;
 
-/** The sum of one market's funding payments at or after `sinceMs` in a page of Phoenix's history (newest first), and whether older pages could hold more. Pure. */
-export function sumFunding(raw: unknown, symbol: string, sinceMs: number): { usd: number; more: boolean; cursor: string | null } | null {
+/**
+ * The account's funding events at or after `sinceMs` in a page of Phoenix's history (newest first), and
+ * whether older pages could hold more. Null for a shape it doesn't know. Pure.
+ */
+export function fundingEvents(raw: unknown, sinceMs: number): { rows: FundingRow[]; more: boolean; cursor: string | null } | null {
   const r = fundingPage.safeParse(raw);
   if (!r.success) return null;
-  let usd = 0;
+  const rows: FundingRow[] = [];
   let reachedOlder = false;
   for (const e of r.data.events) {
     const t = Date.parse(e.timestamp);
     if (!Number.isFinite(t)) continue;
     if (t < sinceMs) reachedOlder = true;
-    else if (e.symbol === symbol) usd += e.fundingPayment;
+    else rows.push({ symbol: e.symbol, at: t, paymentUsd: e.fundingPayment, ratePct: e.fundingRatePercentage ?? null, positionSize: e.positionSize ?? null });
   }
-  return { usd, more: r.data.hasMore && !reachedOlder && !!r.data.nextCursor, cursor: r.data.nextCursor ?? null };
+  return { rows, more: r.data.hasMore && !reachedOlder && !!r.data.nextCursor, cursor: r.data.nextCursor ?? null };
 }
 
 /**
- * Funding the vault's position on `symbol` paid (−) or received (+) since `sinceMs`, from Phoenix's funding
- * history (one event per market per hour). Reads at most 10 pages; throws when the API can't be read.
+ * Every funding payment of the vault's positions at or after `sinceMs`, from Phoenix's funding history (one
+ * event per market per hour): paid (−) or received (+). Throws when the API can't be read, and when the
+ * history since then is longer than 50 pages (rather than return part of it).
  */
-export async function fetchFundingSince(vault: string, symbol: string, sinceMs: number, fetchFn: typeof fetch = fetch): Promise<number> {
-  let usd = 0;
+export async function fetchFundingEvents(vault: string, sinceMs: number, fetchFn: typeof fetch = fetch): Promise<FundingRow[]> {
+  const out: FundingRow[] = [];
   let cursor: string | null = null;
   for (let page = 0; page < FUNDING_MAX_PAGES; page++) {
     const raw = await getJson(`${PHOENIX_API}/v1/trader/${vault}/funding-history?limit=${FUNDING_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, fetchFn, { timeoutMs: 8_000 });
-    const part = sumFunding(raw, symbol, sinceMs);
+    const part = fundingEvents(raw, sinceMs);
     if (!part) throw new Error("Phoenix funding history has an unexpected shape");
-    usd += part.usd;
-    if (!part.more) break;
+    out.push(...part.rows);
+    if (!part.more) return out;
     cursor = part.cursor;
   }
-  return usd;
+  throw new Error(`Phoenix funding history since ${new Date(sinceMs).toISOString()} is longer than ${FUNDING_MAX_PAGES} pages`);
 }
 
 const statsLatest = z.object({ markets: z.array(z.object({ symbol: z.string(), mark_price: num }).passthrough()) });

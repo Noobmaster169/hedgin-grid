@@ -8,7 +8,7 @@ import { gridPhase } from "../../web/src/lib/gridsView.js";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
+const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, positionMarginUsd: 0, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
 const PNL = { matchedUsd: 1, feesUsd: 0.1, fundingUsd: 0, floatingUsd: 0, totalUsd: 0.9, positionLots: 0 };
 function grid(status: LiveGrid["grid"]["status"], over: Partial<LiveGrid> = {}): LiveGrid {
   return {
@@ -21,7 +21,7 @@ function grid(status: LiveGrid["grid"]["status"], over: Partial<LiveGrid> = {}):
     ...over,
   };
 }
-const state = (g: LiveGrid): BotState => ({ account: { vault: "v", trader: "t", collateralUsd: 1000, allocatedUsd: 100, freeUsd: 900, initialMarginUsd: 4, at: 0 }, grids: [g], alerts: [], live: { stream: "live", streamSince: 0, trades: {}, rpcProjected30dUsd: null }, bookCheckSeconds: 30, maxGrids: 5 });
+const state = (g: LiveGrid): BotState => ({ account: { vault: "v", trader: "t", collateralUsd: 1000, allocatedUsd: 100, freeUsd: 900, initialMarginUsd: 4, equityUsd: 1000, cancelMarginUsd: 3, maintenanceMarginUsd: 2, at: 0 }, grids: [g], alerts: [], live: { stream: "live", streamSince: 0, trades: {}, rpcProjected30dUsd: null }, bookCheckSeconds: 30, maxGrids: 5 });
 
 async function render(g: LiveGrid): Promise<{ text: string; buttons: string[]; done(): Promise<void> }> {
   const host = document.createElement("div");

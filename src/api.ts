@@ -26,7 +26,12 @@ export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; mar
 
 /** What `/api/state` and every server-sent event carry. */
 export interface BotState {
-  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; at: number | null };
+  /**
+   * The account's totals (`accountMargin`) over the grids pushed: `freeUsd` and `equityUsd` null before the first
+   * account read. `equityUsd`, `cancelMarginUsd` and `maintenanceMarginUsd` are the bot's estimates over its own
+   * grids, beside Phoenix's own figures.
+   */
+  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; at: number | null };
   /** Every live and halted grid, oldest first. */
   grids: LiveGrid[];
   alerts: Alert[];
@@ -37,7 +42,7 @@ export interface BotState {
 
 /** Everything the API reads and acts through: `main` and the dev server build it from the same parts. */
 export interface ApiSources {
-  manager: Pick<GridManager, "live" | "allocated" | "start" | "stop" | "closePosition"> & Partial<Pick<GridManager, "pushFailed">>;
+  manager: Pick<GridManager, "live" | "allocated" | "start" | "stop" | "closePosition"> & Partial<Pick<GridManager, "pushFailed" | "guardAlerts">>;
   store: Pick<Store, "listGridSummaries" | "getGrid" | "fillsPage" | "events" | "pnlSnapshots">;
   accountId: number;
   account: Pick<AccountReader, "last" | "lastAt">;
@@ -70,17 +75,24 @@ function minimal(g: GridView): LiveGrid | null {
   return { id: g.id, grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], note: "view-error" };
 }
 
-/** Each grid's entry is built on its own: one that throws is shown as `minimal` (or left out), its error logged once. */
-function pushedAll(src: ApiSources, views: GridView[]): LiveGrid[] {
-  return views.flatMap((g) => {
+/**
+ * Each grid's entry is built on its own: one that throws is shown as `minimal` (or left out), its error logged
+ * once. `ok`: the views whose entry was built in full.
+ */
+function pushedAll(src: ApiSources, views: GridView[]): { grids: LiveGrid[]; ok: GridView[] } {
+  const ok: GridView[] = [];
+  const grids = views.flatMap((g) => {
     try {
-      return [pushed(g)];
+      const entry = pushed(g);
+      ok.push(g);
+      return [entry];
     } catch (e) {
       src.manager.pushFailed?.(g.id, msg(e));
       const m = minimal(g);
       return m ? [m] : [];
     }
   });
+  return { grids, ok };
 }
 
 /** A row of `GET /api/grids`. */
@@ -90,19 +102,20 @@ export interface GridRow { id: number; grid: GridSummaryState; stoppedAt: number
 export function alertList(src: ApiSources, views: GridView[] = src.manager.live()): Alert[] {
   const live = src.hub.live();
   // a grid whose stored state can't be read is left out of the conditions (its entry says why)
-  const grids = views.flatMap((g) => (g.state?.config && typeof g.state.status === "string" ? [{ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason ?? null, resumeFailed: g.resumeFailed }] : []));
-  return src.alerts.list({ grids, stream: live.stream, streamSince: live.streamSince, now: (src.now ?? Date.now)() });
+  const grids = views.flatMap((g) => (g.state?.config && typeof g.state.status === "string" ? [{ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason ?? null, resumeFailed: g.resumeFailed, marginLowHalt: g.marginLowHalt === true }] : []));
+  return src.alerts.list({ grids, guard: src.manager.guardAlerts?.() ?? [], stream: live.stream, streamSince: live.streamSince, now: (src.now ?? Date.now)() });
 }
 
 /** The full state push. Every margin figure comes from `margin.ts`: the grids' own and the account's totals. */
 export function botState(src: ApiSources): BotState {
   const views = src.manager.live();
-  const grids = pushedAll(src, views);
+  const { grids, ok } = pushedAll(src, views);
   const collateralUsd = src.account.last()?.collateralUsd ?? null;
-  const allocatedUsd = src.manager.allocated();
-  const totals = accountMargin({ collateralUsd, allocatedUsd, margins: grids.map((g) => g.margin) });
+  // before the first read the totals are worked out on no collateral: only what doesn't depend on it is shown
+  const t = accountMargin(ok.map((g) => ({ g: g.state, priceTicks: g.markTicks })), collateralUsd ?? 0);
+  const known = collateralUsd !== null;
   return {
-    account: { vault: src.vault, trader: src.trader, collateralUsd, allocatedUsd, freeUsd: totals.freeUsd, initialMarginUsd: totals.initialMarginUsd, at: src.account.lastAt() },
+    account: { vault: src.vault, trader: src.trader, collateralUsd, allocatedUsd: t.allocatedUsd, freeUsd: known ? t.freeUsd : null, initialMarginUsd: t.initialMarginUsd, equityUsd: known ? t.equityUsd : null, cancelMarginUsd: t.cancelMarginUsd, maintenanceMarginUsd: t.maintenanceMarginUsd, at: src.account.lastAt() },
     grids,
     alerts: alertList(src, views),
     live: src.hub.live(),

@@ -5,7 +5,7 @@ import { PublicKey } from "@solana/web3.js";
 import { AccountReader, keepAccountRead } from "./account.js";
 import { readAccount, readBook, readMark, readRawTx, readTop, resolveTraderId } from "./book.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { fetchFundingSince, fetchPhoenixMarkets } from "./phoenix/api.js";
+import { fetchFundingEvents, fetchPhoenixMarkets } from "./phoenix/api.js";
 import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
 import { type TxTag, createCtx, placeResult, txLogOf } from "./ctx.js";
@@ -160,8 +160,6 @@ async function main() {
         ),
       readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => (own(s), readBook(conn, book(), id, minSlot)), symbol),
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-      // Phoenix's own funding history (its public API, not Triton): what the market's position paid or received
-      funding: (s, since) => fetchFundingSince(vault, own(s).symbol, since).catch(() => null),
       placePerTx: config.ordersPerTx,
     };
   };
@@ -188,7 +186,10 @@ async function main() {
     onConnect: () => manager?.connected(),
     log: (msg) => console.log(stamp(msg)),
   });
-  const grids = new GridManager({ store: store(), accountId, markets: () => markets, maxGrids: config.maxGrids, engineDeps, stream, account, hub, bookCheckMs: config.bookCheckSeconds * 1000, alerts, writes });
+  const grids = new GridManager({ store: store(), accountId, markets: () => markets, maxGrids: config.maxGrids, engineDeps, stream, account, hub, bookCheckMs: config.bookCheckSeconds * 1000, alerts, writes,
+    // Phoenix's own funding history (its public API, not Triton): stored per market and hour, summed per grid
+    fetchFunding: (since) => fetchFundingEvents(vault, since),
+  });
   manager = grids;
   const sources: ApiSources = { manager: grids, store: store(), accountId, account, hub, alerts, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, maxGrids: config.maxGrids };
   api = sources;
