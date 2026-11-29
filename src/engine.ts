@@ -191,7 +191,14 @@ export class Engine {
       await this.deps.save(this.grid, this.marks());
       const reports = this.unreported;
       this.unreported = [];
-      for (const report of reports) report();
+      // the save is committed: a report that throws must not make it look failed
+      for (const report of reports) {
+        try {
+          report();
+        } catch (e) {
+          this.log("error", `reporting what a book check found failed: ${msg(e)}`);
+        }
+      }
       this.deps.changed?.();
     });
     this.saving = next.catch(() => undefined);
@@ -540,6 +547,9 @@ export class Engine {
     {
       const g = this.grid;
       if (!g || g.status !== "running" || g.traderId === null) return;
+      // a stop-price attempt failed: its orders are off the book although the grid still runs in memory. A
+      // check would halt on the empty book or place orders beyond the stop; the stop is tried again instead
+      if (this.stopRetryAt !== 0) return;
       await this.settle();
       let { r, slot } = await this.readAndReconcile(g);
       if (r.actions.some((a) => a.kind === "halt")) {
@@ -548,14 +558,17 @@ export class Engine {
         ({ r, slot } = await this.readAndReconcile(g));
       }
       const prev = { grid: this.grid, marks: this.marks() };
+      const queued = this.unreported.length;
       this.absorb(g, r.state, slot);
+      const mine = this.unreported.slice(queued);
       try {
         await this.save();
       } catch (e) {
-        // nothing the check found is kept or acted on: the next check finds it again
+        // nothing the check found is kept or acted on: the next check finds it again. Reports queued
+        // before it (a stop whose save failed) stay for the next save that commits
         this.grid = prev.grid;
         this.setMarks(prev.marks);
-        this.unreported = [];
+        this.unreported = this.unreported.filter((r) => !mine.includes(r));
         throw e;
       }
       const places = r.actions.filter((a) => a.kind === "place").length;

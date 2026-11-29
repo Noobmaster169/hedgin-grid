@@ -1,100 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { PerpMarket } from "../src/phoenix/types.js";
-import { Engine, type EngineDeps } from "../src/engine.js";
-import { type GridState, type OurOrder, type PlaceAction, buildGrid } from "../src/grid.js";
-import type { SyncMarks } from "../src/store/store.js";
-
-// 1 tick = $0.01, 100 lots per base; grid 90–110, 20 levels, mark 100.3 → e0 = 10, size 49 lots
-const MARKET = { symbol: "SOL", assetId: 1, marketPubkey: "book", tickSize: 100, baseLotsDecimals: 2 } as PerpMarket;
-const CFG = { symbol: "SOL", lower: 90, upper: 110, levels: 20, usdPerOrder: 50 };
-const SIZE = 49;
-const T = (usd: number) => Math.round(usd * 100);
-
-/** An in-memory exchange: a book of our orders, a position, a slot clock and a saved grid. */
-function fakeExchange(opts: { saved?: GridState | null; sync?: SyncMarks; failPlaces?: number; mayHaveLanded?: boolean } = {}) {
-  let slot = 100;
-  let failPlaces = opts.failPlaces ?? 0;
-  const x = {
-    book: [] as OurOrder[],
-    position: 0,
-    saved: opts.saved ?? (null as GridState | null),
-    sync: opts.sync ?? ({ checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 } as SyncMarks),
-    /** Every status a save stored, in order. */
-    statuses: [] as GridState["status"][],
-    /** The order of saves and placements ("save", "place"). */
-    order: [] as string[],
-    placed: [] as PlaceAction[],
-    /** One entry per place transaction: how many orders it carried, and whether it skipped simulation. */
-    txs: [] as { n: number; fast: boolean }[],
-    cancels: 0,
-    logs: [] as string[],
-    bookMinSlots: [] as number[],
-    checkRequests: 0,
-    alerts: [] as string[],
-    missed: [] as [number, number][],
-    changes: 0,
-    closes: [] as string[],
-    positionMinSlots: [] as number[],
-    slot: () => slot,
-    /** A taker fills our order at `priceTicks` in full; returns the stream fill for it. */
-    fill(priceTicks: number, seq: string) {
-      const i = x.book.findIndex((o) => o.priceTicks === priceTicks);
-      const o = x.book.splice(i, 1)[0]!;
-      x.position += o.side === "buy" ? o.remainingLots : -o.remainingLots;
-      slot += 1;
-      return { seq, side: o.side, priceTicks, lots: o.remainingLots, slot, positionAfterLots: x.position };
-    },
-  };
-  const deps: EngineDeps = {
-    now: () => 1_700_000_000_000,
-    market: async () => MARKET,
-    mark: async () => 100.3,
-    place: async (actions, o) => {
-      x.order.push("place");
-      x.txs.push({ n: actions.length, fast: o?.fast === true });
-      if (failPlaces > 0) {
-        failPlaces--;
-        return { ok: false, error: "custom program error", ...(opts.mayHaveLanded ? {} : { landed: "no" as const }) };
-      }
-      for (const a of actions) {
-        x.placed.push(a);
-        x.book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots });
-      }
-      slot += 1;
-      return { ok: true, signature: `sig${x.placed.length}`, slot };
-    },
-    resolveTraderId: async () => 7,
-    closeMarket: async (sym, side, lots) => {
-      x.closes.push(`${sym} ${side} ${lots}`);
-      x.position += side === "buy" ? lots : -lots;
-      slot += 1;
-      return { ok: true, signature: `close${x.closes.length}`, slot };
-    },
-    takerFill: async () => null,
-    requestCheck: () => void x.checkRequests++,
-    alert: (kind, msg) => void x.alerts.push(`${kind}: ${msg}`),
-    missedFills: (n, since) => void x.missed.push([n, since]),
-    changed: () => void x.changes++,
-    cancelAll: async () => {
-      x.cancels++;
-      x.book = [];
-      slot += 1;
-      return slot;
-    },
-    readBook: async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
-    readPosition: async (_s, minSlot) => (x.positionMinSlots.push(minSlot), { positionLots: x.position, collateralUsd: 1000, slot }),
-    save: async (s, sync) => {
-      x.order.push("save");
-      x.saved = JSON.parse(JSON.stringify(s)) as GridState;
-      x.sync = { ...sync };
-      x.statuses.push(s.status);
-    },
-    load: async () => (x.saved ? { state: JSON.parse(JSON.stringify(x.saved)) as GridState, sync: { ...x.sync } } : null),
-    log: (l) => x.logs.push(l.msg),
-    sleep: async () => undefined,
-  };
-  return { x, deps };
-}
+import { Engine } from "../src/engine.js";
+import { type GridState, type PlaceAction, buildGrid } from "../src/grid.js";
+import { CFG, fakeExchange, MARKET, SIZE, T } from "./fakeExchange.js";
 
 const placesOf = (p: PlaceAction[]) => p.map((a) => `${a.side}@${a.level}`);
 
@@ -1091,4 +998,68 @@ describe("Engine", () => {
     expect(x.missed).toHaveLength(1);
     expect(x.logs.filter((l) => /stream missed/.test(l))).toHaveLength(1);
   });
+
+  it("while a failed stop-price attempt waits to be tried again, a book check reads nothing and changes nothing", async () => {
+    const { x, deps } = fakeExchange();
+    let now = 1_000_000;
+    deps.now = () => now;
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    e.onPrice("SOL", T(87));
+    await e.check(); // lets the queued stop run; it cancels the orders and fails to store the stop
+    expect(x.book).toEqual([]);
+    expect(e.state().grid?.status).toBe("running");
+    deps.save = save;
+    const reads = x.bookMinSlots.length;
+    const placed = x.placed.length;
+    now += 1_000;
+    await e.check();
+    expect(x.bookMinSlots).toHaveLength(reads);
+    expect(x.placed).toHaveLength(placed);
+    expect(e.state().grid?.status).toBe("running");
+    // once the stop is tried again and stored, it completes
+    now += 30_000;
+    e.onPrice("SOL", T(87));
+    await e.check();
+    expect(e.state().grid?.status).toBe("stopped");
+  });
+
+  it("a report that throws after a committed save is logged and does not undo the save", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.fill(T(99), "missed:0");
+    deps.missedFills = () => {
+      throw new Error("alert broke");
+    };
+    await e.check();
+    expect(e.state().grid?.e).toBe(9);
+    expect(x.saved?.e).toBe(9);
+    expect(x.logs.join("\n")).toMatch(/alert broke/);
+    expect(x.logs.filter((l) => /stream missed/.test(l))).toHaveLength(0);
+  });
+
+  it("the reports of a stop whose save failed are delivered by the next successful save, past another failed one", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.fill(T(99), "missed:0");
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    await expect(e.stop()).rejects.toThrow("database down");
+    await e.check(); // its save fails too
+    expect(x.missed).toEqual([]);
+    deps.save = save;
+    await e.stop();
+    expect(x.saved?.status).toBe("stopped");
+    expect(x.missed).toHaveLength(1);
+    expect(x.logs.filter((l) => /stream missed/.test(l))).toHaveLength(1);
+  });
 });
+
