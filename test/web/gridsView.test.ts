@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { Alert, BotState, LiveGrid } from "../../web/src/lib/api.js";
 import { accountTotals, available, gridFor, gridPhase, stripChips } from "../../web/src/lib/gridsView.js";
 
-const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, positionMarginUsd: 0, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
+const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, positionMaintenanceUsd: 0, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
 const PNL = { matchedUsd: 1, feesUsd: 0.1, fundingUsd: 0, floatingUsd: 0, totalUsd: 0.9, positionLots: 0 };
 function grid(id: number, symbol: string, status: LiveGrid["grid"]["status"], over: Partial<LiveGrid> = {}, budget = 100): LiveGrid {
   return {

@@ -80,6 +80,7 @@ export function fakeChain() {
     fill(symbol: string, priceTicks: number, seq: string): StreamFill {
       const x = c.markets[symbol]!;
       const i = x.book.findIndex((o) => o.priceTicks === priceTicks);
+      if (i < 0) throw new Error(`no order of ours rests on ${symbol} at ${priceTicks} ticks`);
       const o = x.book.splice(i, 1)[0]!;
       trade(x, o.side === "buy" ? o.remainingLots : -o.remainingLots, o.priceTicks);
       slot += 1;

@@ -2,7 +2,7 @@
 // The grid, its order size and every margin and liquidation figure come from the bot's own buildGrid and
 // gridMargin (the numbers Start enforces); only the fee-per-trip figures are worked out here.
 import { buildGrid, notionalUsd, usdPerTick } from "../../../src/grid.js";
-import { gridMargin } from "../../../src/margin.js";
+import { fitsFree, gridMargin } from "../../../src/margin.js";
 import { usd } from "./format.js";
 
 export interface Estimate {
@@ -105,7 +105,8 @@ export function fundsProblem(investment: number, account: { equityUsd: number | 
   if (!Number.isFinite(investment)) return null;
   // before the bot has read the vault, Start reads it and checks the budget itself
   if (account.freeUsd === null || account.equityUsd === null) return null;
-  if (investment <= account.freeUsd) return null;
+  // the bot's own test, to the cent: a budget typed as the free amount shown fits
+  if (fitsFree(investment, account.freeUsd)) return null;
   const held = `${usd(account.allocatedUsd)} of the account's ${usd(account.equityUsd)} equity is set aside for the running grids.`;
   if (account.freeUsd <= 0) return `Nothing is free: ${held}`;
   return `Investment is more than the ${usd(account.freeUsd)} that is free. ${held}`;

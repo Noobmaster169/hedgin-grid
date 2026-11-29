@@ -40,7 +40,7 @@ export interface Alert { id: string; kind: "halt" | "resume-failed" | "stream-do
 /** The bot's view of a grid's market: the last book mid, its position and the account's collateral, and when it was read. */
 export interface GridView { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null }
 /** A grid's margin, from the bot's src/margin.ts (`initialMarginUsd`/`requiredMarginUsd` are NaN, sent as null, when max leverage is unknown). */
-export interface GridMargin { longLots: number; shortLots: number; initialMarginUsd: number; positionMarginUsd: number; requiredMarginUsd: number; requiredSide: "long" | "short"; requiredPriceUsd: number; budgetLeftUsd: number; liqDown: number | null; liqUp: number | null; leverage: number }
+export interface GridMargin { longLots: number; shortLots: number; initialMarginUsd: number; positionMaintenanceUsd: number; requiredMarginUsd: number; requiredSide: "long" | "short"; requiredPriceUsd: number; budgetLeftUsd: number; liqDown: number | null; liqUp: number | null; leverage: number }
 /** A line of a grid's log, oldest first. */
 export interface LogLine { t: number; kind?: string; msg: string }
 /**
@@ -51,7 +51,10 @@ export type GridNote = "resuming" | "resume-failed" | "view-error";
 /** A live or halted grid in the state push: `grid.fills` holds its newest 100 fills (the rest: `api.fills`). */
 export interface LiveGrid { id: number; grid: GridStateJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView; log: LogLine[]; note?: GridNote }
 export interface BotState {
-  /** `collateralUsd`/`at`: the last account read (null before the first); `freeUsd` = collateral − allocated. */
+  /**
+   * `collateralUsd`/`at`: the last account read (null before the first). `allocatedUsd`: what the grids' budgets
+   * hold now (each budget left, halted grids' included); `freeUsd` = equity − allocated (src/margin.ts `accountMargin`).
+   */
   /** `equityUsd` (null before the first read), `cancelMarginUsd`, `maintenanceMarginUsd`: the bot's estimates over its own grids. */
   account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; at: number | null };
   /** Every live and halted grid, oldest first. */

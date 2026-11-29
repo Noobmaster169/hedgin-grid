@@ -880,6 +880,62 @@ describe("the account watch", () => {
     mgr.close();
   });
 
+  it("a halted grid keeps its budget set aside: free is the same before and after the halt, and a Start asking for more is refused", async () => {
+    const { chain, mgr } = await setup();
+    await mgr.start(cfg("SOL")); // $1,000 of $3,000
+    let n = 0;
+    for (const p of [99, 98, 97, 96, 95, 94, 93, 92, 91, 90]) mgr.routeFill("SOL", chain.fill("SOL", T(p), `h${++n}:0`));
+    await flush();
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    const before = mgr.accountTotals().margin;
+    expect(before.freeUsd).toBeCloseTo(2000, 6);
+    // Phoenix cancels the grid's orders: it halts on an empty book, its 4.9 SOL kept
+    chain.markets.SOL!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.live()[0]!.state.status).toBe("halted");
+    const after = mgr.accountTotals().margin;
+    expect(after.equityUsd).toBeCloseTo(before.equityUsd, 6);
+    expect(after.allocatedUsd).toBeCloseTo(before.allocatedUsd, 6);
+    expect(after.freeUsd).toBeCloseTo(2000, 6);
+    expect(await mgr.start(cfg("BTC", { marginBudgetUsd: 2100 }))).toEqual({ error: expect.stringContaining("$2100.00 is more than the vault has free") });
+    expect(await mgr.start(cfg("BTC", { marginBudgetUsd: 2000 }))).toEqual({ ok: true, id: expect.any(Number) });
+    mgr.close();
+  });
+
+  it("a check that applies fills the account read already saw: no guard run in between sees one without the other, and free ends where it was", async () => {
+    const findings: string[] = [];
+    const { chain, mgr } = await setup({ extra: { guard: (a, g) => {
+      const f = guard(a, g);
+      findings.push(...f.map((x) => x.kind));
+      return f;
+    } } });
+    await mgr.start(cfg("SOL")); // $1,000 budget
+    chain.collateral = 1001; // $1 free
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    const free0 = mgr.accountTotals().margin.freeUsd;
+    expect(free0).toBeCloseTo(1, 6);
+    // the price is stale at 85 (a trade the grid saw), and ten buys fill without the stream reporting them
+    mgr.routeTrades("SOL", [{ signature: "stale", slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(85), ours: false }]);
+    await flush();
+    for (const p of [99, 98, 97, 96, 95, 94, 93, 92, 91, 90]) chain.fill("SOL", T(p), `m${p}:0`);
+    // read alone: equity would show the fills at 85 (−$46.55) while the grid's budget left does not, $45.55 short
+    findings.length = 0;
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.live()[0]!.state.e).toBe(0); // the check applied all ten
+    expect(findings).not.toContain("over-allocated");
+    expect(mgr.guardAlerts()).toEqual([]);
+    expect(mgr.accountTotals().margin.freeUsd).toBeCloseTo(free0, 6);
+    mgr.close();
+  });
+
   it("the guard alerts and stops nothing", async () => {
     const { chain, mgr } = await setup();
     await mgr.start(cfg("SOL"));

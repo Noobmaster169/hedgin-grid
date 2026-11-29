@@ -99,7 +99,7 @@ export class GridManager {
     return { margin: this.watch.totals(), read: this.o.account.last() !== null };
   }
 
-  /** What the starting and running grids' budgets hold now: each one's budget left (`accountMargin`). */
+  /** What the starting, running and halted grids' budgets hold now: each one's budget left (`accountMargin`). */
   allocated(): number {
     return this.watch.totals().allocatedUsd;
   }
@@ -188,7 +188,7 @@ export class GridManager {
     this.resuming = true;
     try {
       // each resume never rejects; their checks share the account read
-      await Promise.all(now.map((g) => g.engine.resume().finally(() => resumed(this.resumeHost(), g))));
+      await Promise.all(now.map((g) => this.watch.during(g, g.engine.resume()).finally(() => resumed(this.resumeHost(), g))));
     } finally {
       this.resuming = false;
       this.sync();

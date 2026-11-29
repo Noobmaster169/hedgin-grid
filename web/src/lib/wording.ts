@@ -6,10 +6,10 @@ export const LIQ_HINT =
   "Worked out as if this grid had only its own budget, with every order on that side filled. Your account is cross margin: Phoenix liquidates only when the whole account's equity falls below its maintenance margin. While every grid stays inside its own prices here and the budgets fit your account (Free is not negative), the account is not liquidated, so the real liquidation is at or beyond these prices. Phoenix's own figure for an open position is in the Position view. Phoenix cancels an account's resting orders when its equity falls below three quarters of its initial margin, which a grid reaches a little before this price. Fees on the fills in between are not included.";
 
 /** The bot's "Set aside" (`account.allocatedUsd`). */
-export const SET_ASIDE_HINT = "What the running grids' budgets hold right now: each budget plus what that grid has made or lost.";
+export const SET_ASIDE_HINT = "What your grids' budgets hold right now: each budget plus what that grid has made or lost. A halted grid keeps its budget set aside until you stop it.";
 /** The bot's "Free" and the setup form's "Available" (`account.freeUsd`). */
 export const FREE_HINT =
-  "The account's equity on Phoenix that no running grid's budget holds, as the bot last worked it out. It does not move when your grids trade; it changes when you add or withdraw collateral or start or stop a grid. The bot works it out again when you press Create.";
+  "The account's equity on Phoenix that no grid's budget holds, as the bot last worked it out. Your grids' own trading does not move it. It changes when you add or withdraw collateral, start or stop a grid, or when a position you already held on a grid's market gains or loses. The bot works it out again when you press Create.";
 
 export const RESERVED_LABEL = "Margin Phoenix reserves";
 export const RESERVED_HINT = "Phoenix sets aside margin for resting orders: the larger side's quantity at the mark price ÷ max leverage. It moves with the price.";

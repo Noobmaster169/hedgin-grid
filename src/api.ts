@@ -28,7 +28,7 @@ export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; mar
 export interface BotState {
   /**
    * The account's totals (`accountMargin`, the manager's: Start checks against the same): `freeUsd` and `equityUsd`
-   * null before the first account read. `allocatedUsd` is the running grids' budgets left, `freeUsd` the equity
+   * null before the first account read. `allocatedUsd` is the grids' budgets left (halted ones' included), `freeUsd` the equity
    * none of them holds. `equityUsd`, `cancelMarginUsd` and `maintenanceMarginUsd` are the bot's estimates over its
    * grids' markets, beside Phoenix's own figures.
    */

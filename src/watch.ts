@@ -30,6 +30,12 @@ const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
  * The account-wide watch beside the grids: the account guard (`margin.ts`), funding rows and P&L snapshots.
  * Nothing here stops, cancels or halts anything, and nothing here throws or waits into a grid's fill, check or
  * stop: a failure is logged and goes no further.
+ *
+ * The guard's figures are the newest account read beside the grids as they stand. Between a fill and the next
+ * read or book check, free is off in either direction by fill size × (the grid's price − the fill price). Fills
+ * the read saw but the grid has not applied yet (a book check finding missed fills) can make that large, so while
+ * any grid's check (or resume) is in flight the guard does not run on reads or prices: it runs once the check is
+ * done, with both sides in step.
  */
 export class AccountWatch {
   private alerts: Alert[] = [];
@@ -38,6 +44,8 @@ export class AccountWatch {
   /** By grid, its total P&L when the guard last ran. */
   private baseline = new WeakMap<object, number>();
   private guardError: string | null = null;
+  /** The grids whose book check or resume is in flight. */
+  private checking = new Set<object>();
   /** The last guard run that found `margin-low`, and whether the latest run still found it. */
   private lowAt: number | null = null;
   private lowNow = false;
@@ -92,9 +100,24 @@ export class AccountWatch {
     return this.lowNow || (this.lowAt !== null && this.now() - this.lowAt <= MARGIN_LOW_HALT_MS);
   }
 
-  /** Runs the guard on the grids as they are now and `collateralUsd` (the newest read's). Never throws. */
-  run(collateralUsd: number | null = this.o.collateral()): void {
-    if (collateralUsd === null) return;
+  /**
+   * A grid's book check or resume (`p`, which never rejects) is in flight: the guard waits for it, then runs.
+   * Returns `p`'s outcome.
+   */
+  during<T>(key: object, p: Promise<T>): Promise<T> {
+    this.checking.add(key);
+    return p.finally(() => {
+      this.checking.delete(key);
+      this.run(this.o.collateral(), true);
+    });
+  }
+
+  /**
+   * Runs the guard on the grids as they are now and `collateralUsd` (the newest read's). Not while a grid's check
+   * is in flight (`during`), unless `afterCheck`. Never throws.
+   */
+  run(collateralUsd: number | null = this.o.collateral(), afterCheck = false): void {
+    if (collateralUsd === null || (!afterCheck && this.checking.size > 0)) return;
     try {
       const grids = this.o.grids();
       const a = accountMargin(grids, collateralUsd);
@@ -136,7 +159,9 @@ export class AccountWatch {
   }
 
   /**
-   * A grid's funding since `sinceMs` (its start), from the stored rows; the history is read first, at most once a
+   * A grid's funding since `sinceMs` (its start), from the stored rows. Funding is per market, so on a market where
+   * you held a position before the grid started, that position's funding is counted with the grid's.
+   * The history is read first, at most once a
    * minute for the whole account. Null while the latest read failed (the grid's figure is left as it is).
    */
   async fundingSince(symbol: string, sinceMs: number): Promise<number | null> {
@@ -244,7 +269,7 @@ export function watchedEngine(w: AccountWatch, g: Grid): Pick<Engine, "onFill" |
       w.priced(g, e.current(), priceTicks);
     },
     check: () =>
-      e.check().then(() => {
+      w.during(g, e.check()).then(() => {
         const s = e.current();
         if (s?.status === "running") w.snapshot(g.id, s, w.markOf(g));
       }),

@@ -32,10 +32,11 @@ export interface GridMargin {
   /** What Phoenix reserves for this grid now: max(longLots, shortLots) in base × price ÷ max leverage. NaN when the market's max leverage is unknown. */
   initialMarginUsd: number;
   /**
-   * The initial margin of the grid's inventory alone, its resting orders left out: |inventory| in base × price ÷
-   * max leverage (0 with no inventory). NaN when the market's max leverage is unknown.
+   * The maintenance margin of the grid's inventory alone, its resting orders left out: |inventory| at the price ×
+   * the market's `maintenanceFraction` (0 with no inventory), the maintenance `liqDown`/`liqUp` are solved with.
+   * NaN when the market's maintenance is unknown.
    */
-  positionMarginUsd: number;
+  positionMaintenanceUsd: number;
   /**
    * The margin the grid must be able to post: each side's worst-case lots at the higher of the price and that
    * side's average order price (initial margin grows as the price runs through the side), over max leverage;
@@ -102,7 +103,7 @@ export function gridMargin(g: GridState, priceTicks: number, budgetUsd: number):
     longLots,
     shortLots,
     initialMarginUsd: maxLeverage ? worstUsd / maxLeverage : Number.NaN,
-    positionMarginUsd: p === 0 ? 0 : maxLeverage ? notionalUsd(mk, priceTicks, Math.abs(p)) / maxLeverage : Number.NaN,
+    positionMaintenanceUsd: p === 0 ? 0 : m !== undefined ? notionalUsd(mk, priceTicks, Math.abs(p)) * m : Number.NaN,
     requiredMarginUsd: maxLeverage ? req.usd / maxLeverage : Number.NaN,
     requiredSide: req.side,
     requiredPriceUsd: notionalUsd(mk, req.ticks, 10 ** mk.baseLotsDecimals),
@@ -115,10 +116,18 @@ export function gridMargin(g: GridState, priceTicks: number, budgetUsd: number):
 
 const money = (n: number) => `$${n.toFixed(2)}`;
 
+/** How far a budget may be above what is free, and free below zero, before the bot says so: a rounding cent is not a shortfall. */
+export const FUNDS_TOLERANCE_USD = 0.01;
+
+/** Whether a budget fits what is free, to the cent (`FUNDS_TOLERANCE_USD`). The bot's Start and the page's form both use it. */
+export function fitsFree(budgetUsd: number, freeUsd: number): boolean {
+  return budgetUsd <= freeUsd + FUNDS_TOLERANCE_USD;
+}
+
 /**
  * Whether the grid may start with its budget, checked before anything on the market is cancelled or
- * placed. `priceTicks` is the start mark; `collateralUsd` the vault's settled collateral on Phoenix;
- * `allocatedUsd` what the running grids already claim of it.
+ * placed. `priceTicks` is the start mark; `equityUsd` the account's equity on Phoenix (`accountMargin`, or the
+ * collateral when the bot has no equity figure); `allocatedUsd` what the other grids' budgets hold of it.
  */
 export function startCheck(g: GridState, priceTicks: number, a: { equityUsd: number; allocatedUsd: number }): { ok: true; margin: GridMargin } | { error: string } {
   const budget = g.config.marginBudgetUsd;
@@ -136,7 +145,7 @@ export function startCheck(g: GridState, priceTicks: number, a: { equityUsd: num
   }
   // (3) the budget must fit what the running grids have not already claimed
   const free = a.equityUsd - a.allocatedUsd;
-  if (budget > free) {
+  if (!fitsFree(budget, free)) {
     return { error: `the budget ${money(budget)} is more than the vault has free: the vault's equity on Phoenix is about ${money(a.equityUsd)}, ${money(a.allocatedUsd)} is set aside for the running grids, ${money(free)} is free. Lower the budget or add margin.` };
   }
   // (4) Phoenix's initial margin for the worst side, at the higher of the mark and that side's average order price
@@ -173,18 +182,21 @@ export interface PricedGrid { g: GridState; priceTicks: number | null; position:
 /**
  * The account's totals over its grids.
  * - `equityUsd`: the collateral plus, for each entry with a price and a position, Phoenix's own unrealised P&L of
- *   that market's position (its virtual quote + its lots at the price). Independent of how P&L is accounted.
- * - `allocatedUsd`: what the starting and running grids' budgets hold now: each one's budget left (budget plus
- *   everything it made or lost, floating included); for a grid with no price, its budget − fees + funding + matched.
- * - `freeUsd`: equity − allocated. It does not move when your grids trade or the price moves; it changes when
- *   collateral is added or withdrawn, a grid starts or stops, or something outside the grids trades (or a position
- *   outside the running grids, a halted grid's included, moves with the price); fees and funding aside.
+ *   that market's position (its virtual quote + its lots at the price). Independent of how P&L is accounted. A
+ *   position on a market with no grid is not counted (so with one open this differs from Phoenix's portfolio
+ *   value); a position kept open after stopping a grid is no longer counted once its market has no grid.
+ * - `allocatedUsd`: what the starting, running and halted grids' budgets hold now: each one's budget left (budget
+ *   plus everything it made or lost, floating included); for a grid with no price, its budget − fees + funding +
+ *   matched. A halted grid keeps its budget set aside until it is stopped.
+ * - `freeUsd`: equity − allocated. The grids' own trading does not move it. It changes when collateral is added or
+ *   withdrawn, a grid starts or stops, or a position held on a grid's market before that grid started gains or
+ *   loses; fees and funding aside. The same two limits as equity apply: positions on markets with no grid are not
+ *   counted, nor one kept open after its grid stopped.
  * - `initialMarginUsd`: what Phoenix reserves for the starting, running and halted grids that have a price (one
  *   whose market's margin rules are unknown adds 0); cancel and maintenance margins are Phoenix's fractions of it.
  */
 export interface AccountMargin { collateralUsd: number; allocatedUsd: number; freeUsd: number; equityUsd: number; initialMarginUsd: number; cancelMarginUsd: number; maintenanceMarginUsd: number }
 
-const LIVE: readonly GridState["status"][] = ["starting", "running"];
 const HOLDING: readonly GridState["status"][] = ["starting", "running", "halted"];
 
 export function accountMargin(grids: PricedGrid[], collateralUsd: number): AccountMargin {
@@ -193,7 +205,7 @@ export function accountMargin(grids: PricedGrid[], collateralUsd: number): Accou
   let initial = 0;
   for (const { g, priceTicks, position } of grids) {
     const budget = g.config.marginBudgetUsd ?? 0;
-    if (LIVE.includes(g.status)) allocated += priceTicks === null ? allocatedUsd(g) : gridMargin(g, priceTicks, budget).budgetLeftUsd;
+    if (HOLDING.includes(g.status)) allocated += priceTicks === null ? allocatedUsd(g) : gridMargin(g, priceTicks, budget).budgetLeftUsd;
     if (priceTicks === null) continue;
     if (position) unrealised += position.virtualQuoteUsd + notionalUsd(g.market, priceTicks, position.lots);
     if (!HOLDING.includes(g.status)) continue;
@@ -222,18 +234,19 @@ export type GuardFinding = { kind: "over-allocated"; shortUsd: number } | { kind
  * The account guard, on the totals `a` of `grids`. Pure; it stops nothing. `over-allocated`: the budgets no longer
  * fit the account's equity. `margin-low`: equity within a quarter of the cancel margin (below it Phoenix cancels every
  * order of the account). `grid-over-budget`: a starting, running or halted grid with a price and an inventory
- * whose budget left is below its inventory's maintenance margin (`MAINTENANCE_OF_INITIAL` of `positionMarginUsd`).
+ * whose budget left is below its inventory's maintenance margin at the market's own maintenance fraction
+ * (`positionMaintenanceUsd`): it turns on exactly at the grid's budget liquidation price.
  */
 export function guard(a: AccountMargin, grids: PricedGrid[]): GuardFinding[] {
   const out: GuardFinding[] = [];
-  if (a.freeUsd < 0) out.push({ kind: "over-allocated", shortUsd: -a.freeUsd });
+  if (a.freeUsd < -FUNDS_TOLERANCE_USD) out.push({ kind: "over-allocated", shortUsd: -a.freeUsd });
   if (a.cancelMarginUsd > 0 && a.equityUsd < MARGIN_LOW_FACTOR * a.cancelMarginUsd) out.push({ kind: "margin-low", equityUsd: a.equityUsd, cancelMarginUsd: a.cancelMarginUsd });
   grids.forEach(({ g, priceTicks }, gridIndex) => {
     const budget = g.config.marginBudgetUsd;
     if (!HOLDING.includes(g.status) || priceTicks === null || budget === undefined) return;
     const m = gridMargin(g, priceTicks, budget);
-    const maintenanceUsd = MAINTENANCE_OF_INITIAL * m.positionMarginUsd;
-    if (m.positionMarginUsd > 0 && m.budgetLeftUsd < maintenanceUsd) out.push({ kind: "grid-over-budget", gridIndex, budgetLeftUsd: m.budgetLeftUsd, maintenanceUsd });
+    const maintenanceUsd = m.positionMaintenanceUsd;
+    if (maintenanceUsd > 0 && m.budgetLeftUsd < maintenanceUsd) out.push({ kind: "grid-over-budget", gridIndex, budgetLeftUsd: m.budgetLeftUsd, maintenanceUsd });
   });
   return out;
 }
