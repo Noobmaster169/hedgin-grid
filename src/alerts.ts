@@ -8,8 +8,8 @@ import type { Store } from "./store/store.js";
 
 export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid";
 export type EventKind = Exclude<AlertKind, "halt" | "stream-down">;
-/** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). */
-export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean }
+/** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). `gridId`: the grid it is about; null for the account's (the stream) or one raised with no grid. */
+export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean; gridId: number | null }
 
 export const STREAM_DOWN_ALERT_MS = 120_000;
 const SHOW_EVENTS = 20;
@@ -43,7 +43,7 @@ export class Alerts {
   /** The account's open events, from the store (at startup). */
   async load(): Promise<void> {
     const rows = await this.store.openAlerts(this.accountId);
-    this.events = rows.slice(-KEEP_EVENTS).map((r) => ({ id: `e:${r.id}`, kind: r.kind as EventKind, message: r.message, at: r.at, dismissible: true }));
+    this.events = rows.slice(-KEEP_EVENTS).map((r) => ({ id: `e:${r.id}`, kind: r.kind as EventKind, message: r.message, at: r.at, dismissible: true, gridId: r.gridId }));
   }
 
   /** Never rejects: an event the store refuses is logged and shown all the same. */
@@ -55,7 +55,7 @@ export class Alerts {
       this.log(`could not store the ${kind} alert (shown until a restart): ${e instanceof Error ? e.message : String(e)}`);
       id = `m:${++this.seq}`;
     }
-    this.events = [...this.events, { id, kind, message, at, dismissible: true }].slice(-KEEP_EVENTS);
+    this.events = [...this.events, { id, kind, message, at, dismissible: true, gridId: gridId ?? null }].slice(-KEEP_EVENTS);
   }
 
   /** False when no event has that id (already dismissed, or a condition). Rejects when the store fails. */
@@ -70,11 +70,11 @@ export class Alerts {
   list(s: AlertInputs): Alert[] {
     const out: Alert[] = [];
     for (const g of s.grids) {
-      if (g.status === "halted") out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.`, at: null, dismissible: false });
+      if (g.status === "halted") out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.`, at: null, dismissible: false, gridId: g.id });
     }
     if (s.grids.some((g) => g.status === "running" || g.status === "starting") && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {
       const mins = Math.floor((s.now - s.streamSince) / 60_000);
-      out.push({ id: "stream-down", kind: "stream-down", message: `Fill stream down for ${mins} min: fills reach the grid only through book checks (every 5 min) until it reconnects.`, at: s.streamSince, dismissible: false });
+      out.push({ id: "stream-down", kind: "stream-down", message: `Fill stream down for ${mins} min: fills reach the grid only through book checks (every 5 min) until it reconnects.`, at: s.streamSince, dismissible: false, gridId: null });
     }
     return [...out, ...this.events.slice(-SHOW_EVENTS).reverse()];
   }

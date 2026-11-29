@@ -1,6 +1,6 @@
 import { type ReactNode, useState } from "react";
 import type { TraderView } from "../hooks/useTraderView";
-import { type BotState, lotsToBase, tickUsd } from "../lib/api";
+import { type ShownState, lotsToBase, tickUsd } from "../lib/api";
 import type { FillRow } from "../lib/fills";
 import { amount, price, time, usd } from "../lib/format";
 
@@ -12,7 +12,7 @@ type Tab = "positions" | "orders" | "fills";
  * Phoenix; entry, P&L and liquidation always come from Phoenix's trader view.
  */
 export function BottomPanel({ state, symbol, view, mark, decimals, fills, fillsError, onPosition, onFills }: {
-  state: BotState | null;
+  state: ShownState | null;
   symbol: string;
   view: TraderView | null;
   mark: number | undefined;

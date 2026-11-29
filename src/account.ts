@@ -54,4 +54,9 @@ export class AccountReader {
   last(): AccountSnapshot | null {
     return this.cached ? copy(this.cached.s) : null;
   }
+
+  /** When the newest snapshot was asked for (ms), or null before the first one. */
+  lastAt(): number | null {
+    return this.cached?.at ?? null;
+  }
 }

@@ -107,4 +107,16 @@ describe("Alerts", () => {
     expect(await a.dismiss(shown!.id)).toBe(true);
     expect(a.list(calm)).toEqual([]);
   });
+
+  it("every alert names its grid: an event the grid raised, a halt its grid; the stream and an event of no grid null", async () => {
+    const store = new MemoryStore();
+    const { a, accountId } = await alertsOn(store);
+    await a.raise("stop-triggered", "Stop price reached", 5, 9);
+    await a.raise("close-failed", "close failed", 6);
+    const down = { grids: [running, { id: 4, symbol: "BTC", status: "halted" as const, haltReason: "x" }], stream: "offline" as const, streamSince: 0, now: STREAM_DOWN_ALERT_MS };
+    expect(a.list(down).map((x) => [x.kind, x.gridId])).toEqual([["halt", 4], ["stream-down", null], ["close-failed", null], ["stop-triggered", 9]]);
+    const after = new Alerts(store, accountId, () => undefined);
+    await after.load();
+    expect(after.list(calm).map((x) => [x.kind, x.gridId])).toEqual([["close-failed", null], ["stop-triggered", 9]]);
+  });
 });

@@ -1,10 +1,10 @@
-import type { BotState } from "../../lib/api";
+import type { ShownState } from "../../lib/api";
 import type { FillRow } from "../../lib/fills";
 import { amount, price, time } from "../../lib/format";
 import { Dialog } from "../Dialog";
 
 /** Every fill on the market (Phoenix's history joined with the bot's records) and every engine notice, newest first. */
-export function FillsModal({ open, onClose, state, symbol, fills, decimals }: { open: boolean; onClose(): void; state: BotState | null; symbol: string; fills: FillRow[]; decimals: number }) {
+export function FillsModal({ open, onClose, state, symbol, fills, decimals }: { open: boolean; onClose(): void; state: ShownState | null; symbol: string; fills: FillRow[]; decimals: number }) {
   const rows = [
     ...fills.map((f) => ({ t: f.t, fill: f, msg: null as string | null })),
     ...(state?.fills ?? []).filter((l) => !/^fill: /.test(l.msg)).map((l) => ({ t: l.t, fill: null, msg: l.msg })),

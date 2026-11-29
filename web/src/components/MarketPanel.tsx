@@ -75,7 +75,7 @@ function BookLine({ r, side, decimals }: { r: BookRow; side: "bid" | "ask"; deci
 
 function Trades({ symbol, market, decimals, live }: { symbol: string; market: Market | undefined; decimals: number; live: LiveState | undefined }) {
   const { trades, loading, error } = useMarketTrades(symbol);
-  const fromStream = market && live?.tradesSymbol === symbol && live.stream !== "off" ? live.trades.map((t) => fromBot(t, market)) : [];
+  const fromStream = market && live && live.stream !== "off" ? (live.trades[symbol] ?? []).map((t) => fromBot(t, market)) : [];
   const rows = mergeTrades(trades, fromStream, TRADES_SHOWN);
   const now = useNow(1_000);
   if (!rows.length) return loading ? <Skeleton rows={20} /> : error ? <Notice tone="danger">Trades unavailable: {error}</Notice> : <Notice>No trades on {symbol} yet</Notice>;

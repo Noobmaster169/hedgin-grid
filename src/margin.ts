@@ -154,3 +154,11 @@ export function startCheck(g: GridState, priceTicks: number, a: { collateralUsd:
 export function allocatedUsd(g: GridState): number {
   return (g.config.marginBudgetUsd ?? 0) + g.spreadUsd - (g.feesUsd ?? 0) + (g.fundingUsd ?? 0);
 }
+
+/**
+ * The account's totals over its live and halted grids: the collateral left after the grids' claims (null
+ * before the first account read) and the initial margin they reserve now (a grid with no margin yet adds 0).
+ */
+export function accountMargin(a: { collateralUsd: number | null; allocatedUsd: number; margins: (GridMargin | null)[] }): { freeUsd: number | null; initialMarginUsd: number } {
+  return { freeUsd: a.collateralUsd === null ? null : a.collateralUsd - a.allocatedUsd, initialMarginUsd: a.margins.reduce((sum, m) => sum + (m?.initialMarginUsd ?? 0), 0) };
+}

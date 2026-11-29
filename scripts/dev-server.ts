@@ -1,129 +1,142 @@
-// Local terminal preview with no chain and no keys: the real Engine, Meter and server over an in-memory
-// exchange, seeded from Phoenix's REAL market settings and mark so the fake grid sits on the real chart.
-// Fills arrive every 3 s at the resting order nearest a random walk around the real mark.
-// Dev-only: POST /api/dev/halt pushes a stray order into the fake book and runs a check (→ halted).
+// Local terminal preview with no chain and no keys: the real GridManager, engines, Meter and server over an
+// in-memory exchange of two markets (SOL and BTC), seeded from Phoenix's REAL market settings and marks so
+// the fake grids sit on the real charts. Every 3 s each market's price takes a random step of its own; a
+// resting order it crosses fills, so each market's grid moves independently of the other.
+// Dev-only: POST /api/dev/halt { symbol } pushes a stray order into that market's fake book and runs a check (→ halted).
 //   npx tsx scripts/dev-server.ts [port=8799]
 import { existsSync, readFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
 import { extname, join } from "node:path";
-import { Engine } from "../src/engine.js";
-import type { GridState, OurOrder } from "../src/grid.js";
+import { AccountReader } from "../src/account.js";
 import { Alerts } from "../src/alerts.js";
+import { type ApiSources, apiDeps, botState } from "../src/api.js";
+import type { OurOrder, Side } from "../src/grid.js";
 import { LiveHub } from "../src/live.js";
+import { type ChainDeps, GridManager } from "../src/manager.js";
 import { Meter } from "../src/meter.js";
+import type { PerpMarket } from "../src/phoenix/types.js";
 import { createServer } from "../src/server.js";
-import type { Store, SyncMarks } from "../src/store/store.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
+import type { Store } from "../src/store/store.js";
+import { WriteQueue } from "../src/store/writeQueue.js";
+import type { FillStream, MarketSub } from "../src/stream.js";
 
 const port = Number(process.argv[2] ?? 8799);
+const SYMBOLS = ["SOL", "BTC"];
+const VAULT = "DevVau1t1111111111111111111111111111111111";
 const API = "https://perp-api.phoenix.trade";
+type Row = { symbol: string; assetId: number; marketPubkey: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; leverageTiers?: { maxLeverage: number }[]; metadata?: { name?: string; logoUri?: string } };
 const raw = (await (await fetch(`${API}/v1/view/exchange/markets`)).json()) as { markets?: unknown[] } | unknown[];
-const rows = (Array.isArray(raw) ? raw : (raw.markets ?? [])) as { symbol: string; assetId: number; marketPubkey: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; leverageTiers?: { maxLeverage: number }[]; metadata?: { name?: string; logoUri?: string } }[];
-const sol = rows.find((m) => m.symbol === "SOL")!;
+const rows = (Array.isArray(raw) ? raw : (raw.markets ?? [])) as Row[];
 const stats = (await (await fetch(`${API}/v1/markets/stats/latest`)).json()) as { markets: { symbol: string; mark_price: number }[] };
-const mark0 = stats.markets.find((m) => m.symbol === "SOL")!.mark_price;
-const tickUsd = sol.tickSize / 10 ** (6 - sol.baseLotsDecimals);
-const market = { ...sol, active: true, maxLeverage: Math.max(1, ...(sol.leverageTiers ?? []).map((t) => t.maxLeverage)), maintenanceFraction: 0.02 } as never;
-console.log(`SOL mark ${mark0}, tick $${tickUsd}, ${sol.baseLotsDecimals} lot decimals`);
 
-let book: OurOrder[] = [];
-let position = 0;
+/** One fake market: Phoenix's settings, our orders on its book, our position and its price (ticks). */
+interface Fake { market: PerpMarket; tickUsd: number; book: OurOrder[]; position: number; px: number; lastClose: { side: Side; lots: number; quoteUsd: number; feeUsd: number } | null }
+const fakes = new Map<string, Fake>();
+for (const symbol of SYMBOLS) {
+  const r = rows.find((m) => m.symbol === symbol)!;
+  const mark = stats.markets.find((m) => m.symbol === symbol)!.mark_price;
+  const tickUsd = r.tickSize / 10 ** (6 - r.baseLotsDecimals);
+  const market: PerpMarket = {
+    symbol, assetId: r.assetId, marketPubkey: r.marketPubkey, splinePubkey: null, active: true, isolatedOnly: false, openInterestCapBase: 1e12,
+    takerFee: r.takerFee, makerFee: r.makerFee, tickSize: r.tickSize, baseLotsDecimals: r.baseLotsDecimals,
+    maxLeverage: Math.max(1, ...(r.leverageTiers ?? []).map((t) => t.maxLeverage)), maintenanceFraction: 0.02, assetClass: "crypto", name: r.metadata?.name ?? symbol, logoUri: r.metadata?.logoUri ?? null,
+  };
+  fakes.set(symbol, { market, tickUsd, book: [], position: 0, px: Math.round(mark / tickUsd), lastClose: null });
+  console.log(`${symbol} mark ${mark}, tick $${tickUsd}, ${r.baseLotsDecimals} lot decimals`);
+}
+const markets = [...fakes.values()].map((f) => f.market);
+/** Orders /api/dev/halt pushed: no trade fills them, so the next book check finds them and halts the grid. */
+const strays = new Set<OurOrder>();
+const fake = (s: string) => {
+  const f = fakes.get(s);
+  if (!f) throw new Error(`no fake market ${s}`);
+  return f;
+};
+
 let slot = 1;
-// the grid, alerts and RPC usage are kept in the in-memory store, as the real service keeps them in Postgres
+let n = 0;
+// the grids, alerts and RPC usage are kept in the in-memory store, as the real service keeps them in Postgres
 const store: Store = new MemoryStore();
-await store.upsertMarkets([market], Date.now());
-const accountId = await store.ensureAccount({ vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", signer: "dev" });
+await store.upsertMarkets(markets, Date.now());
+const accountId = await store.ensureAccount({ vault: VAULT, trader: "dev", signer: "dev" });
 const meter = new Meter({ sink: { add: (rows) => store.addUsage(rows), since: (ms) => store.usageSince(ms) }, pricing: { perMillionCalls: 10, perGb: 0.08 } });
 setInterval(() => void meter.flush().catch((e) => console.error("could not write RPC usage:", e)), 60_000);
-/** The stored grid the engine is saving to: a new row for each Start (told apart by its startedAt). Nothing to load: the store starts empty. */
-let row: { id: number; startedAt: number } | null = null;
-const grids = {
-  gridId: () => row?.id ?? null,
-  save: async (s: GridState, sync: SyncMarks) => {
-    if (row?.startedAt === s.startedAt) return store.saveGrid(row.id, s, sync);
-    row = { id: await store.createGrid(accountId, s, sync), startedAt: s.startedAt };
-  },
-  load: async () => null,
-};
-let n = 0;
-let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number; feeUsd: number } | null = null;
-let px = Math.round(mark0 / tickUsd);
-const engine = new Engine({
-  now: Date.now,
-  market: async () => market,
-  mark: async () => (meter.record("getAccountInfo", 1, 2_162_752, "startup"), px * tickUsd),
-  place: async (actions) => (meter.record("sendTransaction", 1, 1_400, "place-order"), meter.record("getSignatureStatuses", 2, 600, "confirm"), book.push(...actions.map((a) => ({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots }))), { ok: true as const, signature: `dev${++n}`, slot: ++slot }),
-  resolveTraderId: async () => 7,
-  cancelAll: async () => (meter.record("sendTransaction", 1, 1_200, "cancel"), (book = []), ++slot),
-  closeMarket: async (_s, side, lots) => {
-    meter.record("sendTransaction", 1, 1_300, "close");
-    position += side === "buy" ? lots : -lots;
-    const quoteUsd = (lots / 10 ** sol.baseLotsDecimals) * px * tickUsd;
-    lastClose = { side, lots, quoteUsd, feeUsd: quoteUsd * sol.takerFee };
-    return { ok: true as const, signature: `devclose${++n}`, slot: ++slot };
-  },
-  takerFill: async () => (meter.record("getTransaction", 1, 3_000, "close"), lastClose),
-  readBook: async () => (meter.record("getAccountInfo", 1, 1_580_288, "book-check"), { orders: book.map((o) => ({ ...o })), midTicks: px, slot }),
-  readPosition: async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { positionLots: position, collateralUsd: 1240.5, slot }),
-  save: (s: GridState, sync) => grids.save(s, sync),
-  load: () => grids.load(),
-  log: (l) => console.log(`[${l.kind}] ${l.msg}`),
-  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
-  requestCheck: () => void setTimeout(() => void engine.check(), 2_000),
-  alert: (kind, message) => void alerts.raise(kind, message, Date.now(), grids.gridId() ?? undefined).then(() => hub.changed()),
-  missedFills: (n) => void alerts.raise("missed-while-live", `The book check found ${n} fill(s) the fill stream did not report (simulation).`, Date.now(), grids.gridId() ?? undefined).then(() => hub.changed()),
-  changed: () => hub.changed(),
-});
+const writes = new WriteQueue((m) => console.error(m));
 const alerts = new Alerts(store, accountId, (m) => console.error(m));
-const shownGrids = () => {
-  const g = engine.state().grid;
-  return g ? [{ id: grids.gridId() ?? 0, symbol: g.config.symbol, status: g.status, haltReason: g.haltReason }] : [];
+
+/** What reaches the fake chain for one market's grid (main's `engineDeps`, minus the chain). */
+const engineDeps = (symbol: string): ChainDeps => {
+  const f = fake(symbol);
+  return {
+    now: Date.now,
+    market: async () => f.market,
+    mark: async () => (meter.record("getAccountInfo", 1, 2_162_752, "startup", symbol), f.px * f.tickUsd),
+    place: async (actions) => {
+      meter.record("sendTransaction", 1, 1_400, "place-order", symbol);
+      meter.record("getSignatureStatuses", 2, 600, "confirm", symbol);
+      f.book.push(...actions.map((a) => ({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots })));
+      return { ok: true as const, signature: `dev${++n}`, slot: ++slot };
+    },
+    resolveTraderId: async () => 7,
+    cancelAll: async () => (meter.record("sendTransaction", 1, 1_200, "cancel", symbol), (f.book = []), ++slot),
+    closeMarket: async (_s, side, lots) => {
+      meter.record("sendTransaction", 1, 1_300, "close", symbol);
+      f.position += side === "buy" ? lots : -lots;
+      const quoteUsd = (lots / 10 ** f.market.baseLotsDecimals) * f.px * f.tickUsd;
+      f.lastClose = { side, lots, quoteUsd, feeUsd: quoteUsd * f.market.takerFee };
+      return { ok: true as const, signature: `devclose${++n}`, slot: ++slot };
+    },
+    takerFill: async () => (meter.record("getTransaction", 1, 3_000, "close", symbol), f.lastClose),
+    readBook: async () => (meter.record("getAccountInfo", 1, 1_580_288, "book-check", symbol), { orders: f.book.map((o) => ({ ...o })), midTicks: f.px, slot }),
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
 };
-const snapshot = (): object => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true, live: hub.live(), alerts: alerts.list({ grids: shownGrids(), stream: hub.live().stream, streamSince: hub.live().streamSince, now: Date.now() }) });
-const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
+/** One account read holds every fake market's position. */
+const account = new AccountReader(async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { slot, collateralUsd: 5_000, positions: new Map([...fakes.values()].map((f) => [f.market.assetId, f.position])) }));
+/** The fake stream follows what the manager asks for; its "fills" come from the random walk below. */
+let followed: MarketSub[] = [];
+const stream: FillStream = { setMarkets: (m) => void (followed = m), close: () => undefined };
+
+let sources: ApiSources | null = null;
+const hub: LiveHub = new LiveHub({ snapshot: () => (sources ? { ...botState(sources), simulated: true } : null), now: Date.now });
+const mgr = new GridManager({ store, accountId, markets: () => markets, maxGrids: 5, engineDeps: (s) => engineDeps(s), stream, account, hub, bookCheckMs: 20_000, alerts, writes });
+mgr.setStreamStatus("live");
+sources = { manager: mgr, store, accountId, account, hub, alerts, vault: VAULT, trader: "dev", bookCheckSeconds: 20, maxGrids: 5 };
 hub.setRpcProjected(meter.report("24h").projected30dUsd);
+
+/** One step of each followed market's random walk: a stranger's trade at the new price, and a fill of ours it crosses. */
 setInterval(() => {
-  meter.record("grpc:transactions", 9, 9 * 4_000, "stream");
-  const g = engine.state().grid;
-  hub.setStream(g?.status === "running" ? "live" : "off");
-  if (g?.status !== "running") return;
-  const step = g.levelTicks[1]! - g.levelTicks[0]!;
-  px += Math.round((Math.random() - 0.5) * step * 1.6);
-  const hit = book.filter((o) => (o.side === "buy" ? o.priceTicks >= px : o.priceTicks <= px)).sort((a, b) => Math.abs(a.priceTicks - px) - Math.abs(b.priceTicks - px))[0];
-  // the fake chain's block lands now: its trades show their age from this moment
-  hub.setBlockTime(slot, Date.now());
-  // someone else's trade near the price, so the trades list moves (a fake transaction signature)
-  hub.addTrades("SOL", [{ signature: `devtrade${++n}`, slot, takerSide: Math.random() < 0.5 ? "buy" : "sell", lots: 1 + Math.floor(Math.random() * 50), priceTicks: px, ours: false }]);
-  // marks the P&L and reaches the grid's stop prices, as the real stream's trades do
-  engine.onPrice("SOL", px);
-  if (!hit) return;
-  book = book.filter((o) => o !== hit);
-  position += hit.side === "buy" ? hit.remainingLots : -hit.remainingLots;
-  slot += 1;
-  hub.setBlockTime(slot, Date.now());
-  hub.addTrades("SOL", [{ signature: `devfill${slot}`, slot, takerSide: hit.side === "buy" ? "sell" : "buy", lots: hit.remainingLots, priceTicks: hit.priceTicks, ours: true }]);
-  void engine.onFill({ seq: `devfill${slot}:0`, side: hit.side, priceTicks: hit.priceTicks, lots: hit.remainingLots, slot, positionAfterLots: position });
+  for (const { symbol } of followed) {
+    const g = mgr.live().find((x) => x.state.config.symbol === symbol)?.state;
+    if (g?.status !== "running") continue;
+    const f = fake(symbol);
+    meter.record("grpc:transactions", 9, 9 * 4_000, "stream", symbol);
+    const step = g.levelTicks[1]! - g.levelTicks[0]!;
+    f.px += Math.round((Math.random() - 0.5) * step * 1.6);
+    const hit = f.book.filter((o) => !strays.has(o) && (o.side === "buy" ? o.priceTicks >= f.px : o.priceTicks <= f.px)).sort((a, b) => Math.abs(a.priceTicks - f.px) - Math.abs(b.priceTicks - f.px))[0];
+    slot += 1;
+    // the fake chain's block lands now: its trades show their age from this moment
+    hub.setBlockTime(slot, Date.now());
+    // someone else's trade near the price: marks the P&L and reaches the stop prices, as the real stream's trades do
+    mgr.routeTrades(symbol, [{ signature: `devtrade${++n}`, slot, takerSide: Math.random() < 0.5 ? "buy" : "sell", lots: 1 + Math.floor(Math.random() * 50), priceTicks: f.px, ours: false }]);
+    if (!hit) continue;
+    f.book = f.book.filter((o) => o !== hit);
+    f.position += hit.side === "buy" ? hit.remainingLots : -hit.remainingLots;
+    slot += 1;
+    hub.setBlockTime(slot, Date.now());
+    mgr.routeTrades(symbol, [{ signature: `devfill${slot}`, slot, takerSide: hit.side === "buy" ? "sell" : "buy", lots: hit.remainingLots, priceTicks: hit.priceTicks, ours: true }]);
+    mgr.routeFill(symbol, { seq: `devfill${slot}:0`, side: hit.side, priceTicks: hit.priceTicks, lots: hit.remainingLots, slot, positionAfterLots: f.position });
+  }
 }, 3_000);
-setInterval(() => void engine.check(), 20_000);
 
 const WEB = join(process.cwd(), "web", "dist");
 const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff": "font/woff", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
 const inner = createServer({
-  state: async () => snapshot(),
+  ...apiDeps(sources),
   subscribe: (push) => hub.subscribe(push),
-  dismissAlert: async (id) => {
-    const ok = await alerts.dismiss(id);
-    if (ok) hub.changed();
-    return ok;
-  },
-  start: (c) => engine.start(c),
-  stop: async (o) => ({ status: 200, body: await engine.stop(o) }),
-  markets: () => [{ symbol: "SOL", tickSize: sol.tickSize, baseLotsDecimals: sol.baseLotsDecimals, makerFee: sol.makerFee, takerFee: sol.takerFee, maxLeverage: (market as { maxLeverage: number }).maxLeverage, name: sol.metadata?.name, logoUri: sol.metadata?.logoUri, maintenanceFraction: 0.02 }],
-  closePosition: async (s) => {
-    const r = await engine.closePosition(s);
-    return "status" in r ? { status: r.status, body: { error: r.error } } : { status: 200, body: r };
-  },
-  rpcUsage: (r) => meter.report(r),
+  markets: () => markets.map((m) => ({ symbol: m.symbol, tickSize: m.tickSize, baseLotsDecimals: m.baseLotsDecimals, makerFee: m.makerFee, takerFee: m.takerFee, maxLeverage: m.maxLeverage, name: m.name, logoUri: m.logoUri, assetClass: m.assetClass, maintenanceFraction: m.maintenanceFraction })),
+  rpcUsage: (r, symbol) => meter.report(r, symbol),
   page: (p) => {
     const f = join(WEB, p);
     return f.startsWith(WEB) && existsSync(f) ? { type: TYPES[extname(f)] ?? "application/octet-stream", body: readFileSync(f) } : null;
@@ -132,11 +145,25 @@ const inner = createServer({
 const handle = inner.listeners("request")[0] as Parameters<typeof httpServer>[1];
 httpServer(async (req, res) => {
   if (req.method === "POST" && req.url === "/api/dev/halt") {
-    const g = engine.state().grid;
-    if (g) book.push({ side: "buy", priceTicks: g.levelTicks.at(-1)!, remainingLots: g.sizeLots });
-    await engine.check();
-    res.writeHead(200, { "content-type": "application/json" });
-    return res.end(JSON.stringify({ status: engine.state().grid?.status ?? null }));
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    let symbol = "";
+    try {
+      symbol = String((JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}") as { symbol?: unknown }).symbol ?? "").toUpperCase();
+    } catch {
+      // answered below
+    }
+    const g = mgr.live().find((x) => x.state.config.symbol === symbol)?.state;
+    res.writeHead(g ? 200 : 404, { "content-type": "application/json" });
+    if (!g) return res.end(JSON.stringify({ error: `no live grid on ${symbol || "(no symbol)"}` }));
+    const stray = { side: "buy" as const, priceTicks: g.levelTicks.at(-1)!, remainingLots: g.sizeLots };
+    strays.add(stray);
+    fake(symbol).book.push(stray);
+    // the market's own early check (a few seconds): the other market's grid is not touched
+    mgr.ambiguous([symbol]);
+    const status = () => mgr.live().find((x) => x.state.config.symbol === symbol)?.state.status ?? null;
+    for (let i = 0; i < 40 && status() === "running"; i++) await new Promise((r) => setTimeout(r, 250));
+    return res.end(JSON.stringify({ symbol, status: status() }));
   }
   handle!(req, res);
 }).listen(port, "127.0.0.1", () => console.log(`dev terminal on http://127.0.0.1:${port}`));

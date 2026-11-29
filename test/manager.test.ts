@@ -677,6 +677,41 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 
+  it("a grid that will resume late is listed as waiting before the others' resume is awaited", async () => {
+    const { sol, btc, second } = await waiting();
+    const resumed = second.mgr.resumeAll();
+    let done = false;
+    void resumed.then(() => (done = true));
+    // at every step of the resume, a listed BTC means SOL is listed too (never in the list with no state and not waiting)
+    const seen: string[] = [];
+    for (let i = 0; i < 500 && !done; i++) {
+      const ids = second.mgr.live().map((g) => g.id);
+      seen.push(ids.includes(btc.id) && !ids.includes(sol.id) ? "BTC alone" : "ok");
+      await Promise.resolve();
+    }
+    await resumed;
+    expect(seen).not.toContain("BTC alone");
+    expect(second.mgr.live().map((g) => g.id)).toEqual([sol.id, btc.id]);
+    second.mgr.close();
+  });
+
+  it("Stop and Close position on a grid whose engine has no state refuse instead of reporting success", async () => {
+    const { chain, store, sol, btc } = await stopped();
+    const load = store.loadGrids.bind(store);
+    // SOL's stored state is one its engine cannot read: its resume ends with no grid
+    store.loadGrids = async (...a) => (await load(...a)).map((r) => (r.id === sol.id ? { ...r, state: { ...r.state, fills: 5 as unknown as GridState["fills"] } } : r));
+    const second = await setup({ chain, store });
+    await second.mgr.resumeAll();
+    const cancels = chain.markets.SOL!.cancels;
+    const refusal = "the grid is still starting up; try again in a moment";
+    expect(await second.mgr.stop(sol.id, { close: true })).toEqual({ status: 409, error: refusal });
+    expect(await second.mgr.closePosition("SOL")).toEqual({ status: 409, error: refusal });
+    expect(chain.markets.SOL!.cancels).toBe(cancels);
+    // the other grid is untouched
+    expect(await second.mgr.stop(btc.id, {})).toEqual({ ok: true });
+    second.mgr.close();
+  });
+
   it("seen but not confirmed is left unknown, however old", async () => {
     const { store, leave, chain, accountId } = await stopped();
     await leave("seen", 200_000);

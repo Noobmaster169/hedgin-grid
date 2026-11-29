@@ -43,6 +43,7 @@ const OCCUPYING: readonly (GridState["status"] | undefined)[] = ["starting", "ru
 const FOLLOWED: readonly (GridState["status"] | undefined)[] = ["starting", "running"];
 /** How long a grid with a transaction still unknown at startup waits before its first check. */
 const UNKNOWN_TX_WAIT_MS = 2_000;
+const STILL_STARTING = "the grid is still starting up; try again in a moment";
 const realTimer: SetTimer = (fn, ms) => {
   const t = setTimeout(fn, ms);
   return () => clearTimeout(t);
@@ -261,25 +262,30 @@ export class GridManager {
     const gs = raised.map((r) => this.create(r.state.config.symbol, r));
     this.grids.push(...gs);
     const late = gs.filter((g) => found.get(g.id!)?.unknown);
+    // marked waiting before the others' resume is awaited: never listed with no state and not waiting
+    const waits = late.map((g) => this.resumeLate(g));
     this.resuming = true;
     try {
       // each resume never rejects; their checks share the account read
       await Promise.all(gs.filter((g) => !late.includes(g)).map((g) => g.engine.resume()));
     } finally {
       this.resuming = false;
+      this.sync();
+      for (const begin of waits) begin();
     }
-    this.sync();
-    for (const g of late) this.resumeLate(g);
   }
 
   /**
    * A grid with a transaction still unknown at startup resumes a moment later, off the queue: by then that
    * transaction has landed (its check reads at the current slot) or the next periodic check finds it. A
-   * throw is logged against the grid and goes no further.
+   * throw is logged against the grid and goes no further. Marks it waiting at once; its wait starts when
+   * the returned function is called.
    */
-  private resumeLate(g: Grid) {
-    const wait = new Promise<void>((r) => (this.o.setTimer ?? realTimer)(r, UNKNOWN_TX_WAIT_MS));
-    g.waiting = wait
+  private resumeLate(g: Grid): () => void {
+    let begin: () => void = () => undefined;
+    const gate = new Promise<void>((r) => (begin = r));
+    g.waiting = gate
+      .then(() => new Promise<void>((r) => (this.o.setTimer ?? realTimer)(r, UNKNOWN_TX_WAIT_MS)))
       .then(() => (this.closed ? undefined : g.engine.resume()))
       .catch((e) => this.event(g, "error", `resume failed: ${msg(e)}`))
       .finally(() => {
@@ -287,6 +293,7 @@ export class GridManager {
         this.sync();
         this.o.hub.changed();
       });
+    return begin;
   }
 
   /** At startup, before `resumeAll`: the transactions left open are looked up and settled (see `repair.ts`). */
@@ -345,11 +352,21 @@ export class GridManager {
     };
   }
 
-  async stop(id: number, opts: { close?: boolean }): Promise<{ ok: true; closed?: CloseResult } | { error: string; status: 404 }> {
+  /**
+   * Waits for a grid's engine to hold its state (a delayed resume, then what its engine has queued); false
+   * when it still holds none (its resume failed): nothing may then report a Stop or a close as done.
+   */
+  private async ready(g: Grid): Promise<boolean> {
+    await g.waiting;
+    if (!g.engine.state().grid) await g.engine.idle();
+    return g.engine.state().grid !== null;
+  }
+
+  async stop(id: number, opts: { close?: boolean }): Promise<{ ok: true; closed?: CloseResult } | { error: string; status: 404 | 409 }> {
     const g = this.grids.find((x) => x.id === id);
     if (!g) return { error: `no live grid ${id}`, status: 404 };
     // a grid still waiting to resume is stopped once it has resumed (its engine holds no state before)
-    await g.waiting;
+    if (!(await this.ready(g))) return { error: STILL_STARTING, status: 409 };
     try {
       return await g.engine.stop(opts);
     } finally {
@@ -362,7 +379,7 @@ export class GridManager {
     if (!this.o.markets().some((m) => m.symbol === symbol)) return Promise.resolve({ status: 400, error: `unknown market ${symbol}` });
     const here = () => this.grids.find((g) => g.symbol === symbol);
     const g = here();
-    if (g) return (g.waiting ?? Promise.resolve()).then(() => g.engine.closePosition(symbol));
+    if (g) return this.ready(g).then((ok) => (ok ? g.engine.closePosition(symbol) : { status: 409 as const, error: STILL_STARTING }));
     // one at a time with Starts, so a Start on this market never runs beside it
     return this.serial(() => (here() ?? this.create(symbol, null)).engine.closePosition(symbol));
   }
@@ -377,13 +394,6 @@ export class GridManager {
       const margin = budget !== undefined && budget > 0 && s.markTicks !== null ? gridMargin(grid, s.markTicks, budget) : null;
       return [{ id: g.id, state: grid, pnl: s.pnl, margin, view: s.view, log: s.fills }];
     }).sort((a, b) => a.id - b.id);
-  }
-
-  /** The engine state of the live or halted grid with the lowest id (what the single-grid API shows), or null. */
-  shown(): (ReturnType<Engine["state"]> & { id: number }) | null {
-    const v = this.live()[0];
-    const g = v && this.grids.find((x) => x.id === v.id);
-    return g ? { ...g.engine.state(), grid: v.state, id: v.id } : null;
   }
 
   private feedOf(symbol: string): MarketFeed | null {

@@ -1,0 +1,140 @@
+import { describe, expect, it } from "vitest";
+import { type ApiSources, PAGE, apiDeps, botState } from "../src/api.js";
+import { Alerts } from "../src/alerts.js";
+import type { GridConfig } from "../src/grid.js";
+import { accountMargin, gridMargin } from "../src/margin.js";
+import { CFG, T } from "./fakeExchange.js";
+import { flush, setup } from "./fakeChain.js";
+
+const cfg = (symbol: string, over: Partial<GridConfig> = {}): GridConfig => ({ ...CFG, symbol, ...over });
+
+async function api() {
+  const h = await setup();
+  const alerts = new Alerts(h.store, h.accountId, () => undefined);
+  const src: ApiSources = { manager: h.mgr, store: h.store, accountId: h.accountId, account: h.account, hub: h.hub, alerts, vault: "V", trader: "TR", bookCheckSeconds: 300, maxGrids: 5, now: () => 0 };
+  return { ...h, src, deps: apiDeps(src), alertsOf: alerts };
+}
+
+describe("the API's sources", () => {
+  it("the state push has exactly the account, the grids, the alerts, the live feed and two settings", async () => {
+    const { src, mgr } = await api();
+    expect(Object.keys(botState(src)).sort()).toEqual(["account", "alerts", "bookCheckSeconds", "grids", "live", "maxGrids"]);
+    // before anything was read: no collateral, nothing allocated
+    expect(botState(src).account).toEqual({ vault: "V", trader: "TR", collateralUsd: null, allocatedUsd: 0, freeUsd: null, initialMarginUsd: 0, at: null });
+    await mgr.start(cfg("SOL"));
+    const s = botState(src) as unknown as Record<string, unknown>;
+    for (const old of ["grid", "pnl", "view", "fills", "vault", "trader", "sync", "markTicks", "id", "tradesSymbol"]) expect(s).not.toHaveProperty(old);
+    expect(Object.keys(s.live as object).sort()).toEqual(["rpcProjected30dUsd", "stream", "streamSince", "trades"]);
+    expect(s).toMatchObject({ bookCheckSeconds: 300, maxGrids: 5 });
+    mgr.close();
+  });
+
+  it("the state push lists every live and halted grid with its P&L, margin, view and log, and the account's totals", async () => {
+    const { src, mgr, chain } = await api();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    const btc = (await mgr.start(cfg("BTC", { marginBudgetUsd: 700 }))) as { id: number };
+    // BTC halts: a stray position on its market, found by the next check
+    chain.move("BTC", 5);
+    mgr.connected();
+    await flush();
+    const s = botState(src);
+    expect(s.grids.map((g) => [g.id, g.grid.config.symbol, g.grid.status])).toEqual([[sol.id, "SOL", "running"], [btc.id, "BTC", "halted"]]);
+    for (const g of s.grids) expect(Object.keys(g).sort()).toEqual(["grid", "id", "log", "margin", "pnl", "view"]);
+    const [a, b] = s.grids;
+    expect(a!.margin).toEqual(gridMargin(a!.grid, T(100), 1000));
+    expect(b!.margin).toEqual(gridMargin(b!.grid, T(100), 700));
+    expect(a!.log.length).toBeGreaterThan(0);
+    expect(s.alerts.map((x) => [x.kind, x.gridId])).toEqual([["halt", btc.id]]);
+    expect(s.account).toEqual({ vault: "V", trader: "TR", collateralUsd: 3000, allocatedUsd: mgr.allocated(), freeUsd: 3000 - mgr.allocated(), initialMarginUsd: a!.margin!.initialMarginUsd + b!.margin!.initialMarginUsd, at: expect.any(Number) });
+    expect(s.account.allocatedUsd).toBeGreaterThan(0);
+    mgr.close();
+  });
+
+  it("the account's totals: free collateral null before a read; a grid with no margin yet adds 0 to the initial margin", () => {
+    const m = { initialMarginUsd: 40 } as Parameters<typeof accountMargin>[0]["margins"][number];
+    expect(accountMargin({ collateralUsd: null, allocatedUsd: 100, margins: [] })).toEqual({ freeUsd: null, initialMarginUsd: 0 });
+    expect(accountMargin({ collateralUsd: 1000, allocatedUsd: 300, margins: [m, null, m] })).toEqual({ freeUsd: 700, initialMarginUsd: 80 });
+  });
+
+  it("alerts carry their grid's id", async () => {
+    const { src, mgr, alertsOf } = await api();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    await alertsOf.raise("stop-triggered", "stop", 1, sol.id);
+    expect(botState(src).alerts.map((a) => [a.kind, a.gridId])).toEqual([["stop-triggered", sol.id]]);
+    mgr.close();
+  });
+
+  it("grids: the live ones from the manager, or every grid of the account from the store, newest first, paged", async () => {
+    const { deps, mgr, store } = await api();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    const btc = (await mgr.start(cfg("BTC"))) as { id: number };
+    await mgr.stop(sol.id, {});
+    await flush();
+    // another account's grid is never listed
+    const other = await store.ensureAccount({ vault: "w", trader: "t2", signer: "s" });
+    const live = (await deps.grids({ live: true })) as { id: number; grid: { status: string }; stoppedAt: null; margin: unknown; view: unknown; pnl: unknown }[];
+    expect(live.map((g) => [g.id, g.grid.status, g.stoppedAt])).toEqual([[btc.id, "running", null]]);
+    expect(Object.keys(live[0]!).sort()).toEqual(["grid", "id", "margin", "pnl", "stoppedAt", "view"]);
+    const all = (await deps.grids({})) as { id: number; grid: { status: string }; stoppedAt: number | null; view?: unknown }[];
+    expect(all.map((g) => [g.id, g.grid.status])).toEqual([[btc.id, "running"], [sol.id, "stopped"]]);
+    expect(all[1]!.stoppedAt).toEqual(expect.any(Number));
+    expect(all[1]).not.toHaveProperty("view");
+    expect(all[0]).toHaveProperty("view");
+    expect(((await deps.grids({ before: btc.id })) as { id: number }[]).map((g) => g.id)).toEqual([sol.id]);
+    expect(other).not.toBe(undefined);
+    expect(PAGE).toBe(100);
+    mgr.close();
+  });
+
+  it("grid: the live view when the manager has it, else the stored grid with its P&L; another account's is unknown", async () => {
+    const { deps, mgr, store } = await api();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    const btc = (await mgr.start(cfg("BTC"))) as { id: number };
+    await mgr.stop(sol.id, {});
+    await flush();
+    const live = (await deps.grid(btc.id)) as Record<string, unknown>;
+    expect(Object.keys(live).sort()).toEqual(["grid", "id", "log", "margin", "pnl", "stoppedAt", "view"]);
+    const stopped = (await deps.grid(sol.id)) as Record<string, unknown>;
+    expect(Object.keys(stopped).sort()).toEqual(["grid", "id", "pnl", "stoppedAt"]);
+    expect(stopped.pnl).toMatchObject({ floatingUsd: 0, positionLots: 0 });
+    expect(await deps.grid(999)).toBe(null);
+    const other = await store.ensureAccount({ vault: "w", trader: "t2", signer: "s" });
+    const theirs = await store.createGrid(other, (await store.getGrid(sol.id))!.state, { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 });
+    expect(await deps.grid(theirs)).toBe(null);
+    expect(await deps.fills(theirs)).toBe(null);
+    expect(await deps.events(theirs)).toBe(null);
+    expect(await deps.pnl(theirs)).toBe(null);
+    mgr.close();
+  });
+
+  it("fills, events and P&L snapshots of one grid; unknown ids are null", async () => {
+    const { deps, mgr, chain, store } = await api();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    const fills = (await deps.fills(sol.id)) as { rows: { priceTicks: number }[]; next: number | null };
+    expect(fills.rows.map((f) => f.priceTicks)).toEqual([T(99)]);
+    expect(fills.next).toBe(null);
+    const events = (await deps.events(sol.id)) as { id: number; kind: string }[];
+    expect(events.length).toBeGreaterThan(0);
+    expect(events.map((e) => e.id)).toEqual([...events.map((e) => e.id)].sort((a, b) => b - a));
+    expect(((await deps.events(sol.id, events[0]!.id)) as unknown[]).length).toBe(events.length - 1);
+    expect(await deps.pnl(sol.id)).toEqual([]);
+    await store.addPnlSnapshot(sol.id, 5, T(100), { matchedUsd: 1, feesUsd: 0, fundingUsd: 0, floatingUsd: 0, totalUsd: 1, positionLots: 0 });
+    expect(await deps.pnl(sol.id)).toEqual([{ at: 5, markTicks: T(100), pnl: expect.objectContaining({ totalUsd: 1 }) }]);
+    expect(await deps.fills(999)).toBe(null);
+    expect(await deps.events(999)).toBe(null);
+    expect(await deps.pnl(999)).toBe(null);
+    mgr.close();
+  });
+
+  it("start answers the new grid's id; stop passes the manager's answer through as a status", async () => {
+    const { deps, mgr } = await api();
+    const r = (await deps.start(cfg("SOL"))) as { ok: true; id: number };
+    expect(r).toEqual({ ok: true, id: expect.any(Number) });
+    expect(await deps.start(cfg("SOL"))).toEqual({ error: "a grid is already running on SOL; stop it first" });
+    expect(await deps.stop(999, { close: false })).toEqual({ status: 404, body: { error: "no live grid 999" } });
+    expect(await deps.stop(r.id, { close: false })).toEqual({ status: 200, body: { ok: true } });
+    mgr.close();
+  });
+});

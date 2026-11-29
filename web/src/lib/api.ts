@@ -32,26 +32,56 @@ export interface GridStateJson {
 export interface GridPnl { matchedUsd: number; feesUsd: number; fundingUsd: number; floatingUsd: number; totalUsd: number; positionLots: number }
 /** A trade the bot's fill stream decoded on the running market; `blockTime` = when it landed (ms), null for a moment after; `t` = when it arrived. */
 export interface LiveTrade { signature: string; t: number; blockTime?: number | null; takerSide: Side; lots: number; priceTicks: number; ours: boolean }
-/** The bot's live feed: the fill stream's status ("off" while no grid runs) and its latest trades. */
-export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; streamSince?: number; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
-/** Shown in red under the header. Conditions (halt, stream down) clear by themselves; events need a dismiss. */
-export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid"; message: string; at: number | null; dismissible: boolean }
+/** The bot's live feed: the fill stream's status ("off" while no grid runs) and each market's latest trades, by symbol. */
+export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; streamSince: number; trades: Record<string, LiveTrade[]>; rpcProjected30dUsd: number | null }
+/** Shown in red under the header. Conditions (halt, stream down) clear by themselves; events need a dismiss. `gridId`: the grid it is about, null for the account's. */
+export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid"; message: string; at: number | null; dismissible: boolean; gridId: number | null }
+/** The bot's view of a grid's market: the last book mid, its position and the account's collateral, and when it was read. */
+export interface GridView { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null }
+/** A grid's margin, from the bot's src/margin.ts (`initialMarginUsd`/`requiredMarginUsd` are NaN, sent as null, when max leverage is unknown). */
+export interface GridMargin { longLots: number; shortLots: number; initialMarginUsd: number; requiredMarginUsd: number; requiredSide: "long" | "short"; requiredPriceUsd: number; budgetLeftUsd: number; liqDown: number | null; liqUp: number | null; leverage: number }
+/** A line of a grid's log, oldest first. */
+export interface LogLine { t: number; kind?: string; msg: string }
+/** A live or halted grid in the state push. */
+export interface LiveGrid { id: number; grid: GridStateJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView; log: LogLine[] }
 export interface BotState {
-  grid: GridStateJson | null;
-  /** The engine's log lines. */
-  fills: { t: number; kind?: string; msg: string }[];
-  view: { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null };
-  vault: string;
-  trader: string;
+  /** `collateralUsd`/`at`: the last account read (null before the first); `freeUsd` = collateral − allocated. */
+  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; at: number | null };
+  /** Every live and halted grid, oldest first. */
+  grids: LiveGrid[];
+  alerts: Alert[];
+  live: LiveState;
   bookCheckSeconds: number;
-  /** Absent from bots older than the live feed. */
-  live?: LiveState;
-  /** Absent from bots older than alerts. */
-  alerts?: Alert[];
-  /** Absent from bots older than P&L tracking; null while there is no grid. */
-  pnl?: GridPnl | null;
+  maxGrids: number;
   /** Set only by scripts/dev-server.ts: a fake exchange, nothing reaches Phoenix. */
   simulated?: boolean;
+}
+/** A row of `GET /api/grids`: `pnl`, `margin` and `view` only while it is live (a stopped grid has its `pnl`). */
+export interface GridRow { id: number; grid: GridStateJson; stoppedAt: number | null; pnl?: GridPnl | null; margin?: GridMargin | null; view?: GridView }
+/** `GET /api/grids/:id`: the live grid (with its log) or the stored one. */
+export type GridDetail = GridRow & { log?: LogLine[] };
+export interface EventRow { id: number; gridId: number; kind: string; message: string; at: number }
+export interface PnlSnapshot { at: number; markTicks: number; pnl: GridPnl }
+/**
+ * Until the page is rewritten for grids: the first grid of the push in the single-grid shape the current
+ * components read (`grid: null` while there is none).
+ */
+export interface ShownState {
+  id: number | null;
+  grid: GridStateJson | null;
+  fills: LogLine[];
+  view: GridView;
+  pnl: GridPnl | null;
+  vault: string;
+  trader: string;
+  live: LiveState;
+  alerts: Alert[];
+  simulated?: boolean;
+}
+export const shownGrid = (s: BotState): LiveGrid | null => s.grids[0] ?? null;
+export function shownState(s: BotState): ShownState {
+  const g = shownGrid(s);
+  return { id: g?.id ?? null, grid: g?.grid ?? null, fills: g?.log ?? [], view: g?.view ?? { midTicks: null, positionLots: null, collateralUsd: s.account.collateralUsd, at: null }, pnl: g?.pnl ?? null, vault: s.account.vault, trader: s.account.trader, live: s.live, alerts: s.alerts, simulated: s.simulated };
 }
 export interface Market { symbol: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; maxLeverage: number; name?: string; logoUri?: string | null; assetClass?: string; maintenanceFraction?: number }
 export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string; mayLand?: boolean };
@@ -80,9 +110,14 @@ async function call<T>(path: string, body?: unknown): Promise<T> {
 export const api = {
   state: () => call<BotState>("/api/state"),
   markets: () => call<Market[]>("/api/markets"),
-  rpcUsage: (range: Range) => call<UsageReport>(`/api/rpc-usage?range=${range}`),
-  start: (cfg: GridConfig) => call<{ ok: true }>("/api/start", cfg),
-  stop: (close: boolean) => call<{ ok: true; closed?: CloseResult }>("/api/stop", { close }),
+  rpcUsage: (range: Range, symbol?: string) => call<UsageReport>(`/api/rpc-usage?range=${range}${symbol ? `&symbol=${symbol}` : ""}`),
+  grids: (q: { status?: "live" | "all"; before?: number } = {}) => call<GridRow[]>(`/api/grids?${new URLSearchParams({ status: q.status ?? "all", ...(q.before !== undefined ? { before: String(q.before) } : {}) })}`),
+  grid: (id: number) => call<GridDetail>(`/api/grids/${id}`),
+  fills: (id: number, before?: number) => call<{ rows: FillRecord[]; next: number | null }>(`/api/grids/${id}/fills${before !== undefined ? `?before=${before}` : ""}`),
+  events: (id: number, before?: number) => call<EventRow[]>(`/api/grids/${id}/events${before !== undefined ? `?before=${before}` : ""}`),
+  pnl: (id: number) => call<PnlSnapshot[]>(`/api/grids/${id}/pnl`),
+  start: (cfg: GridConfig) => call<{ ok: true; id: number }>("/api/grids", cfg),
+  stop: (id: number, close: boolean) => call<{ ok: true; closed?: CloseResult }>(`/api/grids/${id}/stop`, { close }),
   closePosition: (symbol: string) => call<CloseResult>("/api/close-position", { symbol }),
   dismissAlert: (id: string) => call<{ ok: true }>("/api/alerts/dismiss", { id }),
 };

@@ -19,7 +19,7 @@ import { useTraderView } from "./hooks/useTraderView";
 import { useVaultFills } from "./hooks/useVaultFills";
 import { mergeFills } from "./lib/fills";
 import { price } from "./lib/format";
-import { priceDecimals, tickUsd } from "./lib/api";
+import { priceDecimals, shownState, tickUsd } from "./lib/api";
 import { estimate } from "./lib/estimates";
 import { defaultRange, linesForGrid, markersForFills, previewLines } from "./lib/gridLines";
 
@@ -32,7 +32,9 @@ function readSymbol() {
 }
 
 export default function App() {
-  const { state, error, refresh, push } = useBotState();
+  const { state: pushed, error, refresh, push } = useBotState();
+  // until the page knows grids: the first grid of the push, in the single-grid shape
+  const state = useMemo(() => (pushed ? shownState(pushed) : null), [pushed]);
   const markets = useMarkets();
   const stats = useMarketStats();
   const grid = state?.grid ?? null;

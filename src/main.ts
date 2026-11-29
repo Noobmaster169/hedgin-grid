@@ -17,6 +17,7 @@ import { AccountLocked, DatabaseUnreachable, openStore } from "./store/open.js";
 import type { Store } from "./store/store.js";
 import { WriteQueue } from "./store/writeQueue.js";
 import { LiveHub } from "./live.js";
+import { type ApiSources, type BotState, alertList, apiDeps, botState } from "./api.js";
 import { createServer } from "./server.js";
 import { type FillStream, extractOurTakerFills, startFillStream } from "./stream.js";
 import { signatureStatuses } from "./chain/send.js";
@@ -90,17 +91,8 @@ async function main() {
   await alerts.load();
   // set before anything can call it: the hub pushes only once the server has a page subscribed
   let manager: GridManager | null = null;
-  const alertList = () => {
-    const live = hub.live();
-    const grids = (manager?.live() ?? []).map((g) => ({ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason }));
-    return alerts.list({ grids, stream: live.stream, streamSince: live.streamSince, now: Date.now() });
-  };
-  /** Until the page knows grids (Task 10): every field of one grid, the live or halted one with the lowest id, plus `grids`. */
-  const snapshot = (): object => {
-    const shown = manager?.shown() ?? null;
-    const one = shown ?? { grid: null, fills: [], view: { midTicks: null, positionLots: null, collateralUsd: null, at: null }, pnl: null };
-    return { ...one, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, live: hub.live(shown?.grid?.config.symbol), alerts: alertList(), grids: manager?.live() ?? [] };
-  };
+  let api: ApiSources | null = null;
+  const snapshot = (): BotState | null => (api ? botState(api) : null);
   /** Every open page gets the full state pushed on each change (server-sent events, see /api/events). */
   const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
   /** One settled trader read, every market's position in it, shared by every grid. */
@@ -198,6 +190,8 @@ async function main() {
   });
   const grids = new GridManager({ store: store(), accountId, markets: () => markets, maxGrids: config.maxGrids, engineDeps, stream, account, hub, bookCheckMs: config.bookCheckSeconds * 1000, alerts, writes });
   manager = grids;
+  const sources: ApiSources = { manager: grids, store: store(), accountId, account, hub, alerts, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, maxGrids: config.maxGrids };
+  api = sources;
   // transactions a previous process sent and never saw settle: looked up before any grid's first check
   await grids.settleOpenTxs((sigs) => meter.withPurpose("startup", () => signatureStatuses(conn, sigs)));
   await grids.resumeAll();
@@ -211,7 +205,7 @@ async function main() {
   // a stream outage becomes an alert after 2 minutes: push when the list changes, with no change to trigger it
   let alertIds = "";
   every(15_000, () => {
-    const ids = alertList().map((a) => a.id).join(",");
+    const ids = alertList(sources).map((a) => a.id).join(",");
     if (ids !== alertIds) hub.changed();
     alertIds = ids;
   });
@@ -221,27 +215,11 @@ async function main() {
   every(60_000, projectRpc);
 
   const server = createServer({
-    state: async () => snapshot(),
+    ...apiDeps(sources),
     subscribe: (push) => hub.subscribe(push),
-    dismissAlert: async (id) => {
-      const ok = await alerts.dismiss(id);
-      if (ok) hub.changed();
-      return ok;
-    },
-    start: (cfg) => grids.start(cfg),
-    stop: async ({ close, id }) => {
-      const target = id ?? grids.live()[0]?.id;
-      if (target === undefined) return { status: 200, body: { ok: true } };
-      const r = await grids.stop(target, { close });
-      return "status" in r ? { status: r.status, body: { error: r.error } } : { status: 200, body: r };
-    },
     markets: () =>
       markets.filter((m) => m.active).map((m) => ({ symbol: m.symbol, tickSize: m.tickSize, baseLotsDecimals: m.baseLotsDecimals, makerFee: m.makerFee, takerFee: m.takerFee, maxLeverage: m.maxLeverage, name: m.name, logoUri: m.logoUri, assetClass: m.assetClass, maintenanceFraction: m.maintenanceFraction })),
-    closePosition: async (symbol) => {
-      const r = await grids.closePosition(symbol);
-      return "status" in r ? { status: r.status, body: { error: r.error } } : "error" in r ? { status: 502, body: r } : { status: 200, body: r };
-    },
-    rpcUsage: (range) => meter.report(range),
+    rpcUsage: (range, symbol) => meter.report(range, symbol),
     page: (p) => {
       const file = join(WEB, p);
       return file.startsWith(WEB) && existsSync(file) ? { type: TYPES[extname(file)] ?? "application/octet-stream", body: readFileSync(file) } : null;

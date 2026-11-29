@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { closePlan } from "../../../../src/closePlan.js";
 import type { TraderView } from "../../hooks/useTraderView";
-import { type BotState, type CloseResult, api } from "../../lib/api";
+import { type ShownState, type CloseResult, api } from "../../lib/api";
 import { Dialog } from "../Dialog";
 import { CloseChoice, closeOutcome } from "./CloseChoice";
 
 /** Stop (or clear a halted grid) with the CEX choice. `halted` changes the wording, and closes the whole position after an outside change. */
-export function StopModal({ open, onClose, state, mark, onDone, traderView, halted = false }: { open: boolean; onClose(): void; state: BotState; mark: number | undefined; onDone(): void; traderView: TraderView | null; halted?: boolean }) {
+export function StopModal({ open, onClose, state, mark, onDone, traderView, halted = false }: { open: boolean; onClose(): void; state: ShownState; mark: number | undefined; onDone(): void; traderView: TraderView | null; halted?: boolean }) {
   const g = state.grid!;
   const [close, setClose] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -25,7 +25,7 @@ export function StopModal({ open, onClose, state, mark, onDone, traderView, halt
   const go = async () => {
     setBusy(true);
     try {
-      const r = await api.stop(close);
+      const r = await api.stop(state.id!, close);
       onDone();
       if (r.closed) setResult({ closed: r.closed });
       else if (close) setResult({ error: "The grid was already stopped, so nothing was closed." });

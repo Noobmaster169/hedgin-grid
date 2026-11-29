@@ -6,10 +6,10 @@ import type { MarketTrade, StreamStatus } from "./stream.js";
  */
 export interface LiveTrade { signature: string; t: number; blockTime: number | null; takerSide: "buy" | "sell"; lots: number; priceTicks: number; ours: boolean }
 /**
- * What the page gets besides the grids' state. `stream`: "off" while no grid runs. `trades`: those of
- * `tradesSymbol` (the market asked for); `tradesBySymbol`: every market's, newest first.
+ * What the page gets besides the grids' state. `stream`: "off" while no grid runs. `trades`: each market's
+ * latest trades, by symbol, newest first.
  */
-export interface LiveState { stream: StreamStatus | "off"; streamSince: number; trades: LiveTrade[]; tradesSymbol: string; tradesBySymbol: Record<string, LiveTrade[]>; rpcProjected30dUsd: number | null }
+export interface LiveState { stream: StreamStatus | "off"; streamSince: number; trades: Record<string, LiveTrade[]>; rpcProjected30dUsd: number | null }
 
 const PUSH_AFTER_MS = 150;
 /** Block times kept for slots whose trades may still arrive (about 4 minutes of slots). */
@@ -24,7 +24,7 @@ export class LiveHub {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private blockTimes = new Map<number, number>();
   private slotOf = new Map<string, number>();
-  private state: Omit<LiveState, "trades" | "tradesSymbol" | "tradesBySymbol"> = { stream: "off", streamSince: 0, rpcProjected30dUsd: null };
+  private state: Omit<LiveState, "trades"> = { stream: "off", streamSince: 0, rpcProjected30dUsd: null };
   /** Each market's latest trades, newest first (capped per market). */
   private trades: Record<string, LiveTrade[]> = {};
 
@@ -45,9 +45,9 @@ export class LiveHub {
     }, PUSH_AFTER_MS);
   }
 
-  /** The live state, with `symbol`'s trades as `trades` (none when it is ""). */
-  live(symbol = ""): LiveState {
-    return { ...this.state, trades: this.trades[symbol] ?? [], tradesSymbol: symbol, tradesBySymbol: { ...this.trades } };
+  /** The live state; the caller gets its own copy of the trades. */
+  live(): LiveState {
+    return { ...this.state, trades: Object.fromEntries(Object.entries(this.trades).map(([s, list]) => [s, [...list]])) };
   }
 
   addTrades(symbol: string, trades: MarketTrade[]) {

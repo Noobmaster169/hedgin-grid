@@ -2,21 +2,31 @@ import { type IncomingMessage, type Server, type ServerResponse, createServer as
 import type { GridConfig } from "./grid.js";
 import type { Range } from "./meter.js";
 
-/** What the server calls; main.ts wires the engine and the meter. */
+/** What the server calls; `src/api.ts` builds most of it from the manager, the store and the account. */
 export interface ServerDeps {
   state(): Promise<unknown>;
   /** Calls `push` with the full state on every change until the returned function is called. */
   subscribe(push: (state: unknown) => void): () => void;
-  /** Clears one dismissible alert; false when there is none with that id. */
-  dismissAlert(id: string): boolean | Promise<boolean>;
-  start(cfg: GridConfig): Promise<{ ok: true } | { error: string }>;
-  /** Stops grid `id` (none given: the grid the state shows); `status` is the HTTP status to answer with. */
-  stop(opts: { close: boolean; id?: number }): Promise<{ status: number; body: unknown }>;
-  /** Active markets with the fields the terminal needs. */
-  markets(): unknown[];
+  /** `live`: the live and halted grids; else every grid, newest first, a page before grid id `before`. */
+  grids(q: { live?: boolean; before?: number }): Promise<unknown[]>;
+  /** The grid, or null when there is none with that id (404). */
+  grid(id: number): Promise<unknown | null>;
+  /** A page of its fills, newest first, before the cursor `before`; null when there is no such grid. */
+  fills(id: number, before?: number): Promise<{ rows: unknown[]; next: number | null } | null>;
+  /** A page of its log, newest first, before event id `before`; null when there is no such grid. */
+  events(id: number, before?: number): Promise<unknown[] | null>;
+  /** Its P&L snapshots; null when there is no such grid. */
+  pnl(id: number): Promise<unknown[] | null>;
+  start(cfg: GridConfig): Promise<{ ok: true; id: number } | { error: string }>;
+  /** Stops grid `id`; `status` is the HTTP status to answer with. */
+  stop(id: number, opts: { close: boolean }): Promise<{ status: number; body: unknown }>;
   /** Flattens the whole position on a market; `status` is the HTTP status to answer with. */
   closePosition(symbol: string): Promise<{ status: number; body: unknown }>;
-  rpcUsage(range: Range): unknown;
+  /** Clears one dismissible alert; false when there is none with that id. */
+  dismissAlert(id: string): boolean | Promise<boolean>;
+  /** Active markets with the fields the terminal needs. */
+  markets(): unknown[];
+  rpcUsage(range: Range, symbol?: string): unknown;
   /** A file of the page, or null. */
   page(path: string): { type: string; body: Buffer } | null;
 }
@@ -28,6 +38,10 @@ const ASSET = /^\/(index\.html|assets\/[\w.-]+\.(js|css|woff2?|svg))$/;
 const MAX_BODY = 16 * 1024;
 const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const hostName = (host: string) => host.replace(/:\d+$/, "").toLowerCase();
+const ID = /^\d{1,12}$/;
+const SYMBOL = /^[A-Za-z0-9]{1,16}$/;
+/** `/api/grids/:id` and its sub-routes; the id is checked apart, so a bad one answers 400, not 404. */
+const GRID_PATH = /^\/api\/grids\/([^/]*)(?:\/(fills|events|pnl|stop))?$/;
 
 /** Sent on every response: no other site may frame the page; the page loads only its own files. */
 const SECURITY = {
@@ -44,7 +58,7 @@ const num = (v: unknown) => typeof v === "number" && Number.isFinite(v);
 /** Checks a Start request; nothing runs on an error (pure). Range rules live in buildGrid. */
 export function parseGridConfig(raw: unknown): GridConfig | { error: string } {
   const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  if (typeof b.symbol !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(b.symbol)) return { error: "symbol is required (letters and digits)" };
+  if (typeof b.symbol !== "string" || !SYMBOL.test(b.symbol)) return { error: "symbol is required (letters and digits)" };
   for (const k of ["lower", "upper", "levels", "usdPerOrder"] as const) if (!num(b[k])) return { error: `${k} must be a number` };
   // the grid's margin budget: required, the share of the vault's collateral this grid may use
   if (!num(b.investment)) return { error: "investment must be a number" };
@@ -104,7 +118,7 @@ function readBody(req: IncomingMessage): Promise<unknown> {
 }
 
 /** Server-sent events: the state at once, then the full state again on every change (local, so no diffs). */
-async function events(req: IncomingMessage, res: ServerResponse, deps: ServerDeps) {
+async function eventStream(req: IncomingMessage, res: ServerResponse, deps: ServerDeps) {
   res.writeHead(200, { ...SECURITY, "content-type": "text/event-stream; charset=utf-8", connection: "keep-alive", "x-accel-buffering": "no" });
   const write = (v: unknown) => res.write(`data: ${jsonSafe(v)}\n\n`);
   write(await deps.state());
@@ -126,40 +140,83 @@ export function createServer(deps: ServerDeps): Server {
       req.resume();
       return send(res, no.status, { error: no.error });
     }
+    /** The POST body as an object; an unreadable one has been answered (400) and is null. */
+    const body = async (): Promise<Record<string, unknown> | null> => {
+      try {
+        const raw = await readBody(req);
+        return (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+      } catch (e) {
+        send(res, 400, { error: (e as Error).message });
+        return null;
+      }
+    };
+    /** `?before=`: absent, or a whole number (else 400 and undefined is never mistaken for it). */
+    const before = (): number | undefined | false => {
+      const v = url.searchParams.get("before");
+      if (v === null) return undefined;
+      if (ID.test(v)) return Number(v);
+      send(res, 400, { error: "before must be a number" });
+      return false;
+    };
     try {
       if (req.method === "GET" && path === "/api/state") return send(res, 200, await deps.state());
-      if (req.method === "GET" && path === "/api/events") return events(req, res, deps);
+      if (req.method === "GET" && path === "/api/events") return eventStream(req, res, deps);
       if (req.method === "GET" && path === "/api/markets") return send(res, 200, deps.markets());
       if (req.method === "GET" && path === "/api/rpc-usage") {
         const r = url.searchParams.get("range") as Range;
-        return send(res, 200, deps.rpcUsage(RANGES.includes(r) ? r : "24h"));
+        const symbol = url.searchParams.get("symbol");
+        if (symbol !== null && !SYMBOL.test(symbol)) return send(res, 400, { error: "symbol must be letters and digits" });
+        return send(res, 200, deps.rpcUsage(RANGES.includes(r) ? r : "24h", symbol === null ? undefined : symbol.toUpperCase()));
       }
-      if (req.method === "POST" && (path === "/api/start" || path === "/api/stop" || path === "/api/close-position" || path === "/api/alerts/dismiss")) {
-        let raw: unknown;
-        try {
-          raw = await readBody(req);
-        } catch (e) {
-          return send(res, 400, { error: (e as Error).message });
-        }
-        const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-        if (path === "/api/stop") {
-          if (b.id !== undefined && !(Number.isInteger(b.id) && (b.id as number) > 0)) return send(res, 400, { error: "id must be a grid id (a positive whole number)" });
-          const r = await deps.stop({ close: b.close === true, ...(b.id !== undefined ? { id: b.id as number } : {}) });
+      if (req.method === "GET" && path === "/api/grids") {
+        const status = url.searchParams.get("status") ?? "all";
+        if (status !== "live" && status !== "all") return send(res, 400, { error: "status must be live or all" });
+        const b = before();
+        if (b === false) return;
+        return send(res, 200, await deps.grids(status === "live" ? { live: true } : b === undefined ? {} : { before: b }));
+      }
+      if (req.method === "POST" && path === "/api/grids") {
+        const b = await body();
+        if (!b) return;
+        const cfg = parseGridConfig(b);
+        if ("error" in cfg) return send(res, 400, cfg);
+        const r = await deps.start(cfg);
+        return send(res, "error" in r ? 400 : 200, r);
+      }
+      const grid = GRID_PATH.exec(path);
+      if (grid && (req.method === "GET" ? grid[2] !== "stop" : req.method === "POST" && grid[2] === "stop")) {
+        if (!ID.test(grid[1]!)) return send(res, 400, { error: "id must be a number" });
+        const id = Number(grid[1]);
+        const none = () => send(res, 404, { error: "no such grid" });
+        if (grid[2] === "stop") {
+          const b = await body();
+          if (!b) return;
+          const r = await deps.stop(id, { close: b.close === true });
           return send(res, r.status, r.body);
         }
+        if (grid[2] === "pnl") {
+          const rows = await deps.pnl(id);
+          return rows ? send(res, 200, rows) : none();
+        }
+        if (grid[2] === "fills" || grid[2] === "events") {
+          const b = before();
+          if (b === false) return;
+          const page = grid[2] === "fills" ? await deps.fills(id, b) : await deps.events(id, b);
+          return page ? send(res, 200, page) : none();
+        }
+        const g = await deps.grid(id);
+        return g ? send(res, 200, g) : none();
+      }
+      if (req.method === "POST" && (path === "/api/close-position" || path === "/api/alerts/dismiss")) {
+        const b = await body();
+        if (!b) return;
         if (path === "/api/alerts/dismiss") {
           if (typeof b.id !== "string" || !b.id || b.id.length > 64) return send(res, 400, { error: "id is required" });
           return (await deps.dismissAlert(b.id)) ? send(res, 200, { ok: true }) : send(res, 404, { error: "no such alert" });
         }
-        if (path === "/api/close-position") {
-          if (typeof b.symbol !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(b.symbol)) return send(res, 400, { error: "symbol is required (letters and digits)" });
-          const r = await deps.closePosition(b.symbol.toUpperCase());
-          return send(res, r.status, r.body);
-        }
-        const cfg = parseGridConfig(raw);
-        if ("error" in cfg) return send(res, 400, cfg);
-        const r = await deps.start(cfg);
-        return send(res, "error" in r ? 400 : 200, r);
+        if (typeof b.symbol !== "string" || !SYMBOL.test(b.symbol)) return send(res, 400, { error: "symbol is required (letters and digits)" });
+        const r = await deps.closePosition(b.symbol.toUpperCase());
+        return send(res, r.status, r.body);
       }
       if (req.method === "GET" && !path.startsWith("/api/")) {
         // the Vite build: index.html and hashed assets; any other extension-less path is the app itself

@@ -32,16 +32,19 @@ describe("LiveHub", () => {
 
   it("LiveHub keeps the newest trades of each market apart, newest first, capped per market", () => {
     const hub = new LiveHub({ snapshot: () => ({}), now: () => 42, keepTrades: 3 });
+    expect(hub.live().trades).toEqual({});
     hub.addTrades("SOL", [trade("a"), trade("b")]);
     hub.addTrades("SOL", [trade("c", true), trade("d")]);
-    expect(hub.live("SOL").trades.map((t) => t.signature)).toEqual(["d", "c", "b"]);
-    expect(hub.live("SOL").trades[1]).toEqual({ signature: "c", t: 42, blockTime: null, takerSide: "buy", lots: 2, priceTicks: 7000, ours: true });
-    expect(hub.live("SOL").tradesSymbol).toBe("SOL");
+    expect(hub.live().trades.SOL!.map((t) => t.signature)).toEqual(["d", "c", "b"]);
+    expect(hub.live().trades.SOL![1]).toEqual({ signature: "c", t: 42, blockTime: null, takerSide: "buy", lots: 2, priceTicks: 7000, ours: true });
     hub.addTrades("BTC", [trade("e")]);
-    expect(hub.live("BTC").trades.map((t) => t.signature)).toEqual(["e"]);
-    expect(hub.live("SOL").trades.map((t) => t.signature)).toEqual(["d", "c", "b"]);
-    expect(Object.keys(hub.live().tradesBySymbol).sort()).toEqual(["BTC", "SOL"]);
-    expect(hub.live()).toMatchObject({ trades: [], tradesSymbol: "" });
+    expect(hub.live().trades.BTC!.map((t) => t.signature)).toEqual(["e"]);
+    expect(hub.live().trades.SOL!.map((t) => t.signature)).toEqual(["d", "c", "b"]);
+    expect(Object.keys(hub.live().trades).sort()).toEqual(["BTC", "SOL"]);
+    expect(Object.keys(hub.live()).sort()).toEqual(["rpcProjected30dUsd", "stream", "streamSince", "trades"]);
+    // a caller changing its copy changes nothing kept
+    hub.live().trades.SOL!.length = 0;
+    expect(hub.live().trades.SOL).toHaveLength(3);
   });
 
   it("LiveHub stamps each trade with its slot's block time, whichever arrives first", () => {
@@ -49,10 +52,10 @@ describe("LiveHub", () => {
     hub.setBlockTime(7, 1_000);
     hub.addTrades("SOL", [{ ...trade("a"), slot: 7 }, { ...trade("b"), slot: 8 }]);
     hub.addTrades("BTC", [{ ...trade("c"), slot: 8 }]);
-    expect(hub.live("SOL").trades.map((t) => [t.signature, t.blockTime])).toEqual([["b", null], ["a", 1_000]]);
+    expect(hub.live().trades.SOL!.map((t) => [t.signature, t.blockTime])).toEqual([["b", null], ["a", 1_000]]);
     hub.setBlockTime(8, 2_000);
-    expect(hub.live("SOL").trades.map((t) => [t.signature, t.blockTime])).toEqual([["b", 2_000], ["a", 1_000]]);
-    expect(hub.live("BTC").trades.map((t) => [t.signature, t.blockTime])).toEqual([["c", 2_000]]);
+    expect(hub.live().trades.SOL!.map((t) => [t.signature, t.blockTime])).toEqual([["b", 2_000], ["a", 1_000]]);
+    expect(hub.live().trades.BTC!.map((t) => [t.signature, t.blockTime])).toEqual([["c", 2_000]]);
   });
 
   it("LiveHub remembers since when the stream has had its status", () => {

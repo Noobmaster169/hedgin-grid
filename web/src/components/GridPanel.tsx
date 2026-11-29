@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from "react";
-import { type BotState, type Market, api, lotsToBase, priceDecimals } from "../lib/api";
+import { type ShownState, type Market, api, lotsToBase, priceDecimals } from "../lib/api";
 import type { Estimate } from "../lib/estimates";
 import { amount, pct, price, short, usd } from "../lib/format";
 import { Dialog } from "./Dialog";
@@ -11,7 +11,7 @@ export type ModalName = "setup" | "stop" | "halt" | "levels" | "fills" | "positi
 
 /** The one side panel, laid out like a CEX futures-grid form: setup when idle, the bot card while running. */
 export function GridPanel({ state, symbol, market, mark, form, setForm, est, open, refresh, positionRow, available }: {
-  state: BotState | null;
+  state: ShownState | null;
   symbol: string;
   market: Market | undefined;
   mark: number | undefined;
@@ -270,7 +270,7 @@ function Row({ label, value, tone = "", hint }: { label: string; value: string; 
   );
 }
 
-function Running({ state, mark, open }: { state: BotState; mark: number | undefined; open(m: ModalName): void }) {
+function Running({ state, mark, open }: { state: ShownState; mark: number | undefined; open(m: ModalName): void }) {
   const g = state.grid!;
   const d = priceDecimals(g.market);
   const pos = state.view.positionLots;
