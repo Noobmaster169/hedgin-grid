@@ -204,6 +204,12 @@ export class GridManager {
   }
 
   private drop(g: Grid) {
+    // seen stopped in memory, but its save failed and the engine put it back: it runs on
+    if (this.status(g) !== "stopped") {
+      g.ending = false;
+      this.sync();
+      return;
+    }
     g.feed?.close();
     this.grids = this.grids.filter((x) => x !== g);
     this.sync();
@@ -211,7 +217,11 @@ export class GridManager {
   }
 
   /** Every grid stored as starting, running or halted gets its engine back and a check; then the stream follows the running ones. */
-  async resumeAll(): Promise<void> {
+  resumeAll(): Promise<void> {
+    return this.serial(() => this.resumeNow());
+  }
+
+  private async resumeNow(): Promise<void> {
     const rows = await this.o.store.loadGrids(this.o.accountId, ["starting", "running", "halted"]);
     this.resuming = true;
     try {

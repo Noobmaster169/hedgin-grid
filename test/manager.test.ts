@@ -180,6 +180,41 @@ describe("GridManager", () => {
     mgr.close();
   });
 
+  it("a Stop whose save fails keeps the grid, its feed and its market, even when another grid changed meanwhile", async () => {
+    const store = new MemoryStore();
+    const save = store.saveGrid.bind(store);
+    let failStop = true;
+    let during: () => void = () => undefined;
+    store.saveGrid = async (id, s, sync) => {
+      if (s.status === "stopped" && failStop) {
+        failStop = false;
+        during();
+        await flush();
+        throw new Error("database down");
+      }
+      return save(id, s, sync);
+    };
+    const { chain, stream, mgr } = await setup({ store });
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    await mgr.start(cfg("BTC"));
+    // a BTC fill lands while SOL's stop is being saved
+    during = () => mgr.routeFill("BTC", chain.fill("BTC", T(99), "b1:0"));
+    await expect(mgr.stop(sol.id, {})).rejects.toThrow("database down");
+    await flush();
+    expect(mgr.live().map((g) => [g.state.config.symbol, g.state.status])).toEqual([["SOL", "running"], ["BTC", "running"]]);
+    expect(stream.sets.at(-1)).toEqual(["BTC", "SOL"]);
+    chain.markets.SOL!.book.push({ side: "buy", priceTicks: T(99), remainingLots: 49 });
+    chain.markets.SOL!.placed = [];
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    expect(placesOf(chain.markets.SOL!.placed)).toEqual(["sell@10"]);
+    // Stop pressed again works
+    expect(await mgr.stop(sol.id, {})).toEqual({ ok: true });
+    await flush();
+    expect(mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    mgr.close();
+  });
+
   it("a stop price stopping a grid drops it like a Stop", async () => {
     const { stream, mgr } = await setup();
     await mgr.start(cfg("SOL", { stopBelow: 95 }));
