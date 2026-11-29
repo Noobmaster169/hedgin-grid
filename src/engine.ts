@@ -53,6 +53,8 @@ export interface EngineDeps {
   sleep(ms: number): Promise<void>;
 }
 
+/** What the last book check (or a fill's event) showed of the market and the account. */
+export interface EngineView { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null }
 export type LogKind = "start" | "fill" | "check" | "halt" | "stop" | "close" | "error";
 /** `positionAfterLots`: our position in the market once this fill settled, when the event carries it. */
 export type EngineFill = Fill & { slot: number; positionAfterLots?: number };
@@ -92,7 +94,7 @@ export class Engine {
   private fillSlot = 0;
   /** When the grid's state was last known to match the chain: its start, or the last book check. */
   private lastLookAt = 0;
-  private view: { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null } = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
+  private view: EngineView = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
   /** The last trade on the grid's market, in ticks: the price P&L is marked at between book checks. */
   private lastTicks: number | null = null;
   /** Counter-order sends still confirming. */
@@ -111,8 +113,15 @@ export class Engine {
 
   constructor(private readonly deps: EngineDeps) {}
 
+  /** `markTicks`: the price the P&L is marked at (the last trade, else the last book mid); null before either. */
   state() {
-    return { grid: this.grid, fills: [...this.lines], view: { ...this.view }, pnl: this.grid ? gridPnl(this.grid, this.lastTicks ?? this.view.midTicks) : null, sync: this.marks() };
+    const markTicks = this.lastTicks ?? this.view.midTicks;
+    return { grid: this.grid, fills: [...this.lines], view: { ...this.view }, pnl: this.grid ? gridPnl(this.grid, markTicks) : null, sync: this.marks(), markTicks };
+  }
+
+  /** Resolves once everything queued so far (a stop and its close included) has finished. */
+  idle(): Promise<void> {
+    return this.run(async () => undefined);
   }
 
   /** Waits for every counter order still being sent. */
