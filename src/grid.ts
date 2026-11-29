@@ -14,6 +14,8 @@ export interface GridConfig {
   /** Stop prices (USD): a trade at or beyond one stops the grid and closes its position at market. */
   stopBelow?: number;
   stopAbove?: number;
+  /** This grid's share of the account's collateral (USD); absent on grids started before it was set. */
+  marginBudgetUsd?: number;
 }
 /** Fees are fractions of notional (0.00005 = 0.5 bps); absent on grids saved before P&L was tracked. */
 export interface MarketParams { tickSize: number; baseLotsDecimals: number; makerFee?: number; takerFee?: number; maxLeverage?: number; maintenanceFraction?: number }
@@ -36,6 +38,8 @@ export interface FillRecord {
   sig?: string;
   /** Book-check fills: it happened between `since` and `t` (the last look and the check that found it). */
   since?: number;
+  /** The fill's identity within its grid: `signature:eventIndex` for a stream fill, made by the engine for others. */
+  seq?: string;
 }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
 export interface GridState {
@@ -52,7 +56,8 @@ export interface GridState {
   appliedSeqs: string[];
   roundTrips: number;
   spreadUsd: number;
-  status: "running" | "stopped" | "halted";
+  /** `starting`: inserted at Start, orders on their way, trader id not yet known. */
+  status: "starting" | "running" | "stopped" | "halted";
   haltReason: string | null;
   traderId: number | null;
   startedAt: number;

@@ -3,6 +3,8 @@
  * while a grid runs) are worked out from the current state and clear once resolved. Events (fills the stream
  * missed while it was live, a failed or unconfirmed close, a stop price reached) stay until someone dismisses them.
  */
+import type { GridState } from "./grid.js";
+
 export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered";
 /** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). */
 export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean }
@@ -11,7 +13,7 @@ export const STREAM_DOWN_ALERT_MS = 120_000;
 const KEEP_EVENTS = 20;
 
 export interface AlertInputs {
-  grid: { status: "running" | "stopped" | "halted"; haltReason: string | null } | null;
+  grid: { status: GridState["status"]; haltReason: string | null } | null;
   stream: "off" | "connecting" | "live" | "offline";
   /** When the stream got its current status (ms). */
   streamSince: number;
