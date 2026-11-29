@@ -182,21 +182,27 @@ const PING_MS = 30_000;
 const MAX_BACKOFF_MS = 30_000;
 
 /**
- * Which market a transaction update belongs to, from the names of the filters it matched: the one current
- * market among them, "ambiguous" when it matched more than one, or null when it matched none (a market just
- * dropped whose update was already on its way, or a name that is not a market).
+ * Which market a transaction belongs to, from the orderbooks among its account keys (static and loaded).
+ * Its events carry no orderbook, so its fills and trades can be told apart only when it touches exactly one
+ * known orderbook: that one market's when it is followed (`current`: orderbook to symbol), else nobody's.
+ * A transaction touching several is "ambiguous", naming the followed markets among them (none: ignored).
+ * `known` is every orderbook the caller knows; the followed ones count whether it lists them or not.
  */
-function route(filters: string[], current: ReadonlySet<string>): { symbol: string } | { ambiguous: string[] } | null {
-  const hits = [...new Set(filters.filter((f) => current.has(f)))].sort();
-  if (hits.length === 1) return { symbol: hits[0]! };
-  return hits.length > 1 ? { ambiguous: hits } : null;
+export function route(accountKeys: string[], known: ReadonlySet<string>, current: ReadonlyMap<string, string>): { symbol: string } | { ambiguous: string[] } | null {
+  const books = new Set(accountKeys.filter((k) => known.has(k) || current.has(k)));
+  if (books.size === 1) {
+    const symbol = current.get([...books][0]!);
+    return symbol === undefined ? null : { symbol };
+  }
+  const followed = [...books].flatMap((b) => current.get(b) ?? []).sort();
+  return books.size > 1 && followed.length ? { ambiguous: followed } : null;
 }
 
 /**
  * One subscription for every market the caller follows: every confirmed, successful transaction touching
- * any of their orderbooks, with one transaction filter per market named by its symbol. Each update is routed
- * by the filters it matched, so a fill reaches `onFill` with its own market's symbol, and a transaction that
- * matched several markets delivers nothing (`onAmbiguous` instead). `setMarkets` rewrites the subscription on
+ * any of their orderbooks, with one transaction filter per market named by its symbol. Each transaction is
+ * routed by the orderbooks among its account keys (see `route`), so a fill reaches `onFill` with its own
+ * market's symbol, and a transaction touching several orderbooks delivers nothing (`onAmbiguous` instead). `setMarkets` rewrites the subscription on
  * the open connection; with no markets the connection stays up for block updates. Reconnects forever with
  * backoff; `onConnect` fires after every subscribe, the first one included, so the caller can run a book
  * check for anything that filled while the stream wasn't up. Every update is metered, with its market.
@@ -205,12 +211,14 @@ export function startFillStream(opts: {
   url: string;
   token: string;
   ourTrader: string;
+  /** Every Phoenix orderbook the caller knows, followed or not: a transaction touching two of them is ambiguous. */
+  orderbooks(): ReadonlySet<string>;
   /** Every update is counted (`record` only), against its market's symbol ("" when it has none). */
   meter: Pick<Meter, "record">;
   onFill(symbol: string, f: StreamFill): void;
   /** Every trade on a market (any trader), one call per transaction that has any. */
   onTrades?(symbol: string, t: MarketTrade[]): void;
-  /** A transaction that matched more than one market: its fills were not applied. */
+  /** A transaction that touched a followed market's orderbook and another one: its fills were not applied. */
   onAmbiguous(symbols: string[], signature: string): void;
   /** "connecting" before each (re)subscribe, "live" once subscribed, "offline" while waiting to retry. */
   onStatus?(s: StreamStatus): void;
@@ -230,7 +238,8 @@ export function startFillStream(opts: {
   let ping: NodeJS.Timeout | null = null;
   /** The markets followed, sorted by symbol; `key` identifies the set. */
   let markets: MarketSub[] = [];
-  let symbols: ReadonlySet<string> = new Set();
+  /** Orderbook to symbol, for the followed markets. */
+  let followed: ReadonlyMap<string, string> = new Map();
   const keyOf = (m: MarketSub[]) => JSON.stringify(m.map((x) => [x.symbol, x.orderbook]));
   let key = keyOf(markets);
   /** The set the open stream's server side has: the subscribe's request or the last write. */
@@ -251,7 +260,7 @@ export function startFillStream(opts: {
   });
   /** Brings the open stream's subscription to the current set, if it isn't there already. */
   const sync = () => {
-    if (!open || sentKey === key) return;
+    if (closed || !open || sentKey === key) return;
     sentKey = key;
     open.write(request(), () => undefined);
   };
@@ -259,16 +268,17 @@ export function startFillStream(opts: {
   const onData = (u: SubscribeUpdate) => {
     const bytes = SubscribeUpdate.encode(u).finish().length;
     if (u.transaction) {
-      const to = route(u.filters ?? [], symbols);
+      // the account keys decide, not the filter names: a name may be stale, and one transaction may touch
+      // several orderbooks whose fills nothing in the events tells apart
+      const raw = fromYellowstone(u.transaction);
+      const to = raw ? route(raw.accountKeys, opts.orderbooks(), followed) : null;
       opts.meter.record("grpc:transactions", 1, bytes, "stream", to && "symbol" in to ? to.symbol : "");
-      if (!to) return;
+      if (!raw || !to) return;
       if ("ambiguous" in to) {
-        const sig = u.transaction.transaction?.signature;
-        opts.onAmbiguous(to.ambiguous, sig ? bs58.encode(sig) : "");
+        opts.meter.record("grpc:ambiguous", 1, 0, "stream", "");
+        opts.onAmbiguous(to.ambiguous, raw.signature);
         return;
       }
-      const raw = fromYellowstone(u.transaction);
-      if (!raw) return;
       for (const f of extractOurFills(raw, opts.ourTrader)) opts.onFill(to.symbol, f);
       const trades = extractMarketTrades(raw, opts.ourTrader);
       if (trades.length) opts.onTrades?.(to.symbol, trades);
@@ -335,11 +345,14 @@ export function startFillStream(opts: {
   void run();
   return {
     setMarkets(m) {
+      if (closed) return;
+      if (new Set(m.map((x) => x.symbol)).size !== m.length) throw new Error(`setMarkets: a symbol is listed twice (${m.map((x) => x.symbol).join(", ")})`);
+      if (new Set(m.map((x) => x.orderbook)).size !== m.length) throw new Error(`setMarkets: an orderbook is listed twice (${m.map((x) => x.symbol).join(", ")})`);
       const next = [...m].sort((a, b) => (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
       const nextKey = keyOf(next);
       if (nextKey === key) return;
       markets = next;
-      symbols = new Set(next.map((x) => x.symbol));
+      followed = new Map(next.map((x) => [x.orderbook, x.symbol]));
       key = nextKey;
       sync();
     },

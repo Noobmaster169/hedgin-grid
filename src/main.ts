@@ -210,6 +210,8 @@ async function main() {
     url: config.grpcUrl,
     token: config.grpcToken,
     ourTrader: trader.toBase58(),
+    // every Phoenix orderbook, followed or not: a transaction touching two of them delivers no fill
+    orderbooks: () => new Set(markets.map((m) => m.marketPubkey)),
     meter,
     // a fill or trade of any market but the running grid's is not this grid's
     onFill: (s, f) => {
@@ -222,9 +224,10 @@ async function main() {
       // every trade marks the P&L and is checked against the grid's stop prices
       for (const x of t) engine.onPrice(s, x.priceTicks);
     },
-    // a transaction that touched several followed markets delivers no fill: the book check finds them
+    // a transaction that touched the followed book and another delivers no fill: the book check finds them
     onAmbiguous: (symbols, sig) => {
-      console.error(stamp(`fill stream: transaction ${sig} touched ${symbols.join(", ")}; its fills are left to a book check`));
+      if (!symbols.includes(streamMarket)) return;
+      console.error(stamp(`fill stream: transaction ${sig} touched ${streamMarket}'s orderbook and another; its fills are left to a book check`));
       soon.request();
     },
     onBlock: (blockhash, height) => ctx.hot.noteBlock(blockhash, height),
