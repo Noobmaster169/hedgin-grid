@@ -55,7 +55,7 @@ export class GridManager {
 
   private create(symbol: string, stored: StoredGrid | null): Grid {
     const m = this.o.markets().find((x) => x.symbol === symbol);
-    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, closing: false, failed: false, chain: null, viewError: null, pushError: null,
+    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, closing: false, failed: false, chain: null, viewError: null, pushError: null, ambiguousAt: null,
       // loaded already halted: it halted before this process, and the account's margin now says nothing of why
       marginLowHalt: stored?.state.status === "halted" ? false : null };
     g.engine = new Engine(this.deps(g));
@@ -322,8 +322,19 @@ export class GridManager {
     if (g) haltedTrades(this.watch, g, t, (m) => this.event(g, "error", m), () => this.o.hub.addTrades(symbol, t));
   }
 
-  /** A transaction touched several followed orderbooks: none of its fills were applied; each market's check finds them. */
+  /**
+   * A transaction touched several orderbooks, these followed: none of its fills were applied; each market's check
+   * finds them. Each market's grid remembers when (by its own clock), so those fills raise no `missed-while-live`.
+   */
   ambiguous(symbols: string[]): void {
+    for (const g of this.grids) {
+      if (!symbols.includes(g.symbol)) continue;
+      try {
+        g.ambiguousAt = g.chain?.now() ?? Date.now();
+      } catch {
+        g.ambiguousAt = Date.now();
+      }
+    }
     for (const s of symbols) this.feedOf(s)?.checkSoon();
   }
 

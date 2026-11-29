@@ -171,6 +171,55 @@ describe("GridManager", () => {
     mgr.close();
   });
 
+  describe("fills a book check finds while the stream is live", () => {
+    const MISSED = /^missed-while-live: /;
+    const SKIPPED = "book check: 1 fill came in a transaction that touched more than one market; the stream leaves those to the book check";
+    /** SOL and BTC running, the stream live, the start's early checks done; then a SOL fill the stream never reported. */
+    const unreported = async () => {
+      const s = await setup();
+      await s.mgr.start(cfg("SOL"));
+      await s.mgr.start(cfg("BTC"));
+      s.mgr.setStreamStatus("live");
+      s.timers.fire(2_000);
+      await flush();
+      s.chain.fill("SOL", T(99), "unreported:0");
+      return s;
+    };
+
+    it("after an ambiguous transaction on SOL: no missed-while-live alert, a check event instead, the fill recorded as found by the book check", async () => {
+      const { alerts, printed, timers, mgr } = await unreported();
+      mgr.ambiguous(["SOL", "BTC"]);
+      timers.fire(2_000);
+      await flush();
+      expect(grid(mgr, "SOL")!.state.e).toBe(9);
+      expect(grid(mgr, "SOL")!.state.fills.at(-1)).toMatchObject({ via: "book", side: "buy" });
+      expect(alerts.filter((a) => MISSED.test(a))).toEqual([]);
+      expect(printed.filter((l) => l.includes(SKIPPED))).toHaveLength(1);
+      expect(printed.find((l) => l.includes(SKIPPED))).toContain("[check] SOL #");
+      mgr.close();
+    });
+
+    it("with no ambiguous transaction since the grid's last look: the alert is raised as before", async () => {
+      const { alerts, printed, mgr } = await unreported();
+      mgr.connected();
+      await flush();
+      expect(grid(mgr, "SOL")!.state.e).toBe(9);
+      expect(alerts.filter((a) => MISSED.test(a))).toEqual([expect.stringContaining("found 1 fill on SOL the fill stream did not report")]);
+      expect(printed.filter((l) => l.includes(SKIPPED))).toEqual([]);
+      mgr.close();
+    });
+
+    it("an ambiguous transaction on BTC does not quiet the alert for SOL", async () => {
+      const { alerts, printed, mgr } = await unreported();
+      mgr.ambiguous(["BTC"]);
+      mgr.connected();
+      await flush();
+      expect(alerts.filter((a) => MISSED.test(a))).toEqual([expect.stringContaining("on SOL")]);
+      expect(printed.filter((l) => l.includes("came in a transaction that touched more than one market"))).toEqual([]);
+      mgr.close();
+    });
+  });
+
   it("stopping one grid drops its market from the stream and keeps the other", async () => {
     const { chain, stream, timers, mgr } = await setup();
     const a = await mgr.start(cfg("SOL"));

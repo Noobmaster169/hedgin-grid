@@ -242,9 +242,10 @@ Events:
   try Stop's close again.
 - `close-unconfirmed`: a close was sent but not confirmed. It may still land: check the position before
   retrying.
-- `missed-while-live`: a book check found fills the stream did not report although it was live. The grid is
-  correct (the book check applied them); a fill in a transaction that touched several orderbooks (below) is
-  also reported this way. If it happens often for a single market, tell the developer.
+- `missed-while-live`: a book check found fills the stream did not report although it was live, and the
+  stream had skipped no transaction on that market since the grid's last look. The grid is correct (the book
+  check applied them), but the stream may not read some fill format: tell the developer. Fills in a
+  transaction that touched several orderbooks (below) do not raise it.
 - `duplicate-grid`: two grids were stored for one market at startup; the extra one was closed in the
   database without touching the market, and the other continues. Check that market's orders.
 
@@ -276,13 +277,14 @@ the whole position.
   connection. A halted grid's market stays on the stream for its price only.
 - **A transaction that touches more than one Phoenix orderbook is not applied from the stream.** Its events
   do not say which market each fill belongs to, so the bot does not guess: each followed market among them
-  gets a book check about 2 seconds later, which finds the fills from the position. The RPC usage view counts
-  them as `grpc:ambiguous`. If that count is high, many fills are countered 2 s late instead of within a slot.
+  gets a book check about 2 seconds later, which finds the fills from the position. Those fills are recorded as found by
+  the book check (the fills list says "the stream missed it"), the grid's log says they came in a transaction that touched more than one market,
+  and they raise no alert. The RPC usage view counts the skipped transactions as `grpc:ambiguous`. If that count is high, many fills are countered 2 s late instead of within a slot.
 - **The book check is the safety net.** It runs every `bookCheckSeconds` per market (staggered across
   markets), at startup, each time the stream connects, about 2 s after a failed order, and as above. It reads
   the orderbook (1.6 MB) and the vault's settled account once (one read serves every market). The **position
   is the truth**: the grid works out where it should be from the position, records any fills the stream
-  missed ("found by book check") and re-places any missing order. This covers orders Phoenix's risk engine
+  missed (in the fills list: "the stream missed it") and re-places any missing order. This covers orders Phoenix's risk engine
   cancelled too.
 - **A counter order is sent with no RPC call first, and never waits for the one before it.** The blockhash
   comes from the stream's block updates, the priority fee is remembered for a minute, and the compute budget

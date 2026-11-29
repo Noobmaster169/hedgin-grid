@@ -57,6 +57,11 @@ export interface Grid {
   failed: boolean;
   /** Its chain deps (Close position on a failed resume cancels through them). */
   chain: ChainDeps | null;
+  /**
+   * When the stream last skipped a transaction that touched this grid's market and another (by the grid's own
+   * clock); null when none. Fills a book check finds after it are expected, not a decoding gap.
+   */
+  ambiguousAt: number | null;
   /** The last error computing its view for the API (logged once until it changes). */
   viewError: string | null;
   /** The last error building its entry of the state push (logged once until it changes). */
@@ -170,10 +175,16 @@ export function gridDeps(h: DepsHost, g: Grid): EngineDeps {
     requestCheck: () => g.feed?.checkSoon(),
     log: (l) => h.event(l.kind, l.msg, l.t),
     alert: (kind, message) => h.raise(kind, message),
-    // missed during an outage is expected; missed while the stream was live means it can't read some fills
+    // missed during an outage is expected, and so after a transaction the stream skipped on this market (one
+    // touching several orderbooks is left to the book check); missed otherwise while it was live means it can't
+    // read some fills
     missedFills: (n, since) => {
       const live = hub.live();
       if (live.stream !== "live" || live.streamSince > since) return;
+      if (g.ambiguousAt !== null && g.ambiguousAt >= since) {
+        h.event("check", `book check: ${n} fill${n > 1 ? "s" : ""} came in a transaction that touched more than one market; the stream leaves those to the book check`);
+        return;
+      }
       h.raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} on ${g.symbol} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to 5 min late).`);
     },
     changed: () => {
