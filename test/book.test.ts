@@ -4,10 +4,9 @@ import type { BorshInstructionCoder } from "@coral-xyz/anchor";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
 import { bookMidTicks, bookTopTicks, ourOrders, traderIdFromSeqs } from "../src/book.js";
-import { USDC } from "../src/copied/ix/common.js";
-import type { PhoenixExchange } from "../src/copied/ix/phoenix.js";
-import type { PerpMarket } from "../src/copied/types.js";
-import { PROGRAM_ID, delegatePda, getProgram } from "../src/copied/vault/program.js";
+import type { PhoenixExchange } from "../src/phoenix/ix.js";
+import type { PerpMarket } from "../src/phoenix/types.js";
+import { PROGRAM_ID, delegatePda, getProgram } from "../src/vault/program.js";
 import { cancelAllTx, limitOrderParams, marketCloseTx, placeLimitTx } from "../src/orders.js";
 
 const BOOK = gunzipSync(readFileSync(new URL("./fixtures/sol-orderbook.bin.gz", import.meta.url)));
@@ -42,12 +41,12 @@ describe("traderIdFromSeqs", () => {
 });
 
 const market = { symbol: "SOL", marketPubkey: Keypair.generate().publicKey.toBase58(), tickSize: 1, baseLotsDecimals: 2 } as PerpMarket;
-const ex: PhoenixExchange = { canonicalMint: Keypair.generate().publicKey, globalVault: Keypair.generate().publicKey, perpAssetMap: Keypair.generate().publicKey, withdrawQueue: Keypair.generate().publicKey, tail: [] };
+const ex: PhoenixExchange = { perpAssetMap: Keypair.generate().publicKey, tail: [] };
 function ixCtx() {
   const conn = new Connection("http://127.0.0.1:1");
   const vault = Keypair.generate().publicKey;
   const signer = Keypair.generate().publicKey;
-  return { program: getProgram(conn), vault, depositMint: USDC, signer, delegate: delegatePda(vault, signer) };
+  return { program: getProgram(conn), vault, signer, delegate: delegatePda(vault, signer) };
 }
 
 describe("orders", () => {

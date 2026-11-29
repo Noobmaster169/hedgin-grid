@@ -1,9 +1,9 @@
 import { PublicKey } from "@solana/web3.js";
 import BN from "bn.js";
-import type { TxRequest } from "./copied/chain/send.js";
-import type { IxCtx } from "./copied/ix/common.js";
-import { type PhoenixExchange, phoenixCancelIx, phoenixOrderIx } from "./copied/ix/phoenix.js";
-import type { PerpMarket } from "./copied/types.js";
+import type { TxRequest } from "./chain/send.js";
+import type { IxCtx } from "./vault/ix.js";
+import { type PhoenixExchange, type PhoenixOrder, phoenixCancelIx, phoenixOrderIx } from "./phoenix/ix.js";
+import type { PerpMarket } from "./phoenix/types.js";
 import type { PlaceAction, Side } from "./grid.js";
 
 /** How far through the top of book a close may fill: 50 bps. */

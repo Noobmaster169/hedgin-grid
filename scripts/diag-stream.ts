@@ -5,7 +5,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import bs58 from "bs58";
 import Client, { CommitmentLevel, type SubscribeUpdate } from "@triton-one/yellowstone-grpc";
-import { readEnvFile } from "../src/copied/env.js";
+import { readEnvFile } from "../src/env.js";
 import { loadConfig } from "../src/config.js";
 import { phoenixEvents, fromYellowstone } from "../src/stream.js";
 

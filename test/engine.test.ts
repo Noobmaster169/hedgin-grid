@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PerpMarket } from "../src/copied/types.js";
+import type { PerpMarket } from "../src/phoenix/types.js";
 import { Engine, type EngineDeps } from "../src/engine.js";
 import { type GridState, type OurOrder, type PlaceAction, buildGrid } from "../src/grid.js";
 

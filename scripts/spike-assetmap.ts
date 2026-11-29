@@ -1,6 +1,6 @@
 // THROWAWAY: size of the perp asset map (cost of reading the mark).
 import { Connection } from "@solana/web3.js";
-import { loadPhoenixExchange } from "../src/copied/venues/phoenix/exchange.js";
+import { loadPhoenixExchange } from "../src/phoenix/exchange.js";
 const conn = new Connection(process.env.RPC_URL ?? "https://api.mainnet-beta.solana.com", "confirmed");
 const ex = await loadPhoenixExchange(conn);
 const info = await conn.getAccountInfo(ex.perpAssetMap, { dataSlice: { offset: 0, length: 0 } });

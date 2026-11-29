@@ -1,5 +1,5 @@
 import { closePlan } from "./closePlan.js";
-import type { PerpMarket } from "./copied/types.js";
+import type { PerpMarket } from "./phoenix/types.js";
 import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, initialActions, missedFills, reconcile, usdPerTick } from "./grid.js";
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */

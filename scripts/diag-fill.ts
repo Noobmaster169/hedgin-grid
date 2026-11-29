@@ -3,7 +3,7 @@
 import { Connection } from "@solana/web3.js";
 import bs58 from "bs58";
 import { readRawTx } from "../src/book.js";
-import { readEnvFile } from "../src/copied/env.js";
+import { readEnvFile } from "../src/env.js";
 import { loadConfig } from "../src/config.js";
 import { extractOurFills, phoenixEvents } from "../src/stream.js";
 

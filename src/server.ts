@@ -49,7 +49,7 @@ export function parseGridConfig(raw: unknown): GridConfig | { error: string } {
 }
 
 /**
- * Only the page itself may call the API (copied from delta-neutral): the Host must be local (stops DNS
+ * Only the page itself may call the API: the Host must be local (stops DNS
  * rebinding), a POST must be JSON (forces a CORS preflight, never granted), and an Origin must be ours.
  */
 function refuse(req: IncomingMessage): { status: number; error: string } | null {

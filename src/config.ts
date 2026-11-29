@@ -1,8 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { PublicKey } from "@solana/web3.js";
 import { z } from "zod";
-import type { Env } from "./copied/env.js";
-import { ConfigError } from "./copied/errors.js";
+import type { Env } from "./env.js";
+import { ConfigError } from "./errors.js";
 
 export { ConfigError };
 

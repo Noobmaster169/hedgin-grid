@@ -1,6 +1,6 @@
-export const httpTuning = { maxAttempts: 4, baseBackoffMs: 1_000, defaultMinGapMs: 120 };
+const httpTuning = { maxAttempts: 4, baseBackoffMs: 1_000, defaultMinGapMs: 120 };
 
-export interface HttpOpts {
+interface HttpOpts {
   timeoutMs?: number;
   /** Minimum spacing between calls to the same host; public APIs here rate-limit bursts. */
   minGapMs?: number;

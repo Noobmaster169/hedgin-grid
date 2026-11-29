@@ -3,7 +3,7 @@
 // blocksMeta); feed B = Phoenix's public `fills` websocket. Sends nothing.
 //   npx tsx scripts/diag-trades.ts [seconds=300] [symbol=SOL] [orderbook=71Si…]
 import Client, { CommitmentLevel, type SubscribeUpdate } from "@triton-one/yellowstone-grpc";
-import { readEnvFile } from "../src/copied/env.js";
+import { readEnvFile } from "../src/env.js";
 import { loadConfig } from "../src/config.js";
 import { type MarketTrade, extractMarketTrades, fromYellowstone } from "../src/stream.js";
 

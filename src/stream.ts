@@ -1,6 +1,6 @@
 import bs58 from "bs58";
 import Client, { CommitmentLevel, SubscribeUpdate, type SubscribeUpdateTransaction } from "@triton-one/yellowstone-grpc";
-import { PHOENIX_LOG_AUTHORITY, PHOENIX_PROGRAM_ID } from "./copied/venues/phoenix/accounts.js";
+import { PHOENIX_LOG_AUTHORITY, PHOENIX_PROGRAM_ID } from "./phoenix/accounts.js";
 import type { Fill } from "./grid.js";
 import type { Meter } from "./meter.js";
 

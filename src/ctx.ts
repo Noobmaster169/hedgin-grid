@@ -1,13 +1,13 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import { type ChainIo, type TxOutcome, type TxRequest, connectionIo, sendTx } from "./copied/chain/send.js";
-import type { IxCtx } from "./copied/ix/common.js";
-import type { PhoenixExchange } from "./copied/ix/phoenix.js";
-import { type Env, parsePrivateKey, readEnvFile } from "./copied/env.js";
-import { delegatePda, getProgram } from "./copied/vault/program.js";
-import { readVaultSnapshot } from "./copied/vault/read.js";
-import { loadPhoenixExchange } from "./copied/venues/phoenix/exchange.js";
+import { type ChainIo, type TxOutcome, type TxRequest, connectionIo, sendTx } from "./chain/send.js";
+import type { IxCtx } from "./vault/ix.js";
+import type { PhoenixExchange } from "./phoenix/ix.js";
+import { type Env, parsePrivateKey, readEnvFile } from "./env.js";
+import { delegatePda, getProgram } from "./vault/program.js";
+import { accessProblem, readVaultAccess } from "./vault/read.js";
+import { loadPhoenixExchange } from "./phoenix/exchange.js";
 import { type Config, ConfigError, loadConfig } from "./config.js";
 import { Meter, type Purpose } from "./meter.js";
 
@@ -66,13 +66,12 @@ export function createCtx(configPath: string, envPath: string): Ctx {
     signer,
     vault,
     ix: () =>
-      (ix ??= meter.withPurpose("startup", () => readVaultSnapshot(conn, vault, signer.publicKey)).then((s) => ({
-        program: getProgram(conn),
-        vault,
-        depositMint: s.depositMint,
-        signer: signer.publicKey,
-        delegate: s.signerIsAuthority ? null : delegatePda(vault, signer.publicKey),
-      }))),
+      (ix ??= meter.withPurpose("startup", () => readVaultAccess(conn, vault, signer.publicKey)).then((a) => {
+        // refuse to trade with a key the vault won't accept, instead of failing on the first order
+        const problem = accessProblem(a, Date.now());
+        if (problem) throw new ConfigError(`Cannot trade vault ${vault.toBase58()}: ${problem}`);
+        return { program: getProgram(conn), vault, signer: signer.publicKey, delegate: a.signerIsAuthority ? null : delegatePda(vault, signer.publicKey) };
+      })),
     exchange: () => (exchange ??= meter.withPurpose("startup", () => loadPhoenixExchange(conn))),
     send: (req) => meter.withPurpose(purposeOf(req.label), () => sendTx({ io, signer, dryRun: false }, req)),
   };

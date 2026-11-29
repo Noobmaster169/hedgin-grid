@@ -1,9 +1,9 @@
 import { decodeOrderbook, decodePerpAssetMap, decodeTrader } from "@ellipsis-labs/rise";
 import { type Connection, PublicKey } from "@solana/web3.js";
 import bs58 from "bs58";
-import type { PhoenixExchange } from "./copied/ix/phoenix.js";
-import type { PerpMarket } from "./copied/types.js";
-import { readSettledTrader } from "./copied/venues/phoenix/trader.js";
+import type { PhoenixExchange } from "./phoenix/ix.js";
+import type { PerpMarket } from "./phoenix/types.js";
+import { readSettledTrader } from "./phoenix/trader.js";
 import type { OurOrder } from "./grid.js";
 import { type RawTx, extractOrderSeqs } from "./stream.js";
 
