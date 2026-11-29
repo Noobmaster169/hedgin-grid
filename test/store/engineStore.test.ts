@@ -47,18 +47,41 @@ describe("engineStore", () => {
     expect((await store.listGrids(accountId, { limit: 10 })).map((x) => x.state.status)).toEqual(["starting", "stopped"]);
   });
 
-  it("a failed create leaves no current grid, so the next save creates it", async () => {
+  it("a failed create leaves no current grid, not even the earlier one, so the next save creates it", async () => {
     const { store, accountId } = await setup();
     const es = engineStore(store, accountId);
+    await es.save({ ...grid(500), status: "stopped" }, sync);
+    const earlier = es.gridId();
+    expect(earlier).not.toBeNull();
     const create = store.createGrid.bind(store);
     store.createGrid = async () => {
       throw new Error("database down");
     };
     await expect(es.save(grid(1_000), sync)).rejects.toThrow("database down");
+    // a failed Start's log lines are not written as events of the earlier grid
     expect(es.gridId()).toBeNull();
     store.createGrid = create;
     await es.save(grid(1_000), sync);
-    expect(es.gridId()).not.toBeNull();
+    expect(es.gridId()).not.toBe(earlier);
+  });
+
+  it("after a failed create, a save of the earlier grid (the engine put it back) updates its row", async () => {
+    const { store, accountId } = await setup();
+    const es = engineStore(store, accountId);
+    const old = { ...grid(500), status: "stopped" as const };
+    await es.save(old, sync);
+    const earlier = es.gridId();
+    const create = store.createGrid.bind(store);
+    store.createGrid = async () => {
+      throw new Error("database down");
+    };
+    await expect(es.save(grid(1_000), sync)).rejects.toThrow("database down");
+    store.createGrid = create;
+    await es.save({ ...old, closed: true }, sync);
+    expect(es.gridId()).toBe(earlier);
+    const all = await store.listGrids(accountId, { limit: 10 });
+    expect(all).toHaveLength(1);
+    expect(all[0]!.state.closed).toBe(true);
   });
 
   it("load returns the newest grid when it is starting, running or halted, and makes it the current one", async () => {

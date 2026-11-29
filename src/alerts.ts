@@ -13,6 +13,8 @@ export interface Alert { id: string; kind: AlertKind; message: string; at: numbe
 
 export const STREAM_DOWN_ALERT_MS = 120_000;
 const SHOW_EVENTS = 20;
+/** Events kept in memory, the newest; older ones stay open in the store. */
+const KEEP_EVENTS = 200;
 
 export interface AlertInputs {
   grids: { id: number; symbol: string; status: GridState["status"]; haltReason: string | null }[];
@@ -41,7 +43,7 @@ export class Alerts {
   /** The account's open events, from the store (at startup). */
   async load(): Promise<void> {
     const rows = await this.store.openAlerts(this.accountId);
-    this.events = rows.map((r) => ({ id: `e:${r.id}`, kind: r.kind as EventKind, message: r.message, at: r.at, dismissible: true }));
+    this.events = rows.slice(-KEEP_EVENTS).map((r) => ({ id: `e:${r.id}`, kind: r.kind as EventKind, message: r.message, at: r.at, dismissible: true }));
   }
 
   /** Never rejects: an event the store refuses is logged and shown all the same. */
@@ -53,7 +55,7 @@ export class Alerts {
       this.log(`could not store the ${kind} alert (shown until a restart): ${e instanceof Error ? e.message : String(e)}`);
       id = `m:${++this.seq}`;
     }
-    this.events = [...this.events, { id, kind, message, at, dismissible: true }];
+    this.events = [...this.events, { id, kind, message, at, dismissible: true }].slice(-KEEP_EVENTS);
   }
 
   /** False when no event has that id (already dismissed, or a condition). Rejects when the store fails. */

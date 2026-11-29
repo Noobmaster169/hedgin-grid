@@ -61,6 +61,21 @@ describe("Alerts", () => {
     expect(a.list(calm)[0]!.message).toBe("n24");
   });
 
+  it("Alerts keeps at most the newest 200 events in memory", async () => {
+    const store = new MemoryStore();
+    const { a, accountId } = await alertsOn(store);
+    for (let i = 0; i < 205; i++) await a.raise("close-failed", `n${i}`, i);
+    const ids = (await store.openAlerts(accountId)).map((r) => `e:${r.id}`);
+    // the 5 oldest are no longer in memory: dismissing one finds nothing to dismiss
+    expect(await a.dismiss(ids[4]!)).toBe(false);
+    expect(await a.dismiss(ids[5]!)).toBe(true);
+    // at startup too: 204 open rows, the newest 200 loaded
+    const after = new Alerts(store, accountId, () => undefined);
+    await after.load();
+    expect(await after.dismiss(ids[3]!)).toBe(false);
+    expect(await after.dismiss(ids[4]!)).toBe(true);
+  });
+
   it("an event alert survives a restart until it is dismissed", async () => {
     const store = new MemoryStore();
     const { a, accountId } = await alertsOn(store);
