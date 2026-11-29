@@ -44,21 +44,35 @@ describe("server", () => {
     const bad = await post("/api/start", { symbol: "SOL", lower: 90, upper: 110, usdPerOrder: 50 });
     expect(bad.status).toBe(400);
     expect(await bad.json()).toEqual({ error: expect.stringMatching(/levels/) });
-    const ok = await post("/api/start", { symbol: "sol", lower: 90, upper: 110, levels: 20, usdPerOrder: 50 });
+    const noBudget = await post("/api/start", { symbol: "sol", lower: 90, upper: 110, levels: 20, usdPerOrder: 50 });
+    expect(noBudget.status).toBe(400);
+    expect(await noBudget.json()).toEqual({ error: "investment must be a number" });
+    const ok = await post("/api/start", { symbol: "sol", lower: 90, upper: 110, levels: 20, usdPerOrder: 50, investment: 500 });
     expect(ok.status).toBe(200);
-    expect(calls.start.at(-1)).toEqual({ symbol: "SOL", lower: 90, upper: 110, levels: 20, usdPerOrder: 50 });
+    expect(calls.start.at(-1)).toEqual({ symbol: "SOL", lower: 90, upper: 110, levels: 20, usdPerOrder: 50, marginBudgetUsd: 500 });
   });
 
   it("parseGridConfig takes optional stop prices and rejects ones that are not numbers", () => {
-    const base = { symbol: "sol", lower: 1, upper: 2, levels: 2, usdPerOrder: 1 };
-    expect(parseGridConfig(base)).toEqual({ ...base, symbol: "SOL" });
-    expect(parseGridConfig({ ...base, stopBelow: 0.5, stopAbove: null })).toEqual({ ...base, symbol: "SOL", stopBelow: 0.5 });
+    const base = { symbol: "sol", lower: 1, upper: 2, levels: 2, usdPerOrder: 1, investment: 10 };
+    const parsed = { symbol: "SOL", lower: 1, upper: 2, levels: 2, usdPerOrder: 1, marginBudgetUsd: 10 };
+    expect(parseGridConfig(base)).toEqual(parsed);
+    expect(parseGridConfig({ ...base, stopBelow: 0.5, stopAbove: null })).toEqual({ ...parsed, stopBelow: 0.5 });
     expect(parseGridConfig({ ...base, stopAbove: "3" })).toEqual({ error: "stopAbove must be a number" });
   });
 
   it("parseGridConfig rejects non-numbers and odd symbols", () => {
     expect(parseGridConfig({ symbol: "S O L", lower: 1, upper: 2, levels: 2, usdPerOrder: 1 })).toHaveProperty("error");
-    expect(parseGridConfig({ symbol: "SOL", lower: "1", upper: 2, levels: 2, usdPerOrder: 1 })).toHaveProperty("error");
+    expect(parseGridConfig({ symbol: "SOL", lower: "1", upper: 2, levels: 2, usdPerOrder: 1, investment: 10 })).toHaveProperty("error");
+  });
+
+  it("parseGridConfig requires a positive investment, kept as the grid's margin budget", () => {
+    const base = { symbol: "SOL", lower: 1, upper: 2, levels: 2, usdPerOrder: 1 };
+    expect(parseGridConfig(base)).toEqual({ error: "investment must be a number" });
+    expect(parseGridConfig({ ...base, investment: "10" })).toEqual({ error: "investment must be a number" });
+    expect(parseGridConfig({ ...base, investment: Number.NaN })).toEqual({ error: "investment must be a number" });
+    expect(parseGridConfig({ ...base, investment: 0 })).toEqual({ error: "investment must be positive" });
+    expect(parseGridConfig({ ...base, investment: -5 })).toEqual({ error: "investment must be positive" });
+    expect(parseGridConfig({ ...base, investment: 25 })).toHaveProperty("marginBudgetUsd", 25);
   });
 
   it("GET /api/rpc-usage defaults the range to 24h", async () => {

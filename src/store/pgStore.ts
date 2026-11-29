@@ -37,12 +37,12 @@ export class PgStore implements Store {
     await withTx(this.db, async (c) => {
       for (const m of markets) {
         await c.query(
-          `insert into market (symbol, asset_id, orderbook, tick_size, base_lots_decimals, maker_fee, taker_fee, max_leverage, maintenance_fraction, active, refreshed_at)
-           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, ${ts("$11")})
+          `insert into market (symbol, asset_id, orderbook, tick_size, base_lots_decimals, maker_fee, taker_fee, max_leverage, maintenance_fraction, tier_max_lots, active, refreshed_at)
+           values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, ${ts("$12")})
            on conflict (symbol) do update set asset_id = excluded.asset_id, orderbook = excluded.orderbook, tick_size = excluded.tick_size,
              base_lots_decimals = excluded.base_lots_decimals, maker_fee = excluded.maker_fee, taker_fee = excluded.taker_fee, max_leverage = excluded.max_leverage,
-             maintenance_fraction = excluded.maintenance_fraction, active = excluded.active, refreshed_at = excluded.refreshed_at`,
-          [m.symbol, m.assetId, m.marketPubkey, m.tickSize, m.baseLotsDecimals, m.makerFee, m.takerFee, m.maxLeverage, m.maintenanceFraction, m.active, now],
+             maintenance_fraction = excluded.maintenance_fraction, tier_max_lots = excluded.tier_max_lots, active = excluded.active, refreshed_at = excluded.refreshed_at`,
+          [m.symbol, m.assetId, m.marketPubkey, m.tickSize, m.baseLotsDecimals, m.makerFee, m.takerFee, m.maxLeverage, m.maintenanceFraction, m.tierMaxLots ?? null, m.active, now],
         );
       }
     });

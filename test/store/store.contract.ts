@@ -12,7 +12,7 @@ const T0 = 1_700_000_000_000;
 export const perpMarket = (symbol: string): PerpMarket => ({
   symbol, assetId: 1, marketPubkey: `${symbol}-book`, splinePubkey: null, active: true, isolatedOnly: false, openInterestCapBase: 1e9,
   assetClass: "crypto", name: symbol, logoUri: null,
-  tickSize: MARKET.tickSize, baseLotsDecimals: MARKET.baseLotsDecimals, makerFee: MARKET.makerFee!, takerFee: MARKET.takerFee!, maxLeverage: MARKET.maxLeverage!, maintenanceFraction: MARKET.maintenanceFraction!,
+  tickSize: MARKET.tickSize, baseLotsDecimals: MARKET.baseLotsDecimals, makerFee: MARKET.makerFee!, takerFee: MARKET.takerFee!, maxLeverage: MARKET.maxLeverage!, maintenanceFraction: MARKET.maintenanceFraction!, tierMaxLots: 1_000_000,
 });
 
 const grid = (cfg: GridConfig = CFG): GridState => {

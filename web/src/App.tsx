@@ -70,7 +70,8 @@ export default function App() {
 
   const est = useMemo(
     () =>
-      market && mark
+      // no estimate without the market's maintenance margin: the bot refuses such a market ("margin rules unknown")
+      market && mark && market.maintenanceFraction !== undefined
         ? estimate({
             lower: form.lower,
             upper: form.upper,
@@ -79,9 +80,10 @@ export default function App() {
             leverage: Math.min(form.leverage, market.maxLeverage),
             mark,
             makerFee: market.makerFee,
+            tickSize: market.tickSize,
             baseLotsDecimals: market.baseLotsDecimals,
             maxLeverage: market.maxLeverage,
-            maintenanceFraction: market.maintenanceFraction ?? 0.05,
+            maintenanceFraction: market.maintenanceFraction,
           })
         : null,
     [form, market, mark],

@@ -4,8 +4,8 @@ import type { GridState, OurOrder, PlaceAction } from "../src/grid.js";
 import type { SyncMarks } from "../src/store/store.js";
 
 // 1 tick = $0.01, 100 lots per base; grid 90–110, 20 levels, mark 100.3 → e0 = 10, size 49 lots
-export const MARKET = { symbol: "SOL", assetId: 1, marketPubkey: "book", tickSize: 100, baseLotsDecimals: 2 } as PerpMarket;
-export const CFG = { symbol: "SOL", lower: 90, upper: 110, levels: 20, usdPerOrder: 50 };
+export const MARKET = { symbol: "SOL", assetId: 1, marketPubkey: "book", tickSize: 100, baseLotsDecimals: 2, maxLeverage: 25, maintenanceFraction: 0.02 } as PerpMarket;
+export const CFG = { symbol: "SOL", lower: 90, upper: 110, levels: 20, usdPerOrder: 50, marginBudgetUsd: 1000 };
 export const SIZE = 49;
 export const T = (usd: number) => Math.round(usd * 100);
 

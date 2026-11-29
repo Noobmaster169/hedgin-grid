@@ -18,7 +18,7 @@ const marketRow = z.object({
   makerFee: num,
   isolatedOnly: z.boolean().default(false),
   openInterestCapBaseLots: numish,
-  leverageTiers: z.array(z.object({ maxLeverage: num })).default([]),
+  leverageTiers: z.array(z.object({ maxLeverage: num, maxSizeBaseLots: num.optional() })).default([]),
   riskFactors: z.object({ maintenanceBps: num.optional(), maintenance: num.optional() }).nullish(),
   metadata: z
     .object({
@@ -58,6 +58,7 @@ export function parsePhoenixMarkets(raw: unknown): PerpMarket[] {
       maxLeverage: m.leverageTiers[0]?.maxLeverage ?? 1,
       // Phoenix: maintenance margin = initial margin (1 / max leverage) × the maintenance risk factor
       maintenanceFraction: maintenanceRisk(m.riskFactors) / (m.leverageTiers[0]?.maxLeverage ?? 1),
+      ...(m.leverageTiers[0]?.maxSizeBaseLots !== undefined ? { tierMaxLots: m.leverageTiers[0].maxSizeBaseLots } : {}),
       assetClass: cls && ASSET_CLASSES.includes(cls) ? cls : "other",
       name: m.metadata?.name ?? m.symbol,
       // only Phoenix's own CDN: the page's content policy allows no other image host

@@ -45,7 +45,10 @@ export function parseGridConfig(raw: unknown): GridConfig | { error: string } {
   const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   if (typeof b.symbol !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(b.symbol)) return { error: "symbol is required (letters and digits)" };
   for (const k of ["lower", "upper", "levels", "usdPerOrder"] as const) if (!num(b[k])) return { error: `${k} must be a number` };
-  const cfg: GridConfig = { symbol: b.symbol.toUpperCase(), lower: b.lower as number, upper: b.upper as number, levels: b.levels as number, usdPerOrder: b.usdPerOrder as number };
+  // the grid's margin budget: required, the share of the vault's collateral this grid may use
+  if (!num(b.investment)) return { error: "investment must be a number" };
+  if (!((b.investment as number) > 0)) return { error: "investment must be positive" };
+  const cfg: GridConfig = { symbol: b.symbol.toUpperCase(), lower: b.lower as number, upper: b.upper as number, levels: b.levels as number, usdPerOrder: b.usdPerOrder as number, marginBudgetUsd: b.investment as number };
   // stop prices are optional: absent or null = none
   for (const k of ["stopBelow", "stopAbove"] as const) {
     if (b[k] === undefined || b[k] === null) continue;

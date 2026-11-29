@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
+import { buildGrid, usdPerTick } from "../../src/grid.js";
+import { gridMargin } from "../../src/margin.js";
 import { estimate } from "../../web/src/lib/estimates.js";
 
 // 69–72, 12 grids ($0.25 apart), $100 at 5x on SOL at 70.65; maker 1 bp, maintenance 2 %
-const IN = { lower: 69, upper: 72, levels: 12, investment: 100, leverage: 5, mark: 70.65, makerFee: 0.0001, baseLotsDecimals: 2, maxLeverage: 25, maintenanceFraction: 0.02 };
+const IN = { lower: 69, upper: 72, levels: 12, investment: 100, leverage: 5, mark: 70.65, makerFee: 0.0001, tickSize: 100, baseLotsDecimals: 2, maxLeverage: 25, maintenanceFraction: 0.02 };
 const ok = (i = IN) => {
   const e = estimate(i);
   if ("error" in e) throw new Error(e.error);
@@ -48,5 +50,26 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     expect(estimate({ ...IN, investment: 0 })).toEqual({ error: expect.stringMatching(/Investment/) });
     expect(estimate({ ...IN, leverage: 30 })).toEqual({ error: expect.stringMatching(/Leverage/) });
     expect(estimate({ ...IN, investment: 0.01, leverage: 1 })).toEqual({ error: expect.stringMatching(/smallest order/) });
+  });
+
+  it("the setup form's liquidation prices, margin and size are gridMargin's for the same grid", () => {
+    const est = ok();
+    const market = { tickSize: 100, baseLotsDecimals: 2, makerFee: 0.0001, maxLeverage: 25, maintenanceFraction: 0.02 };
+    const g = buildGrid({ symbol: "SOL", lower: 69, upper: 72, levels: 12, usdPerOrder: (100 * 5) / 12, marginBudgetUsd: 100 }, market, 70.65, 0);
+    if ("error" in g) throw new Error(g.error);
+    const m = gridMargin(g, Math.round(70.65 / usdPerTick(market)), 100);
+    expect(m.liqDown).not.toBeNull();
+    expect(m.liqUp).not.toBeNull();
+    expect(est.liqDown).toBeCloseTo(m.liqDown!, 9);
+    expect(est.liqUp).toBeCloseTo(m.liqUp!, 9);
+    expect(est.initialMarginUsd).toBeCloseTo(m.initialMarginUsd, 9);
+    expect(est.sizeBase).toBe(g.sizeLots / 100);
+    expect(est.maxLongBase).toBe(m.longLots / 100);
+    expect(est.maxShortBase).toBe(m.shortLots / 100);
+    expect(est.leverageUsed).toBeCloseTo(m.leverage, 9);
+    // and the size is buildGrid's: 0.58 SOL = floor(41.67 / 70.65 in 0.01 lots); 7 buys of 0.58 is the worst side
+    expect(g.sizeLots).toBe(58);
+    expect(est.maxLongBase).toBeCloseTo(7 * 0.58, 9);
+    expect(est.initialMarginUsd).toBeCloseTo((7 * 0.58 * 70.65) / 25, 9);
   });
 });

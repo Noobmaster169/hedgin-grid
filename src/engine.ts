@@ -1,7 +1,7 @@
 import { closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
-import { startRisk } from "./risk.js";
+import { startCheck } from "./margin.js";
 import { type SyncMarks, fillKey } from "./store/store.js";
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */
@@ -33,6 +33,8 @@ export interface EngineDeps {
   readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
   readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
+  /** What the running grids already claim of the collateral (USD), so a new grid's budget must fit the rest. Default 0. */
+  allocated?(): number;
   /** Asks for a book check soon (main runs one about 2 s later; repeated asks collapse into one). */
   requestCheck(): void;
   /** Something the operator must see: shown in red on the page until dismissed. */
@@ -300,8 +302,9 @@ export class Engine {
       const built = buildGrid(cfg, market, mark, this.deps.now());
       if ("error" in built) return built;
       // refused before anything on the market is touched
-      const risk = startRisk(built, (await this.deps.readPosition(cfg.symbol, this.txSlot)).collateralUsd);
-      if ("error" in risk) return risk;
+      const { collateralUsd } = await this.deps.readPosition(cfg.symbol, this.txSlot);
+      const check = startCheck(built, Math.round(mark / usdPerTick(market)), { collateralUsd, allocatedUsd: this.deps.allocated?.() ?? 0 });
+      if ("error" in check) return check;
       // clear anything left on the market (an earlier grid whose cancel failed), then measure from today's position
       await this.cancelAll(cfg.symbol);
       const base = await this.deps.readPosition(cfg.symbol, this.txSlot);

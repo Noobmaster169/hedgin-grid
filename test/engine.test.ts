@@ -577,14 +577,35 @@ describe("Engine", () => {
     expect(e.state().grid?.status).toBe("running");
   });
 
-  it("start is refused when the collateral can't carry the grid, before anything is placed", async () => {
+  it("start is refused when the collateral can't carry the grid's budget, before anything is cancelled or placed", async () => {
     const { x, deps } = fakeExchange();
     deps.market = async () => ({ ...MARKET, maxLeverage: 20, maintenanceFraction: 0.025 });
     deps.readPosition = async () => ({ positionLots: 0, collateralUsd: 5, slot: x.slot() });
     const r = await new Engine(deps).start(CFG);
-    expect(r).toEqual({ error: expect.stringMatching(/not enough collateral/) });
+    expect(r).toEqual({ error: expect.stringContaining("the vault has $5.00 on Phoenix, $0.00 is set aside for the running grids, $5.00 is free") });
     expect(x.placed).toHaveLength(0);
+    expect(x.cancels).toBe(0);
     expect(x.saved).toBeNull();
+  });
+
+  it("start counts what the running grids already claim, and refuses a grid with no budget", async () => {
+    const { x, deps } = fakeExchange();
+    deps.allocated = () => 500; // $1,000 on Phoenix, $500 claimed: a $1,000 budget does not fit
+    expect(await new Engine(deps).start(CFG)).toEqual({ error: expect.stringContaining("$500.00 is set aside for the running grids, $500.00 is free") });
+    expect(await new Engine(deps).start({ ...CFG, marginBudgetUsd: 400 })).toEqual({ ok: true });
+    const { x: y, deps: d2 } = fakeExchange();
+    const { marginBudgetUsd: _, ...noBudget } = CFG;
+    expect(await new Engine(d2).start(noBudget)).toEqual({ error: expect.stringMatching(/no margin budget/) });
+    expect(y.placed).toHaveLength(0);
+    expect(x.placed.length).toBeGreaterThan(0);
+  });
+
+  it("start is refused when a liquidation price would fall inside the range, from the market's own rules", async () => {
+    const { x, deps } = fakeExchange();
+    // 10 buys of 0.49 SOL at 90…99 cost $463.05; a $25 budget is liquidated near (463.05 − 25) ÷ (4.9 × 0.98) = 91.22
+    const r = await new Engine(deps).start({ ...CFG, marginBudgetUsd: 25 });
+    expect(r).toEqual({ error: expect.stringMatching(/liquidated near \$91\.22, inside its own range/) });
+    expect(x.placed).toHaveLength(0);
   });
 
   it("a trade at the stop price stops the grid, closes its position and raises an alert", async () => {

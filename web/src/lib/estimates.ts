@@ -1,4 +1,9 @@
 // Grid setup estimates, CEX-style: the user commits an investment (margin) at a leverage. Pure.
+// The grid, its order size and every margin and liquidation figure come from the bot's own buildGrid and
+// gridMargin (the numbers Start enforces); only the fee-per-trip figures are worked out here.
+import { buildGrid, usdPerTick } from "../../../src/grid.js";
+import { gridMargin } from "../../../src/margin.js";
+
 export interface Estimate {
   /** Investment × leverage ÷ grids: the notional of each order. */
   usdPerOrder: number;
@@ -12,11 +17,18 @@ export interface Estimate {
   /** Round-trip return range, fees deducted: smallest at the top of the range, largest at the bottom. */
   pctPerTripMin: number;
   pctPerTripMax: number;
-  /** Worst-case liquidation if price falls through every buy (long) / rises through every sell (short); null = none. */
+  /** The grid's budget liquidation price if price falls through every buy (long) / rises through every sell (short); null = none. */
   liqDown: number | null;
   liqUp: number | null;
   /** Either liquidation price falls inside the grid's range. */
   liqInsideRange: boolean;
+  /** What Phoenix would reserve for the grid at the price: worst side × price ÷ max leverage. */
+  initialMarginUsd: number;
+  /** Worst case each side, in base units: every buy filled (long), every sell filled (short). */
+  maxLongBase: number;
+  maxShortBase: number;
+  /** Largest one-side notional ÷ investment. */
+  leverageUsed: number;
 }
 export interface EstimateInput {
   lower: number;
@@ -26,6 +38,7 @@ export interface EstimateInput {
   leverage: number;
   mark: number;
   makerFee: number;
+  tickSize: number;
   baseLotsDecimals: number;
   maxLeverage: number;
   /** Maintenance margin as a fraction of notional. */
@@ -34,45 +47,40 @@ export interface EstimateInput {
 
 const MAX_LEVELS = 60;
 
-/** The bot's own checks (buildGrid), then the estimate. Levels and the empty level follow buildGrid exactly. */
+/** The form's own checks, then the bot's buildGrid and gridMargin for the same grid, with budget = investment. */
 export function estimate(i: EstimateInput): Estimate | { error: string } {
-  const { lower: L, upper: U, levels: N, investment: C, leverage: lev, mark: P, makerFee: f, baseLotsDecimals: d, maxLeverage, maintenanceFraction: m } = i;
+  const { lower: L, upper: U, levels: N, investment: C, leverage: lev, mark: P, makerFee: f, tickSize, baseLotsDecimals: d, maxLeverage, maintenanceFraction } = i;
   if (!Number.isInteger(N) || N < 2 || N > MAX_LEVELS) return { error: `Number of grids must be a whole number from 2 to ${MAX_LEVELS}` };
   if (!(L > 0) || !(U > L)) return { error: "The lower price must be positive and below the upper price" };
   if (!(C > 0)) return { error: "Investment must be more than 0" };
   if (!(lev >= 1 && lev <= maxLeverage)) return { error: `Leverage must be from 1x to ${maxLeverage}x` };
   if (!(P >= L && P <= U)) return { error: `The price ${P} is outside the range ${L}–${U}` };
   const usdPerOrder = (C * lev) / N;
-  const lots = Math.floor((usdPerOrder / P) * 10 ** d);
-  if (lots < 1) return { error: "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" };
-  const q = lots / 10 ** d;
+  const market = { tickSize, baseLotsDecimals: d, makerFee: f, maxLeverage, maintenanceFraction };
+  const g = buildGrid({ symbol: "", lower: L, upper: U, levels: N, usdPerOrder, marginBudgetUsd: C }, market, P, 0);
+  if ("error" in g) return { error: /below one base lot/.test(g.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : g.error };
+  const m = gridMargin(g, Math.round(P / usdPerTick(market)), C);
+  const base = (lots: number) => lots / 10 ** d;
+  const q = base(g.sizeLots);
   const spacing = (U - L) / N;
-  const levels = Array.from({ length: N + 1 }, (_, k) => L + k * spacing);
-  let e0 = 0;
-  for (let k = 1; k <= N; k++) if (Math.abs(levels[k]! - P) < Math.abs(levels[e0]! - P)) e0 = k;
-  const buys = levels.slice(0, e0);
-  const sells = levels.slice(e0 + 1);
+  const resting = Object.values(g.resting);
   const trip = (p: number) => spacing * q - f * q * (2 * p + spacing);
   const pctAt = (p: number) => trip(p) / (q * p);
-  const mean = (xs: number[]) => xs.reduce((a, b) => a + b, 0) / xs.length;
-  // equity C + Q(x − E) = m·Q·x for the long; C + Q(E − x) = m·Q·x for the short
-  const longQ = buys.length * q;
-  const shortQ = sells.length * q;
-  const down = longQ ? (longQ * mean(buys) - C) / (longQ * (1 - m)) : 0;
-  const up = shortQ ? (C + shortQ * mean(sells)) / (shortQ * (1 + m)) : 0;
-  const liqDown = down > 0 ? down : null;
-  const liqUp = shortQ ? up : null;
   return {
     usdPerOrder,
     spacing,
     sizeBase: q,
-    buyOrders: buys.length,
-    sellOrders: sells.length,
+    buyOrders: resting.filter((r) => r.side === "buy").length,
+    sellOrders: resting.filter((r) => r.side === "sell").length,
     profitPerTrip: trip((L + U) / 2 - spacing / 2),
     pctPerTripMin: pctAt(U - spacing),
     pctPerTripMax: pctAt(L),
-    liqDown,
-    liqUp,
-    liqInsideRange: (liqDown !== null && liqDown > L) || (liqUp !== null && liqUp < U),
+    liqDown: m.liqDown,
+    liqUp: m.liqUp,
+    liqInsideRange: (m.liqDown !== null && m.liqDown > L) || (m.liqUp !== null && m.liqUp < U),
+    initialMarginUsd: m.initialMarginUsd,
+    maxLongBase: base(m.longLots),
+    maxShortBase: base(m.shortLots),
+    leverageUsed: m.leverage,
   };
 }

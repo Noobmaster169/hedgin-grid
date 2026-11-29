@@ -18,7 +18,8 @@ export interface GridConfig {
   marginBudgetUsd?: number;
 }
 /** Fees are fractions of notional (0.00005 = 0.5 bps); absent on grids saved before P&L was tracked. */
-export interface MarketParams { tickSize: number; baseLotsDecimals: number; makerFee?: number; takerFee?: number; maxLeverage?: number; maintenanceFraction?: number }
+/** `tierMaxLots`: the largest position (lots) Phoenix's top leverage tier applies to; only known at Start, not saved. */
+export interface MarketParams { tickSize: number; baseLotsDecimals: number; makerFee?: number; takerFee?: number; maxLeverage?: number; maintenanceFraction?: number; tierMaxLots?: number }
 export type Side = "buy" | "sell";
 /** Why a grid halted: its position changed outside the grid, an order it didn't place, an empty book, or a failed start. */
 export type HaltKind = "position" | "order" | "book" | "startup";

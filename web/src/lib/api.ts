@@ -2,7 +2,8 @@
 export type Side = "buy" | "sell";
 export type Range = "1h" | "24h" | "7d" | "30d";
 /** `stopBelow` / `stopAbove`: a trade at or beyond one stops the grid and closes its position. */
-export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number; stopBelow?: number; stopAbove?: number }
+/** `investment`: the grid's margin budget (USD), sent on Start; the bot keeps it as `marginBudgetUsd`. */
+export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number; investment?: number; marginBudgetUsd?: number; stopBelow?: number; stopAbove?: number }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
 /** `via`: absent = the fill stream; "book" = found by a book check; "close" = our market close (average price). */
 export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close"; sig?: string; since?: number }

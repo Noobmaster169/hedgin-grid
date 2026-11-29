@@ -84,7 +84,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
     setBusy(true);
     setErr(null);
     try {
-      await api.start({ symbol, lower: form.lower, upper: form.upper, levels: form.levels, usdPerOrder: e.usdPerOrder, stopBelow, stopAbove });
+      await api.start({ symbol, lower: form.lower, upper: form.upper, levels: form.levels, usdPerOrder: e.usdPerOrder, investment: form.investment, stopBelow, stopAbove });
       setConfirming(false);
       refresh();
     } catch (x) {
