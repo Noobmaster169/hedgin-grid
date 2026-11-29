@@ -5,8 +5,18 @@
  * new state and never mutates its input.
  */
 
-export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number }
-export interface MarketParams { tickSize: number; baseLotsDecimals: number }
+export interface GridConfig {
+  symbol: string;
+  lower: number;
+  upper: number;
+  levels: number;
+  usdPerOrder: number;
+  /** Stop prices (USD): a trade at or beyond one stops the grid and closes its position at market. */
+  stopBelow?: number;
+  stopAbove?: number;
+}
+/** Fees are fractions of notional (0.00005 = 0.5 bps); absent on grids saved before P&L was tracked. */
+export interface MarketParams { tickSize: number; baseLotsDecimals: number; makerFee?: number; takerFee?: number; maxLeverage?: number; maintenanceFraction?: number }
 export type Side = "buy" | "sell";
 /** Why a grid halted: its position changed outside the grid, an order it didn't place, an empty book, or a failed start. */
 export type HaltKind = "position" | "order" | "book" | "startup";
@@ -51,6 +61,31 @@ export interface GridState {
   haltKind: HaltKind | null;
   /** The last 500 fills, newest last. */
   fills: FillRecord[];
+  /**
+   * Quote the grid's own fills moved: + for a sell, − for a buy, at each fill's price (a close included).
+   * With the grid's position at the mark it gives the grid's whole P&L before fees and funding.
+   */
+  cashUsd: number;
+  /** Fees the grid's fills paid: the maker fee on every grid fill, the taker fee on a close. */
+  feesUsd: number;
+  /** Funding paid (−) or received (+) on this market since the grid started, from Phoenix's funding history. */
+  fundingUsd: number;
+  /** Why a stopped grid stopped: the operator, or one of its stop prices. Null while it runs. */
+  stoppedBy: "user" | "stop-below" | "stop-above" | null;
+  /** The grid's inventory was closed at market when it stopped: it holds nothing any more. */
+  closed: boolean;
+}
+/** A grid's P&L. `total = matched − fees + funding + floating`. */
+export interface GridPnl {
+  /** Spread of completed round trips, before fees. */
+  matchedUsd: number;
+  feesUsd: number;
+  fundingUsd: number;
+  /** What the grid's open inventory has gained or lost against the price given. */
+  floatingUsd: number;
+  totalUsd: number;
+  /** The grid's own part of the position, in lots. */
+  positionLots: number;
 }
 /** One fill of one of our orders; `side` is OUR side. */
 export interface Fill { seq: string; priceTicks: number; lots: number; side: Side }
@@ -71,6 +106,8 @@ export function buildGrid(cfg: GridConfig, m: MarketParams, mark: number, now: n
   if (!(lower > 0) || !(upper > lower)) return { error: "lower must be positive and below upper" };
   if (!(usdPerOrder > 0)) return { error: "usdPerOrder must be positive" };
   if (!(mark >= lower && mark <= upper)) return { error: `mark ${mark} is outside the range ${lower}–${upper}` };
+  if (cfg.stopBelow !== undefined && !(cfg.stopBelow > 0 && cfg.stopBelow < lower)) return { error: "the lower stop price must be positive and below the range" };
+  if (cfg.stopAbove !== undefined && !(cfg.stopAbove > upper)) return { error: "the upper stop price must be above the range" };
   const tick = usdPerTick(m);
   const levelTicks = Array.from({ length: n + 1 }, (_, k) => Math.round((lower + (k * (upper - lower)) / n) / tick));
   for (let k = 1; k <= n; k++) if (levelTicks[k]! <= levelTicks[k - 1]!) return { error: "levels too close: two levels round to the same tick" };
@@ -84,6 +121,7 @@ export function buildGrid(cfg: GridConfig, m: MarketParams, mark: number, now: n
   return {
     config: cfg, market: m, levelTicks, sizeLots, e0, e: e0, resting,
     appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now, basePositionLots: 0, haltKind: null, fills: [],
+    cashUsd: 0, feesUsd: 0, fundingUsd: 0, stoppedBy: null, closed: false,
   };
 }
 
@@ -119,17 +157,79 @@ export function applyFill(s0: GridState, f: Fill): { state: GridState; actions: 
   if (!levels.length) return { state: s, actions: [] }; // nothing to match: the next book check sorts it out
   const k = f.side === "buy" ? Math.max(...levels) : Math.min(...levels);
   const r = s.resting[k]!;
-  r.remainingLots -= Math.min(f.lots, r.remainingLots);
+  const applied = Math.min(f.lots, r.remainingLots);
+  r.remainingLots -= applied;
+  book(s, f.side, f.priceTicks, applied, s.market.makerFee);
   if (r.remainingLots > 0) return { state: s, actions: [] };
   delete s.resting[k];
   if (r.counter) {
     s.roundTrips += 1;
-    s.spreadUsd += ((s.config.upper - s.config.lower) / s.config.levels) * (s.sizeLots / lotsPerBase(s.market));
+    s.spreadUsd += tripSpreadUsd(s, k, r);
   }
   s.e = k;
   const target = f.side === "buy" ? k + 1 : k - 1;
   if (target < 0 || target >= s.levelTicks.length || s.resting[target]) return { state: s, actions: [] };
   return { state: s, actions: [place(s, target, f.side === "buy" ? "sell" : "buy", true)] };
+}
+
+/**
+ * What the round trip that a counter order at level `k` completes earned, before fees: the gap between the
+ * price it rested at and the level its opening order filled at (the one below a sell, above a buy), on one
+ * order's size. From the real tick prices, so it matches the quote the two fills moved.
+ */
+function tripSpreadUsd(s: GridState, k: number, r: Resting): number {
+  const opened = s.levelTicks[r.side === "sell" ? k - 1 : k + 1];
+  if (opened === undefined) return 0;
+  return notionalUsd(s.market, Math.abs(r.priceTicks - opened), s.sizeLots);
+}
+
+/** USD value of `lots` at `priceTicks`. */
+export const notionalUsd = (m: MarketParams, priceTicks: number, lots: number) => (lots / lotsPerBase(m)) * priceTicks * usdPerTick(m);
+
+/** Books one fill's quote and fee on the grid (mutates `s`, which the caller owns). */
+function book(s: { market: MarketParams; cashUsd: number; feesUsd: number }, side: Side, priceTicks: number, lots: number, feeRate: number | undefined) {
+  const n = notionalUsd(s.market, priceTicks, lots);
+  s.cashUsd = (s.cashUsd ?? 0) + (side === "sell" ? n : -n);
+  s.feesUsd = (s.feesUsd ?? 0) + n * (feeRate ?? 0);
+}
+
+/** The grid with one fill's quote and fee booked: `feeUsd` when the event states it, else the market's fee rate. */
+export function withFill(s: GridState, side: Side, priceTicks: number, lots: number, fee: { usd: number } | { rate: number | undefined }): GridState {
+  const out = { ...s };
+  book(out, side, priceTicks, lots, "rate" in fee ? fee.rate : 0);
+  if ("usd" in fee) out.feesUsd += fee.usd;
+  return out;
+}
+
+/**
+ * The grid's P&L at `priceTicks` (the mark, or the last trade). Floating = what is left of the fills' quote
+ * and the inventory's value once the matched spread is taken out, so the parts always add up to the total.
+ */
+export function gridPnl(s: GridState, priceTicks: number | null): GridPnl {
+  const positionLots = s.closed ? 0 : expectedPosition(s) - (s.basePositionLots ?? 0);
+  const [cash, fees, funding] = [s.cashUsd ?? 0, s.feesUsd ?? 0, s.fundingUsd ?? 0];
+  // a flat grid needs no price; an inventory with no price yet floats at 0 until the first trade or book check
+  const floatingUsd = positionLots === 0 ? cash - s.spreadUsd : priceTicks === null ? 0 : cash + notionalUsd(s.market, priceTicks, positionLots) - s.spreadUsd;
+  return { matchedUsd: s.spreadUsd, feesUsd: fees, fundingUsd: funding, floatingUsd, totalUsd: s.spreadUsd - fees + funding + floatingUsd, positionLots };
+}
+
+/** Which stop price a trade at `priceUsd` reaches, if any. */
+export function stopTrigger(cfg: GridConfig, priceUsd: number): "stop-below" | "stop-above" | null {
+  if (!(priceUsd > 0)) return null;
+  if (cfg.stopBelow !== undefined && priceUsd <= cfg.stopBelow) return "stop-below";
+  if (cfg.stopAbove !== undefined && priceUsd >= cfg.stopAbove) return "stop-above";
+  return null;
+}
+
+/**
+ * A grid saved before P&L was tracked: its quote and fees are rebuilt from its fill records (the last 500;
+ * older fills are gone, so a long-running grid starts its floating P&L from there).
+ */
+export function withPnlFields(g: GridState): GridState {
+  if (g.cashUsd !== undefined) return { ...g, feesUsd: g.feesUsd ?? 0, fundingUsd: g.fundingUsd ?? 0, stoppedBy: g.stoppedBy ?? null, closed: g.closed ?? false };
+  const acc = { market: g.market, cashUsd: 0, feesUsd: 0 };
+  for (const f of g.fills ?? []) book(acc, f.side, f.priceTicks, f.lots, f.via === "close" ? g.market.takerFee : g.market.makerFee);
+  return { ...g, cashUsd: acc.cashUsd, feesUsd: acc.feesUsd, fundingUsd: 0, stoppedBy: null, closed: (g.fills ?? []).some((f) => f.via === "close") };
 }
 
 /** The position a pure grid holds: its base, one order per level the empty level moved, and partial fills. */
@@ -140,22 +240,31 @@ export function expectedPosition(s: GridState): number {
 
 /**
  * The fills a book check found: every level the empty level passed between `before` and `after`, in the
- * order they fill (buys from the top down, sells from the bottom up), each with its counter order. A move
- * that returned to where it started between two checks leaves no trace and records nothing.
+ * order they fill (buys from the top down, sells from the bottom up), each with its counter order, and the
+ * quote and maker fees they moved. A move that returned to where it started between two checks leaves no
+ * trace and records nothing.
  */
-export function missedFills(before: GridState, after: GridState, t: number): { records: FillRecord[]; roundTrips: number; spreadUsd: number } {
+export function missedFills(before: GridState, after: GridState, t: number): { records: FillRecord[]; roundTrips: number; spreadUsd: number; cashUsd: number; feesUsd: number } {
   const records: FillRecord[] = [];
   let roundTrips = 0;
+  let spreadUsd = 0;
+  const acc = { market: before.market, cashUsd: 0, feesUsd: 0 };
   const down = after.e < before.e;
-  const step = ((before.config.upper - before.config.lower) / before.config.levels) * (before.sizeLots / lotsPerBase(before.market));
   for (let k = down ? before.e - 1 : before.e + 1; down ? k >= after.e : k <= after.e; k += down ? -1 : 1) {
     const r = before.resting[k];
     const side: Side = down ? "buy" : "sell";
     const target = down ? k + 1 : k - 1;
-    if (r?.counter) roundTrips += 1;
-    records.push({ t, side, priceTicks: r?.priceTicks ?? before.levelTicks[k]!, lots: before.sizeLots, counter: { side: down ? "sell" : "buy", priceTicks: before.levelTicks[target]! }, via: "book" });
+    if (r?.counter) {
+      roundTrips += 1;
+      spreadUsd += tripSpreadUsd(before, k, r);
+    }
+    // what was still resting: a part the stream already reported is already booked
+    const lots = r?.remainingLots ?? before.sizeLots;
+    const priceTicks = r?.priceTicks ?? before.levelTicks[k]!;
+    book(acc, side, priceTicks, lots, before.market.makerFee);
+    records.push({ t, side, priceTicks, lots, counter: { side: down ? "sell" : "buy", priceTicks: before.levelTicks[target]! }, via: "book" });
   }
-  return { records, roundTrips, spreadUsd: roundTrips * step };
+  return { records, roundTrips, spreadUsd, cashUsd: acc.cashUsd, feesUsd: acc.feesUsd };
 }
 
 /**

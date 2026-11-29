@@ -14,6 +14,15 @@ Design: [docs/superpowers/specs/2026-11-27-perps-grid-design.md](docs/superpower
   own market orders) and places the counter order within about a slot. Every fill event carries the
   position after it, so the position shown stays current without an RPC read; a position the grid can't
   explain triggers a book check about 2 s later. Bandwidth is about $0.25–2.50/month depending on the market.
+- **Start places four orders per transaction, the transactions side by side.** An order costs about 300k
+  compute units, so four is what fits under Solana's 1.4M limit (`scripts/spike-batch.ts` measured it). A
+  20-level grid is up in a few seconds instead of most of a minute. The fill stream starts with the grid,
+  before its orders are placed, so a fill during Start is handled like any other.
+- **A counter order is sent with no RPC call first, and never waits for the one before it.** The blockhash
+  comes from the stream's block updates, the priority fee is remembered for a minute, and the compute budget
+  comes from the last simulation of the same kind of transaction, so nothing is asked before the send. The
+  send confirms in the background while the next fill is handled; a book check, a stop and a close wait for
+  sends still on their way, so an order is never placed twice.
 - **A full check runs every 5 min**, at startup, each time the stream connects (the first time too, which covers fills between placing the orders and the stream coming up) and about 2 s after a failed order.
   It reads the orderbook (1.6 MB) and the vault's settled position. The **position is the
   truth**: the grid works out where it should be from the position, records any fills the stream missed
@@ -23,6 +32,17 @@ Design: [docs/superpowers/specs/2026-11-27-perps-grid-design.md](docs/superpower
   (`GET /api/events`); the page only polls `/api/state` while that connection is down. Market data comes
   straight from Phoenix's public websocket in the browser: mark and stats, candles, order book, trades and
   the vault's `traderState` (which triggers re-reading the position view). None of it costs RPC.
+- **Before Start, the bot checks the vault's Phoenix collateral can carry the grid.** Worst case the price
+  runs through every buy or every sell. Start is refused when the collateral can't open that side at the
+  market's maximum leverage, when that side would be liquidated inside the grid's own range, or when a stop
+  price sits beyond the liquidation price it is meant to prevent. Nothing is placed on a refusal.
+- **Stop prices (optional)** are set with the grid: one below the range, one above. A trade at or beyond one
+  (or, with the stream down, the book's mid at a check) stops the grid, cancels its orders and closes the
+  grid's position at market. A red alert says what happened and whether the close went through.
+- **P&L is the whole picture, not the spread alone.** Total = grid profit (completed round trips, at the real
+  tick prices) − Phoenix's fees + funding + floating P&L (what the open inventory has gained or lost at the
+  last traded price). Fees and the fills' quote are booked per fill; funding is read from Phoenix's funding
+  history at each book check and covers the whole position on that market.
 - **The grid halts** when something doesn't add up, and cancels all its orders. The position is left as it is.
   - the position changed outside the grid (liquidation, ADL or a manual trade)
   - an order on the book that the grid didn't place
@@ -54,12 +74,15 @@ example to use Riptide (`https://riptide.rpcpool.com:443`). Your Triton account 
 |---|---|---|
 | `bookCheckSeconds` | `300` | how often the full book and position check runs (a safety net: the fill stream drives the grid, and a check also runs each time the stream connects, ~2 s after a failed order, and when a fill shows a position the grid cannot explain) |
 | `port` | `8787` | the page's port |
+| `ordersPerTx` | `4` | orders placed per transaction at Start and after a book check (1–4; an order is about 300k compute units) |
 | `priorityFee` | `"high"` | priority fee level for transactions |
 | `pricing` | `{ "perMillionCalls": 10, "perGb": 0.08 }` | the rates the RPC page uses to estimate cost |
 | `dataDir` | `"./data"` | where `grid.json` and the RPC usage history are written |
 
-The vault must already have Phoenix collateral, and its delegate needs the Phoenix permission. Use
-`delta-neutral`'s `check` and `margin add`.
+The vault must already have Phoenix collateral, and its delegate needs the Phoenix permission. The bot
+checks both the delegation (it exists, has the Phoenix permission, has not expired) and the vault's Phoenix
+trader at startup and exits with the reason if one is missing. Add collateral with `delta-neutral`'s
+`margin add`.
 
 > **Don't run a grid on a vault and market that `delta-neutral` also trades.** Both cancel *every* order
 > the vault has on the market.
@@ -78,7 +101,8 @@ RPC cost), the chart, one grid panel and a one-line fills strip. Everything else
   range; the levels preview between them. While a grid runs, its resting orders show as green and red
   dashed lines, and each fill shows as ▲ or ▼.
 - **Grid panel:** the setup form with live estimates (profit per round trip, return, margin; **i** explains
-  them). While a grid runs: range, round trips, spread earned, position, **Grid levels** and **Stop grid**.
+  them) and the optional stop prices. While a grid runs: total P&L with its four parts, range, round trips,
+  stop prices, position, **Grid levels** and **Stop grid**.
 - **Stop grid** works the CEX way: cancel every order, then either **close the grid's position at market**
   (reduce-only, at most 0.5 % through the book) or **keep it open**. A position you held before the grid is
   not touched.
@@ -109,3 +133,6 @@ exchange seeded from the real SOL market, with no chain and no keys. `POST /api/
 
 `npm test`, `npm run typecheck`, `npm run build`.
 - `scripts/spike-*.ts` are the throwaway scripts that proved the Phoenix event format (see the spec's "Spike findings").
+- The code is this project's own: `src/chain` (send pipeline), `src/vault` (the Hedgin vault program) and
+  `src/phoenix` (Phoenix accounts, instructions and API). It started as a copy of `delta-neutral`'s and no
+  longer tracks it.

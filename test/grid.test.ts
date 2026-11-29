@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Action, type GridState, type OurOrder, applyFill, buildGrid, expectedPosition, initialActions, missedFills, reconcile } from "../src/grid.js";
+import { type Action, type GridState, type OurOrder, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, reconcile, stopTrigger, withFill, withPnlFields } from "../src/grid.js";
 
 // 1 tick = $0.01 (tickSize 100, 2 base-lot decimals); 1 base = 100 lots
 const M = { tickSize: 100, baseLotsDecimals: 2 };
@@ -240,7 +240,7 @@ describe("missedFills", () => {
 
   it("missedFills is empty when the empty level did not move", () => {
     const g = grid();
-    expect(missedFills(g, g, NOW)).toEqual({ records: [], roundTrips: 0, spreadUsd: 0 });
+    expect(missedFills(g, g, NOW)).toEqual({ records: [], roundTrips: 0, spreadUsd: 0, cashUsd: 0, feesUsd: 0 });
   });
 });
 
@@ -252,5 +252,122 @@ describe("expectedPosition", () => {
     expect(expectedPosition(afterBuy)).toBe(7 + SIZE);
     const partial = applyFill(afterBuy, fill("sell", T(100), 10)).state;
     expect(expectedPosition(partial)).toBe(7 + SIZE - 10);
+  });
+});
+
+describe("P&L", () => {
+  // maker fee 1 bp, taker 5 bp
+  const MF = { ...M, makerFee: 0.0001, takerFee: 0.0005 };
+  const feeGrid = () => {
+    const g = buildGrid(CFG, MF, 100.3, NOW);
+    if ("error" in g) throw new Error(g.error);
+    return g;
+  };
+
+  it("a new grid has no P&L", () => {
+    expect(gridPnl(feeGrid(), T(100))).toEqual({ matchedUsd: 0, feesUsd: 0, fundingUsd: 0, floatingUsd: 0, totalUsd: 0, positionLots: 0 });
+  });
+
+  it("a buy fill books its quote and maker fee, and floats against the price", () => {
+    const s = applyFill(feeGrid(), fill("buy", T(99))).state;
+    expect(s.cashUsd).toBeCloseTo(-0.49 * 99, 9);
+    expect(s.feesUsd).toBeCloseTo(0.49 * 99 * 0.0001, 9);
+    const at98 = gridPnl(s, T(98));
+    expect(at98.positionLots).toBe(SIZE);
+    expect(at98.floatingUsd).toBeCloseTo(-0.49, 9); // bought 0.49 at 99, now 98
+    expect(at98.totalUsd).toBeCloseTo(-0.49 - s.feesUsd, 9);
+  });
+
+  it("a round trip is all matched profit: nothing floats once the grid is flat", () => {
+    let s = applyFill(feeGrid(), fill("buy", T(99))).state;
+    s = applyFill(s, fill("sell", T(100))).state;
+    const p = gridPnl(s, T(123));
+    expect(p.positionLots).toBe(0);
+    expect(p.matchedUsd).toBeCloseTo(0.49, 9);
+    expect(p.floatingUsd).toBeCloseTo(0, 9);
+    expect(p.feesUsd).toBeCloseTo(0.49 * (99 + 100) * 0.0001, 9);
+    expect(p.totalUsd).toBeCloseTo(0.49 - p.feesUsd, 9);
+  });
+
+  it("the parts always add up to the total, funding included", () => {
+    let s = applyFill(feeGrid(), fill("sell", T(101))).state;
+    s = applyFill(s, fill("sell", T(102))).state;
+    s = { ...s, fundingUsd: -0.07 };
+    const p = gridPnl(s, T(104));
+    expect(p.totalUsd).toBeCloseTo(p.matchedUsd - p.feesUsd + p.fundingUsd + p.floatingUsd, 9);
+    expect(p.floatingUsd).toBeCloseTo(0.49 * (101 - 104) + 0.49 * (102 - 104), 9);
+  });
+
+  it("a partial fill books only the lots that filled", () => {
+    const s = applyFill(feeGrid(), fill("buy", T(99), 10)).state;
+    expect(s.cashUsd).toBeCloseTo(-0.1 * 99, 9);
+    expect(gridPnl(s, T(99)).positionLots).toBe(10);
+  });
+
+  it("fills a book check found are booked at the level's price, minus what the stream already booked", () => {
+    const g = feeGrid();
+    const partial = applyFill(g, fill("buy", T(99), 10)).state;
+    const after = reconcile(partial, bookOf(partial, [9]), SIZE).state;
+    const m = missedFills(partial, after, NOW);
+    expect(m.records).toHaveLength(1);
+    expect(m.records[0]!.lots).toBe(SIZE - 10);
+    expect(m.cashUsd).toBeCloseTo(-0.39 * 99, 9);
+    expect(m.feesUsd).toBeCloseTo(0.39 * 99 * 0.0001, 9);
+  });
+
+  it("a closed grid holds nothing: its total is final", () => {
+    let s = applyFill(feeGrid(), fill("buy", T(99))).state;
+    s = { ...withFill(s, "sell", T(98), SIZE, { usd: 0.03 }), closed: true };
+    const p = gridPnl(s, T(50));
+    expect(p.positionLots).toBe(0);
+    expect(p.totalUsd).toBeCloseTo(-0.49 - 0.49 * 99 * 0.0001 - 0.03, 9);
+  });
+
+  it("a grid saved before P&L was tracked is rebuilt from its fill records", () => {
+    let s = applyFill(feeGrid(), fill("buy", T(99))).state;
+    s = { ...s, fills: [{ t: NOW, side: "buy", priceTicks: T(99), lots: SIZE, counter: null }] };
+    const old = { ...s } as Partial<GridState>;
+    delete old.cashUsd;
+    delete old.feesUsd;
+    delete old.fundingUsd;
+    delete old.stoppedBy;
+    delete old.closed;
+    const back = withPnlFields(old as GridState);
+    expect(back.cashUsd).toBeCloseTo(s.cashUsd, 9);
+    expect(back.feesUsd).toBeCloseTo(s.feesUsd, 9);
+    expect(back).toMatchObject({ fundingUsd: 0, stoppedBy: null, closed: false });
+  });
+});
+
+describe("grid profit", () => {
+  it("is the real gap between the two tick prices, not the range divided by the levels", () => {
+    // 71.28–72.72 in 10 levels is 0.144 apart, but the levels round to cents: 72.00 and 72.14 are 0.14 apart
+    const g = buildGrid({ symbol: "SOL", lower: 71.28, upper: 72.72, levels: 10, usdPerOrder: 200 }, M, 72, NOW);
+    if ("error" in g) throw new Error(g.error);
+    let s = applyFill(g, fill("sell", g.levelTicks[6]!, g.sizeLots)).state;
+    s = applyFill(s, fill("buy", g.levelTicks[5]!, g.sizeLots)).state;
+    const gap = (g.levelTicks[6]! - g.levelTicks[5]!) / 100;
+    expect(s.roundTrips).toBe(1);
+    expect(s.spreadUsd).toBeCloseTo(gap * (g.sizeLots / 100), 9);
+    // flat again: every cent of it is matched, nothing floats
+    expect(gridPnl(s, T(80)).floatingUsd).toBeCloseTo(0, 9);
+  });
+});
+
+describe("stop prices", () => {
+  it("must sit outside the range", () => {
+    expect(buildGrid({ ...CFG, stopBelow: 95 }, M, 100.3, NOW)).toHaveProperty("error");
+    expect(buildGrid({ ...CFG, stopAbove: 110 }, M, 100.3, NOW)).toHaveProperty("error");
+    expect(buildGrid({ ...CFG, stopBelow: 88, stopAbove: 112 }, M, 100.3, NOW)).not.toHaveProperty("error");
+  });
+
+  it("trigger at or beyond the stop, and never without one", () => {
+    const cfg = { ...CFG, stopBelow: 88, stopAbove: 112 };
+    expect(stopTrigger(cfg, 88.01)).toBeNull();
+    expect(stopTrigger(cfg, 88)).toBe("stop-below");
+    expect(stopTrigger(cfg, 80)).toBe("stop-below");
+    expect(stopTrigger(cfg, 112)).toBe("stop-above");
+    expect(stopTrigger(CFG, 1)).toBeNull();
+    expect(stopTrigger(cfg, 0)).toBeNull();
   });
 });

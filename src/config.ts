@@ -27,6 +27,8 @@ const configSchema = z
     priorityFee: z.enum(["low", "medium", "high"]).default("high"),
     bookCheckSeconds: z.number().int().min(5).default(300),
     port: z.number().int().min(1).max(65_535).default(8787),
+    /** Orders placed per transaction at Start and after a book check (about 300k compute units each). */
+    ordersPerTx: z.number().int().min(1).max(4).default(4),
     /** Triton's published rates; the RPC page's cost is an estimate from these. */
     pricing: z.object({ perMillionCalls: z.number().nonnegative(), perGb: z.number().nonnegative() }).default({ perMillionCalls: 10, perGb: 0.08 }),
   })

@@ -1,9 +1,9 @@
 /**
  * What the page shows in red under the header. Conditions (a halted grid, a fill stream down for 2 minutes
  * while a grid runs) are worked out from the current state and clear once resolved. Events (fills the stream
- * missed while it was live, a failed or unconfirmed close) stay until someone dismisses them.
+ * missed while it was live, a failed or unconfirmed close, a stop price reached) stay until someone dismisses them.
  */
-export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed";
+export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered";
 /** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). */
 export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean }
 

@@ -48,7 +48,7 @@ export default function App() {
     const h = window.location.hash.slice(1);
     return (["setup", "stop", "halt", "levels", "fills", "position", "rpc", "market"] as const).find((m) => m === h) ?? null;
   });
-  const [form, setForm] = useState<GridForm & { for: string }>({ lower: Number.NaN, upper: Number.NaN, levels: 10, investment: 100, leverage: 5, for: "" });
+  const [form, setForm] = useState<GridForm & { for: string }>({ lower: Number.NaN, upper: Number.NaN, levels: 10, investment: 100, leverage: 5, stopBelow: Number.NaN, stopAbove: Number.NaN, for: "" });
 
   // the setup handles start at ±2 % of the market's mark, once per market
   useEffect(() => {

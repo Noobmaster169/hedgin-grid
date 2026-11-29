@@ -31,9 +31,14 @@ export function limitOrderParams(a: PlaceAction) {
   };
 }
 
-export async function placeLimitTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, a: PlaceAction): Promise<TxRequest> {
-  const order = { kind: "limit" as const, params: limitOrderParams(a) };
-  return { label: "place", ixs: [await phoenixOrderIx(ix, ex, new PublicKey(market.marketPubkey), order)] };
+/**
+ * One transaction placing every order of `actions` (all land or none). About 300k compute units an
+ * order, so 4 is the most that fits under the 1.4M limit with room to spare (scripts/spike-batch.ts).
+ */
+export async function placeLimitTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, actions: PlaceAction[], opts: { fast?: boolean } = {}): Promise<TxRequest> {
+  const book = new PublicKey(market.marketPubkey);
+  const ixs = await Promise.all(actions.map((a) => phoenixOrderIx(ix, ex, book, { kind: "limit", params: limitOrderParams(a) } satisfies PhoenixOrder)));
+  return { label: "place", ixs, fast: opts.fast };
 }
 
 /**

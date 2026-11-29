@@ -5,6 +5,7 @@
 //   npx tsx scripts/dev-server.ts [port=8799]
 import { existsSync, readFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
+import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { Engine } from "../src/engine.js";
 import type { GridState, OurOrder } from "../src/grid.js";
@@ -21,28 +22,29 @@ const sol = rows.find((m) => m.symbol === "SOL")!;
 const stats = (await (await fetch(`${API}/v1/markets/stats/latest`)).json()) as { markets: { symbol: string; mark_price: number }[] };
 const mark0 = stats.markets.find((m) => m.symbol === "SOL")!.mark_price;
 const tickUsd = sol.tickSize / 10 ** (6 - sol.baseLotsDecimals);
-const market = { ...sol, active: true, maxLeverage: Math.max(1, ...(sol.leverageTiers ?? []).map((t) => t.maxLeverage)) } as never;
+const market = { ...sol, active: true, maxLeverage: Math.max(1, ...(sol.leverageTiers ?? []).map((t) => t.maxLeverage)), maintenanceFraction: 0.02 } as never;
 console.log(`SOL mark ${mark0}, tick $${tickUsd}, ${sol.baseLotsDecimals} lot decimals`);
 
-const meter = new Meter({ file: "/tmp/claude-0/-root-solana-solhedge-research-perps-grid/fcf04430-0b67-4479-aad9-a436d9ef50e0/scratchpad/dev-rpc-usage.jsonl", pricing: { perMillionCalls: 10, perGb: 0.08 } });
+const meter = new Meter({ file: join(tmpdir(), "perps-grid-dev-rpc-usage.jsonl"), pricing: { perMillionCalls: 10, perGb: 0.08 } });
 let book: OurOrder[] = [];
 let position = 0;
 let slot = 1;
 let saved: GridState | null = null;
 let n = 0;
-let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number } | null = null;
+let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number; feeUsd: number } | null = null;
 let px = Math.round(mark0 / tickUsd);
 const engine = new Engine({
   now: Date.now,
   market: async () => market,
   mark: async () => (meter.record("getAccountInfo", 1, 2_162_752, "startup"), px * tickUsd),
-  place: async (a) => (meter.record("sendTransaction", 1, 1_400, "place-order"), meter.record("getSignatureStatuses", 2, 600, "confirm"), book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots }), { ok: true as const, signature: `dev${++n}`, slot: ++slot }),
+  place: async (actions) => (meter.record("sendTransaction", 1, 1_400, "place-order"), meter.record("getSignatureStatuses", 2, 600, "confirm"), book.push(...actions.map((a) => ({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots }))), { ok: true as const, signature: `dev${++n}`, slot: ++slot }),
   resolveTraderId: async () => 7,
   cancelAll: async () => (meter.record("sendTransaction", 1, 1_200, "cancel"), (book = []), ++slot),
   closeMarket: async (_s, side, lots) => {
     meter.record("sendTransaction", 1, 1_300, "close");
     position += side === "buy" ? lots : -lots;
-    lastClose = { side, lots, quoteUsd: (lots / 10 ** sol.baseLotsDecimals) * px * tickUsd };
+    const quoteUsd = (lots / 10 ** sol.baseLotsDecimals) * px * tickUsd;
+    lastClose = { side, lots, quoteUsd, feeUsd: quoteUsd * sol.takerFee };
     return { ok: true as const, signature: `devclose${++n}`, slot: ++slot };
   },
   takerFill: async () => (meter.record("getTransaction", 1, 3_000, "close"), lastClose),
@@ -73,6 +75,8 @@ setInterval(() => {
   hub.setBlockTime(slot, Date.now());
   // someone else's trade near the price, so the trades list moves (a fake transaction signature)
   hub.addTrades("SOL", [{ signature: `devtrade${++n}`, slot, takerSide: Math.random() < 0.5 ? "buy" : "sell", lots: 1 + Math.floor(Math.random() * 50), priceTicks: px, ours: false }]);
+  // marks the P&L and reaches the grid's stop prices, as the real stream's trades do
+  engine.onPrice("SOL", px);
   if (!hit) return;
   book = book.filter((o) => o !== hit);
   position += hit.side === "buy" ? hit.remainingLots : -hit.remainingLots;

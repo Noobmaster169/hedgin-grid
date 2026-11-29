@@ -136,8 +136,9 @@ describe("startFillStream", () => {
     const trades: unknown[] = [];
     const fills: unknown[] = [];
     const blockTimes: [number, number][] = [];
+    const blocks: [string, number][] = [];
     let connects = 0;
-    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: OUR, onBlockTime: (slot, ms) => blockTimes.push([slot, ms]), meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: (f) => fills.push(f), onTrades: (t) => trades.push(...t), onStatus: (st) => statuses.push(st), onConnect: () => void connects++, log: () => {}, clientFactory: () => client as never });
+    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: OUR, onBlockTime: (slot, ms) => blockTimes.push([slot, ms]), onBlock: (hash, height) => blocks.push([hash, height]), meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: (f) => fills.push(f), onTrades: (t) => trades.push(...t), onStatus: (st) => statuses.push(st), onConnect: () => void connects++, log: () => {}, clientFactory: () => client as never });
     await new Promise((r) => setTimeout(r, 10));
     const tx = BTC_CRANK_TX;
     const { SubscribeUpdate } = await import("@triton-one/yellowstone-grpc");
@@ -154,9 +155,11 @@ describe("startFillStream", () => {
       },
       filters: [],
     }));
-    handlers.data!(SubscribeUpdate.fromPartial({ blockMeta: { slot: String(tx.slot), blockTime: { timestamp: "1795884698" } }, filters: [] }));
+    handlers.data!(SubscribeUpdate.fromPartial({ blockMeta: { slot: String(tx.slot), blockhash: "HashOfTheBlock", blockHeight: { blockHeight: "453000111" }, blockTime: { timestamp: "1795884698" } }, filters: [] }));
     s.close();
     expect(blockTimes).toEqual([[tx.slot, 1_795_884_698_000]]);
+    // the block's hash and height: a fresh blockhash for our own transactions without an RPC call
+    expect(blocks).toEqual([["HashOfTheBlock", 453_000_111]]);
     // the first connect asks for a book check too: fills before the stream was up are found at once
     expect(connects).toBe(1);
     expect(statuses[0]).toBe("connecting");

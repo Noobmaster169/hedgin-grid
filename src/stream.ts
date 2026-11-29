@@ -194,6 +194,8 @@ export function startFillStream(opts: {
   onStatus?: (s: StreamStatus) => void;
   /** Each confirmed block's time (ms), so trades show when they landed rather than when they arrived. */
   onBlockTime?: (slot: number, ms: number) => void;
+  /** Each confirmed block's hash and height: a fresh blockhash for our own transactions, with no RPC call. */
+  onBlock?: (blockhash: string, blockHeight: number) => void;
   onConnect: () => void;
   log: (msg: string) => void;
   /** Tests only: replaces the Yellowstone client. */
@@ -209,7 +211,7 @@ export function startFillStream(opts: {
     transactionsStatus: {},
     blocks: {},
     // every block's meta (~2.5 small updates a second) carries its block time
-    blocksMeta: opts.onBlockTime ? { time: {} } : {},
+    blocksMeta: opts.onBlockTime || opts.onBlock ? { time: {} } : {},
     entry: {},
     accountsDataSlice: [],
     commitment: CommitmentLevel.CONFIRMED,
@@ -254,6 +256,8 @@ export function startFillStream(opts: {
               opts.meter.record("grpc:blocksMeta", 1, bytes, "stream");
               const ts = u.blockMeta.blockTime?.timestamp;
               if (ts) opts.onBlockTime?.(Number(u.blockMeta.slot), Number(ts) * 1000);
+              const height = u.blockMeta.blockHeight?.blockHeight;
+              if (u.blockMeta.blockhash && height !== undefined) opts.onBlock?.(u.blockMeta.blockhash, Number(height));
             } else opts.meter.record(u.ping || u.pong ? "grpc:ping" : "grpc:other", 1, bytes, "stream");
           });
           stream.on("error", reject);

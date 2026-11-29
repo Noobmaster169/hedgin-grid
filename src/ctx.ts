@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
-import { type ChainIo, type TxOutcome, type TxRequest, connectionIo, sendTx } from "./chain/send.js";
+import { type ChainIo, HotPath, type TxOutcome, type TxRequest, connectionIo, sendTx } from "./chain/send.js";
 import type { IxCtx } from "./vault/ix.js";
 import type { PhoenixExchange } from "./phoenix/ix.js";
 import { type Env, parsePrivateKey, readEnvFile } from "./env.js";
@@ -24,6 +24,8 @@ export interface Ctx {
   vault: PublicKey;
   ix(): Promise<IxCtx>;
   exchange(): Promise<PhoenixExchange>;
+  /** The blockhash, fees and compute units already known, so a counter order is sent with no call first. */
+  hot: HotPath;
   /** Simulates, signs, sends and confirms one transaction (purpose from its label, its polls `confirm`). */
   send(req: TxRequest): Promise<TxOutcome>;
 }
@@ -57,6 +59,7 @@ export function createCtx(configPath: string, envPath: string): Ctx {
     status: (s) => meter.withPurpose("confirm", () => base.status(s)),
     blockHeight: () => meter.withPurpose("confirm", () => base.blockHeight()),
   };
+  const hot = new HotPath();
   let ix: Promise<IxCtx> | null = null;
   let exchange: Promise<PhoenixExchange> | null = null;
   return {
@@ -65,6 +68,7 @@ export function createCtx(configPath: string, envPath: string): Ctx {
     conn,
     signer,
     vault,
+    hot,
     ix: () =>
       (ix ??= meter.withPurpose("startup", () => readVaultAccess(conn, vault, signer.publicKey)).then((a) => {
         // refuse to trade with a key the vault won't accept, instead of failing on the first order
@@ -73,6 +77,6 @@ export function createCtx(configPath: string, envPath: string): Ctx {
         return { program: getProgram(conn), vault, signer: signer.publicKey, delegate: a.signerIsAuthority ? null : delegatePda(vault, signer.publicKey) };
       })),
     exchange: () => (exchange ??= meter.withPurpose("startup", () => loadPhoenixExchange(conn))),
-    send: (req) => meter.withPurpose(purposeOf(req.label), () => sendTx({ io, signer, dryRun: false }, req)),
+    send: (req) => meter.withPurpose(purposeOf(req.label), () => sendTx({ io, signer, dryRun: false, hot }, req)),
   };
 }

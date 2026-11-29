@@ -18,6 +18,8 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     position: 0,
     saved: opts.saved ?? (null as GridState | null),
     placed: [] as PlaceAction[],
+    /** One entry per place transaction: how many orders it carried, and whether it skipped simulation. */
+    txs: [] as { n: number; fast: boolean }[],
     cancels: 0,
     logs: [] as string[],
     bookMinSlots: [] as number[],
@@ -41,13 +43,16 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     now: () => 1_700_000_000_000,
     market: async () => MARKET,
     mark: async () => 100.3,
-    place: async (a) => {
+    place: async (actions, o) => {
+      x.txs.push({ n: actions.length, fast: o?.fast === true });
       if (failPlaces > 0) {
         failPlaces--;
         return { ok: false, error: "blockhash expired" };
       }
-      x.placed.push(a);
-      x.book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots });
+      for (const a of actions) {
+        x.placed.push(a);
+        x.book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots });
+      }
       slot += 1;
       return { ok: true, signature: `sig${x.placed.length}`, slot };
     },
@@ -566,6 +571,209 @@ describe("Engine", () => {
     const r = await e.stop({ close: true });
     expect(r.closed).toEqual({ error: "could not read the status", mayLand: true });
     expect(x.logs.at(-1)).toMatch(/may still land/);
+  });
+  it("start sends its orders four to a transaction", async () => {
+    const { x, deps } = fakeExchange();
+    await new Engine(deps).start(CFG);
+    expect(x.placed).toHaveLength(20);
+    expect(x.txs).toEqual(Array.from({ length: 5 }, () => ({ n: 4, fast: false })));
+  });
+
+  it("a transaction that fails is retried one order at a time, so the good orders still land", async () => {
+    const { x, deps } = fakeExchange({ failPlaces: 1 });
+    await new Engine(deps).start(CFG);
+    expect(x.placed).toHaveLength(20);
+    // 5 transactions of 4, one of which failed and was sent again as 4 singles
+    expect(x.txs.filter((t) => t.n === 4)).toHaveLength(5);
+    expect(x.txs.filter((t) => t.n === 1)).toHaveLength(4);
+  });
+
+  it("a counter order is sent on the fast path, alone", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.txs = [];
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(x.txs).toEqual([{ n: 1, fast: true }]);
+  });
+
+  it("a counter order still confirming does not hold up the next fill", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const place = deps.place;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    let sent = 0;
+    deps.place = async (a, o) => {
+      sent++;
+      await gate;
+      return place(a, o);
+    };
+    const f1 = x.fill(T(99), "s1:0");
+    const f2 = x.fill(T(98), "s2:0");
+    await e.onFill(f1);
+    await e.onFill(f2);
+    // both counter orders went out although neither has confirmed
+    expect(sent).toBe(2);
+    expect(e.state().grid?.e).toBe(8);
+    release();
+    await e.check();
+    expect(e.state().grid?.status).toBe("running");
+  });
+
+  it("a book check waits for a counter order on its way instead of placing it again", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const place = deps.place;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    deps.place = async (a, o) => (await gate, place(a, o));
+    await e.onFill(x.fill(T(99), "s1:0"));
+    x.placed = [];
+    const checked = e.check();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(x.bookMinSlots).toHaveLength(0); // the check has not read the book: it is waiting for the send
+    release();
+    await checked;
+    expect(x.bookMinSlots).toHaveLength(1);
+    expect(placesOf(x.placed)).toEqual(["sell@10"]);
+    expect(e.state().grid?.status).toBe("running");
+  });
+
+  it("start is refused when the collateral can't carry the grid, before anything is placed", async () => {
+    const { x, deps } = fakeExchange();
+    deps.market = async () => ({ ...MARKET, maxLeverage: 20, maintenanceFraction: 0.025 });
+    deps.readPosition = async () => ({ positionLots: 0, collateralUsd: 5, slot: x.slot() });
+    const r = await new Engine(deps).start(CFG);
+    expect(r).toEqual({ error: expect.stringMatching(/not enough collateral/) });
+    expect(x.placed).toHaveLength(0);
+    expect(x.saved).toBeNull();
+  });
+
+  it("a trade at the stop price stops the grid, closes its position and raises an alert", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    await e.onFill(x.fill(T(99), "s1:0"));
+    e.onPrice("SOL", T(89));
+    await e.check();
+    expect(e.state().grid?.status).toBe("running");
+    e.onPrice("SOL", T(88));
+    e.onPrice("SOL", T(87.5)); // a second trade beyond the stop must not stop it twice
+    await e.check();
+    const g = e.state().grid!;
+    expect(g.status).toBe("stopped");
+    expect(g.stoppedBy).toBe("stop-below");
+    expect(x.book).toHaveLength(0);
+    expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+    expect(x.position).toBe(0);
+    expect(x.alerts).toHaveLength(1);
+    expect(x.alerts[0]).toMatch(/^stop-triggered: Stop price reached: SOL traded at 88\. .*Closed 0\.49 at market/);
+  });
+
+  it("a stop price on another market's trades, or with no stop set, does nothing", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    e.onPrice("BTC", T(1));
+    await e.check();
+    expect(e.state().grid?.status).toBe("running");
+    expect(x.alerts).toHaveLength(0);
+  });
+
+  it("the book's mid reaches a stop price the stream never showed", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopAbove: 112 });
+    const read = deps.readBook;
+    deps.readBook = async (s, id, min) => ({ ...(await read(s, id, min)), midTicks: T(113) });
+    await e.check();
+    await e.check();
+    expect(e.state().grid?.stoppedBy).toBe("stop-above");
+    expect(x.cancels).toBeGreaterThan(1);
+  });
+
+  it("an operator's stop is marked as theirs", async () => {
+    const { deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.stop();
+    expect(e.state().grid?.stoppedBy).toBe("user");
+  });
+
+  it("the state carries the grid's P&L, marked at the last trade", async () => {
+    const { x, deps } = fakeExchange();
+    deps.market = async () => ({ ...MARKET, makerFee: 0.0001, takerFee: 0.0005 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    e.onPrice("SOL", T(98));
+    const p = e.state().pnl!;
+    expect(p.positionLots).toBe(SIZE);
+    expect(p.floatingUsd).toBeCloseTo(-0.49, 9);
+    expect(p.feesUsd).toBeCloseTo(0.49 * 99 * 0.0001, 9);
+    await e.onFill(x.fill(T(100), "s2:0"));
+    const q = e.state().pnl!;
+    expect(q.matchedUsd).toBeCloseTo(0.49, 9);
+    expect(q.floatingUsd).toBeCloseTo(0, 9);
+    expect(q.totalUsd).toBeCloseTo(0.49 - 0.49 * 199 * 0.0001, 9);
+  });
+
+  it("a close books its proceeds and fee: the stopped grid's total is final", async () => {
+    const { x, deps } = fakeExchange();
+    deps.takerFill = async () => ({ side: "sell", lots: SIZE, quoteUsd: 0.49 * 98, feeUsd: 0.02 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    await e.stop({ close: true });
+    e.onPrice("SOL", T(50));
+    const p = e.state().pnl!;
+    expect(e.state().grid?.closed).toBe(true);
+    expect(p.positionLots).toBe(0);
+    expect(p.totalUsd).toBeCloseTo(-0.49 - 0.02, 9);
+  });
+
+  it("a book check refreshes the market's funding since the grid started", async () => {
+    const { x, deps } = fakeExchange();
+    const asked: [string, number][] = [];
+    deps.funding = async (s, since) => (asked.push([s, since]), -0.12);
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.check();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(asked[0]).toEqual(["SOL", 1_700_000_000_000]);
+    expect(e.state().grid?.fundingUsd).toBe(-0.12);
+    expect(x.saved?.fundingUsd).toBe(-0.12);
+    expect(e.state().pnl?.totalUsd).toBeCloseTo(-0.12, 9);
+  });
+
+  it("an unreadable funding history leaves the last figure", async () => {
+    const { deps } = fakeExchange();
+    deps.funding = async () => null;
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.check();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(e.state().grid?.fundingUsd).toBe(0);
+  });
+  it("a fill that lands as the grid stops is booked from the position, so the close and the P&L agree", async () => {
+    const { x, deps } = fakeExchange();
+    deps.market = async () => ({ ...MARKET, makerFee: 0, takerFee: 0 });
+    deps.takerFill = async () => ({ side: "sell", lots: 2 * SIZE, quoteUsd: 2 * 0.49 * 97, feeUsd: 0 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    x.fill(T(98), "never-streamed"); // the chain filled it; the engine was never told
+    await e.stop({ close: true });
+    const st = e.state();
+    expect(x.closes).toEqual([`SOL sell ${2 * SIZE}`]);
+    expect(st.grid?.e).toBe(8);
+    expect(st.grid?.fills.map((f) => f.via ?? "stream")).toEqual(["stream", "book", "close"]);
+    // bought 0.49 at 99 and at 98, sold 0.98 at 97
+    expect(st.pnl?.totalUsd).toBeCloseTo(-0.49 * 2 - 0.49, 9);
+    expect(st.view.positionLots).toBe(0);
   });
 });
 

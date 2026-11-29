@@ -59,11 +59,12 @@ describe("orders", () => {
     expect("cancelProvide" in p.selfTradeBehavior).toBe(true);
   });
 
-  it("placeLimitTx builds one vault limit instruction", async () => {
+  it("placeLimitTx builds one vault limit instruction per order, in one transaction", async () => {
     const c = ixCtx();
-    const tx = await placeLimitTx(c, ex, market, { kind: "place", level: 3, side: "buy", priceTicks: 7065, lots: 49 });
+    const tx = await placeLimitTx(c, ex, market, [{ kind: "place", level: 3, side: "buy", priceTicks: 7065, lots: 49 }, { kind: "place", level: 5, side: "sell", priceTicks: 7085, lots: 49 }], { fast: true });
     expect(tx.label).toBe("place");
-    expect(tx.ixs).toHaveLength(1);
+    expect(tx.fast).toBe(true);
+    expect(tx.ixs).toHaveLength(2);
     expect(tx.ixs[0]!.programId.equals(PROGRAM_ID)).toBe(true);
     const decoded = (c.program.coder.instruction as BorshInstructionCoder).decode(tx.ixs[0]!.data) as { name: string; data: { params: { priceInTicks: { toString(): string } } } } | null;
     expect(decoded?.name).toBe("phoenixPlaceLimitOrder");

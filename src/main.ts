@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
 import { readBook, readMark, readPosition, readRawTx, readTop, resolveTraderId } from "./book.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { fetchPhoenixMarkets } from "./phoenix/api.js";
+import { fetchFundingSince, fetchPhoenixMarkets } from "./phoenix/api.js";
 import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
 import { createCtx } from "./ctx.js";
@@ -45,6 +45,7 @@ async function main() {
   };
   const book = (s: string) => new PublicKey(marketOf(s).marketPubkey);
   let engine: Engine;
+  let stream: FillStream | null = null;
   const symbol = () => engine.state().grid?.config.symbol ?? "";
   /** Shown in red under the page's header: a halt, a long stream outage, missed fills, a failed close. */
   const alerts = new Alerts();
@@ -62,8 +63,8 @@ async function main() {
     now: Date.now,
     market: async (s) => marketOf(s),
     mark: (s) => meter.withPurpose("startup", () => readMark(conn, ex, marketOf(s))),
-    place: async (a) => {
-      const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), a);
+    place: async (actions, opts) => {
+      const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), actions, opts);
       const out = await ctx.send(req);
       return out.kind === "confirmed" ? { ok: true, signature: out.signature, slot: out.slot } : { ok: false, error: out.kind === "failed" ? out.error : "dry run" };
     },
@@ -86,7 +87,7 @@ async function main() {
           const raw = await readRawTx(conn, sig);
           if (raw) {
             const fills = extractOurTakerFills(raw, trader.toBase58());
-            return fills.length ? { side: fills[0]!.side, lots: fills.reduce((a, f) => a + f.lots, 0), quoteUsd: fills.reduce((a, f) => a + f.quoteUsd, 0) } : null;
+            return fills.length ? { side: fills[0]!.side, lots: fills.reduce((a, f) => a + f.lots, 0), quoteUsd: fills.reduce((a, f) => a + f.quoteUsd, 0), feeUsd: fills.reduce((a, f) => a + f.feeUsd, 0) } : null;
           }
           await new Promise((r) => setTimeout(r, 1_000));
         }
@@ -114,15 +115,23 @@ async function main() {
       alerts.raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to 5 min late).`, Date.now());
       hub.changed();
     },
-    changed: () => hub.changed(),
+    // Phoenix's own funding history (its public API, not Triton): what the market's position paid or received
+    funding: (s, since) => fetchFundingSince(ctx.vault.toBase58(), s, since).catch(() => null),
+    placePerTx: config.ordersPerTx,
+    // a grid that just started running gets its stream at once, before its orders are even placed
+    changed: () => {
+      hub.changed();
+      syncStream();
+    },
   };
   engine = new Engine(deps);
 
-  let stream: FillStream | null = null;
-  /** The stream runs exactly while a grid runs with a known trader id. */
-  const syncStream = () => {
+  /** The stream runs exactly while a grid runs. */
+  function syncStream() {
     const g = engine.state().grid;
-    const want = g?.status === "running" && g.traderId !== null;
+    // from the moment a grid runs, even before its trader id is known: fills that land while Start is still
+    // placing orders wait in the engine's queue instead of being found by the first book check
+    const want = g?.status === "running";
     if (want && !stream) {
       const streamSymbol = g!.config.symbol;
       stream = startFillStream({
@@ -132,7 +141,12 @@ async function main() {
         ourTrader: trader.toBase58(),
         meter,
         onFill: (f) => void engine.onFill(f).then(syncStream).catch((e) => console.error("fill handling failed:", e)),
-        onTrades: (t) => hub.addTrades(streamSymbol, t),
+        onTrades: (t) => {
+          hub.addTrades(streamSymbol, t);
+          // every trade marks the P&L and is checked against the grid's stop prices
+          engine.onPrice(streamSymbol, t[t.length - 1]!.priceTicks);
+        },
+        onBlock: (blockhash, height) => ctx.hot.noteBlock(blockhash, height),
         onStatus: (st) => hub.setStream(st),
         onBlockTime: (slot, ms) => hub.setBlockTime(slot, ms),
         // on every connect, the first too: fills between placing the orders and the stream coming up are found at once
@@ -144,7 +158,7 @@ async function main() {
       stream = null;
       hub.setStream("off");
     }
-  };
+  }
 
   await engine.resume();
   syncStream();

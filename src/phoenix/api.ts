@@ -70,3 +70,44 @@ export function parsePhoenixMarkets(raw: unknown): PerpMarket[] {
 export async function fetchPhoenixMarkets(fetchFn: typeof fetch = fetch): Promise<PerpMarket[]> {
   return parsePhoenixMarkets(await getJson(`${PHOENIX_API}/v1/view/exchange/markets`, fetchFn));
 }
+
+const fundingPage = z.object({
+  events: z.array(z.object({ timestamp: z.string(), symbol: z.string(), fundingPayment: numish })),
+  nextCursor: z.string().nullish(),
+  hasMore: z.boolean().default(false),
+});
+const FUNDING_PAGE = 100;
+const FUNDING_MAX_PAGES = 10;
+
+/** The sum of one market's funding payments at or after `sinceMs` in a page of Phoenix's history (newest first), and whether older pages could hold more. Pure. */
+export function sumFunding(raw: unknown, symbol: string, sinceMs: number): { usd: number; more: boolean; cursor: string | null } | null {
+  const r = fundingPage.safeParse(raw);
+  if (!r.success) return null;
+  let usd = 0;
+  let reachedOlder = false;
+  for (const e of r.data.events) {
+    const t = Date.parse(e.timestamp);
+    if (!Number.isFinite(t)) continue;
+    if (t < sinceMs) reachedOlder = true;
+    else if (e.symbol === symbol) usd += e.fundingPayment;
+  }
+  return { usd, more: r.data.hasMore && !reachedOlder && !!r.data.nextCursor, cursor: r.data.nextCursor ?? null };
+}
+
+/**
+ * Funding the vault's position on `symbol` paid (−) or received (+) since `sinceMs`, from Phoenix's funding
+ * history (one event per market per hour). Reads at most 10 pages; throws when the API can't be read.
+ */
+export async function fetchFundingSince(vault: string, symbol: string, sinceMs: number, fetchFn: typeof fetch = fetch): Promise<number> {
+  let usd = 0;
+  let cursor: string | null = null;
+  for (let page = 0; page < FUNDING_MAX_PAGES; page++) {
+    const raw = await getJson(`${PHOENIX_API}/v1/trader/${vault}/funding-history?limit=${FUNDING_PAGE}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`, fetchFn, { timeoutMs: 8_000 });
+    const part = sumFunding(raw, symbol, sinceMs);
+    if (!part) throw new Error("Phoenix funding history has an unexpected shape");
+    usd += part.usd;
+    if (!part.more) break;
+    cursor = part.cursor;
+  }
+  return usd;
+}

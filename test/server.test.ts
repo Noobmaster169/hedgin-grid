@@ -49,6 +49,13 @@ describe("server", () => {
     expect(calls.start.at(-1)).toEqual({ symbol: "SOL", lower: 90, upper: 110, levels: 20, usdPerOrder: 50 });
   });
 
+  it("parseGridConfig takes optional stop prices and rejects ones that are not numbers", () => {
+    const base = { symbol: "sol", lower: 1, upper: 2, levels: 2, usdPerOrder: 1 };
+    expect(parseGridConfig(base)).toEqual({ ...base, symbol: "SOL" });
+    expect(parseGridConfig({ ...base, stopBelow: 0.5, stopAbove: null })).toEqual({ ...base, symbol: "SOL", stopBelow: 0.5 });
+    expect(parseGridConfig({ ...base, stopAbove: "3" })).toEqual({ error: "stopAbove must be a number" });
+  });
+
   it("parseGridConfig rejects non-numbers and odd symbols", () => {
     expect(parseGridConfig({ symbol: "S O L", lower: 1, upper: 2, levels: 2, usdPerOrder: 1 })).toHaveProperty("error");
     expect(parseGridConfig({ symbol: "SOL", lower: "1", upper: 2, levels: 2, usdPerOrder: 1 })).toHaveProperty("error");
