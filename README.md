@@ -88,7 +88,7 @@ example to use Riptide (`https://riptide.rpcpool.com:443`). Your Triton account 
 | `ordersPerTx` | `4` | orders placed per transaction at Start and after a book check (1–4; an order is about 300k compute units) |
 | `priorityFee` | `"high"` | priority fee level for transactions |
 | `pricing` | `{ "perMillionCalls": 10, "perGb": 0.08 }` | the rates the RPC page uses to estimate cost |
-| `dataDir` | `"./data"` | where the old `grid.json` and RPC usage files were written (read only by the one-off import to Postgres) |
+| `dataDir` | `"./data"` | where the old `grid.json` and RPC usage files were written (read only by the one-off import to Postgres, `npm run import-json`: see [docs/cutover.md](docs/cutover.md)) |
 
 The vault must already have Phoenix collateral, and its delegate needs the Phoenix permission. The bot
 checks both the delegation (it exists, has the Phoenix permission, has not expired) and the vault's Phoenix

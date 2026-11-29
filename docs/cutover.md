@@ -1,0 +1,197 @@
+# Cutover: from `grid.json` to Postgres
+
+How to move the live bot from the previous version (one grid, kept in `data/grid.json`) to the multi-grid
+version (every grid in Postgres). Do the steps in order. Each one says what to run and what to look for.
+Stop at the first thing that does not match and read [What can go wrong](#what-can-go-wrong).
+
+## What you are working with
+
+- The live bot runs from the main checkout, `/root/solana/solhedge/research/perps-grid`, on branch
+  `feat/grid-terminal`, as `node dist/main.js`. It was started with
+  `setsid nohup node dist/main.js >> data/service.log 2>&1 < /dev/null &`. Its page is on port 8788.
+  `.env` and `config.json` are in that directory and are not tracked by git.
+- It keeps its one grid in `data/grid.json` and its RPC usage in `data/rpc-usage.jsonl`.
+- The new version is on branch `feat/multi-grid`. That branch is also checked out in the worktree
+  `.worktrees/multi-grid`, so the main checkout switches to its commit detached (git does not allow
+  one branch in two worktrees).
+- Postgres 14 runs locally on port 5433. The database `perps_grid` (owner `perps_grid`, password
+  `perps_grid`) exists and is empty.
+- The new bot never reads or writes `data/grid.json`. The one-off import (`npm run import-json`) only reads
+  `data/grid.json` and `data/rpc-usage.jsonl`.
+
+Stopping the old bot with SIGTERM leaves every order on the book: its shutdown only writes the last minute
+of RPC usage. While no bot runs, fills are not countered and stop prices are not watched. The new bot's
+first book check finds those fills from the position and places the counter orders. Keep the gap short.
+
+All commands run in the main checkout:
+
+```
+cd /root/solana/solhedge/research/perps-grid
+node --version          # v22 or later, the node the bot runs with
+```
+
+## 1. Snapshot
+
+The bot's state, Phoenix's view of the vault, the grid file and the commit the old bot runs from:
+
+```
+curl -s http://127.0.0.1:8788/api/state > /tmp/perps-grid-state-before.json
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(s.trader)' /tmp/perps-grid-state-before.json
+curl -s https://perp-api.phoenix.trade/v1/view/trader/<trader printed above> > /tmp/perps-grid-phoenix-before.json
+cp data/grid.json data/grid.before-cutover.json
+git rev-parse HEAD > /tmp/perps-grid-old-commit
+git status --short       # must print nothing (.env, config.json and data/ are ignored)
+```
+
+Print the grid in one line. Run the same command on the state after the cutover (step 6) and compare:
+
+```
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const g=s.grid;console.log(g.config.symbol,g.status,"level",g.e,"trader id",g.traderId,"position",s.view.positionLots,"orders",Object.entries(g.resting).map(([k,r])=>k+":"+r.side+"@"+r.priceTicks+"x"+r.remainingLots).join(" "))' /tmp/perps-grid-state-before.json
+```
+
+Look for: status `running`, a trader id (not `null`), and the orders you expect. If the grid is not
+running, decide first whether to move it at all (a halted or stopped grid is imported as it is).
+
+## 2. Stop the old bot
+
+```
+pgrep -af "node dist/main.js"
+ls -l /proc/<pid>/cwd          # must point to /root/solana/solhedge/research/perps-grid
+kill -TERM <pid>
+sleep 6; pgrep -af "node dist/main.js"; ss -ltn | grep 8788
+```
+
+Look for: the last two commands print nothing. `tail -n 5 data/service.log` shows no error. Do not use
+`kill -9`: it would skip writing the last minute of RPC usage (nothing else is lost).
+
+## 3. Switch to the new version and build
+
+```
+git switch --detach feat/multi-grid
+git log --oneline -1           # the feat/multi-grid commit you mean to run
+npm ci
+grep -q '^DATABASE_URL=' .env || echo 'DATABASE_URL=postgres://perps_grid:perps_grid@127.0.0.1:5433/perps_grid' >> .env
+psql postgres://perps_grid:perps_grid@127.0.0.1:5433/perps_grid -c '\dt'
+npm run build
+```
+
+Look for: `psql` connects and prints `Did not find any relations.` (a `pg_wrapper` warning before it is harmless) (the database is empty; the import
+migrates it). `npm run build` ends without errors. `config.json` keeps `"port": 8788`.
+
+## 4. Import
+
+```
+npm run import-json
+```
+
+It refuses (exit 2, `import refused: …`) when anything answers on the page's port, when a bot of the new
+version holds the vault, or when the database already has a grid or RPC usage. It reads Phoenix's public
+API for the market and its mark price. A good run prints, for example:
+
+```
+read …/data/grid.json: a running SOL grid
+read …/data/rpc-usage.jsonl: 2875 lines
+imported grid 1: SOL running, 120–150 in 20 levels, empty level 9 (started at 10), trader id 4242
+  20 resting orders, grid position 0.5 SOL, 14 round trips, 61 fill records
+  grid profit $3.10, fees $0.42, funding -$0.05, floating -$0.80 at the mark below
+  margin budget ASSUMED $46.00: twice the grid's initial margin at the mark $137.42 (Phoenix's stats/latest mark price, 13742 ticks)
+    initial margin $22.63, budget left $47.83, budget liquidation prices $91.20 (down) / none (up)
+RPC usage: 2875 minutes, 38112 rows written, 0 lines skipped (unreadable)
+done. grid.json and rpc-usage.jsonl were only read; nothing in data/ changed.
+```
+
+Check against the snapshot: the level, the trader id, the number of orders and the round trips are the
+ones in `/tmp/perps-grid-state-before.json`; the grid profit and fees are what the old page showed.
+
+The old grid never had a margin budget. The import gives it twice the initial margin Phoenix reserves for
+it at the current mark, rounded up to a dollar, and prints that figure. The budget changes nothing on
+the book. It is the grid's claim on the vault's collateral: new grids can only use what the running grids
+have not claimed. The budget liquidation prices are what the grid would hit if the budget were all the
+collateral it had; the vault's real liquidation price is further away while the collateral is larger.
+After the start, `/api/state` shows the figure as `grid.config.marginBudgetUsd`.
+
+If the last line says `RPC usage import FAILED` (exit 1), the grid is imported and only the usage history
+is short. Go on with step 5.
+
+## 5. Start the new bot
+
+```
+setsid nohup node dist/main.js >> data/service.log 2>&1 < /dev/null &
+sleep 15; tail -n 40 data/service.log
+```
+
+Look for, after the start time:
+- `perps-grid on http://127.0.0.1:8788`
+- `[start] SOL #<grid id>: resumed SOL grid at level <the level of the snapshot>` (the grid id the import printed)
+- no line with `HALT` and none with `[error]`
+
+If fills happened while no bot ran, the log shows them as found by the book check, followed by their
+counter orders. That is expected.
+
+## 6. Verify
+
+```
+curl -s http://127.0.0.1:8788/api/state > /tmp/perps-grid-state-after.json
+node -e '<the one-line print from step 1>' /tmp/perps-grid-state-after.json
+curl -s https://perp-api.phoenix.trade/v1/view/trader/<trader> > /tmp/perps-grid-phoenix-after.json
+node -e 'for (const f of process.argv.slice(1)) console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(f,"utf8")),null,1))' /tmp/perps-grid-phoenix-before.json > /tmp/a.txt
+node -e 'for (const f of process.argv.slice(1)) console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(f,"utf8")),null,1))' /tmp/perps-grid-phoenix-after.json > /tmp/b.txt
+diff /tmp/a.txt /tmp/b.txt
+```
+
+Look for:
+- the grid's line is the same as before: status `running`, the same level, trader id, orders and position.
+  If fills happened during the gap, the level and position moved by those fills and the orders moved with
+  them (each filled order replaced by its counter one level away).
+- in Phoenix's view, the market's position size and the vault's open orders are the same as before. Values
+  that follow the price (P&L, funding, collateral, portfolio value) differ, and that is fine.
+- the page at `http://127.0.0.1:8788` shows the grid running with the same P&L as before, and the RPC page
+  shows the old usage history.
+
+Keep `data/grid.json`, `data/grid.before-cutover.json` and `data/rpc-usage.jsonl`. They are the way back.
+
+## 7. Going back
+
+The old version's `data/grid.json` is untouched, so rolling back is starting the old version again:
+
+```
+pgrep -af "node dist/main.js"; kill -TERM <pid>      # stop the new bot; its orders stay on the book
+sleep 6; pgrep -af "node dist/main.js"               # must print nothing
+git switch feat/grid-terminal                        # the commit in /tmp/perps-grid-old-commit
+npm ci && npm run build
+setsid nohup node dist/main.js >> data/service.log 2>&1 < /dev/null &
+```
+
+Two things to know before you do it:
+- Fills that happened while the new bot ran are not in `grid.json`. The old bot's first book check treats
+  them as fills it missed: the orders come out right (it works from the position), the fill history is
+  coarser, and its P&L does not include them in detail.
+- A grid started on the new bot does not exist for the old one. Its orders would stay on the book with no
+  bot managing them. Stop every grid you started on the new bot (on its page) before rolling back, or roll
+  back only while the imported grid is the only one.
+
+`DATABASE_URL` in `.env` does no harm to the old version: it does not read it.
+
+## What can go wrong
+
+| What you see | What it means | What to do |
+|---|---|---|
+| import: `something answers on http://127.0.0.1:8788/api/state` | a bot is still running | step 2: stop it, then import |
+| import: `another perps-grid process is trading vault …` | a bot of the new version is running | stop it. If it was started before the import, check `/api/state` before importing (a grid it started blocks the import) |
+| import: `the account already has 1 grid in the database` | the import has run already, or the new bot started a grid | do not import again. Start the bot (step 5) |
+| import: `the database already holds RPC usage` | the import ran, or the new bot ran, before | as above |
+| import: `… was caught while it was starting (running, no trader id)` | the old bot was stopped in the middle of a Start | roll back (step 7), let the old bot finish the Start or stop the grid there, then start again from step 1 |
+| import: `margin rules unknown`, `Phoenix does not list the market`, `no mark price` | Phoenix's API did not give what the import needs | try again in a minute. Nothing was written |
+| import: `tick size or lot size changed since the grid started` | Phoenix changed the market's ticks or lots | the grid's levels no longer mean the same prices: do not import. Roll back and stop the grid on the old bot |
+| import: `Invalid config: databaseUrl: missing` / `cannot reach the database` | `.env` has no `DATABASE_URL`, or Postgres is down | step 3. Check `psql` connects |
+| bot exits at startup: `another perps-grid process is trading vault …` (exit 2) | a second process holds the vault's lock | `pgrep -af "node dist/main.js"`: leave one running |
+| bot exits at startup: `cannot reach the database (DATABASE_URL): …` (exit 2) | Postgres is down or the URL is wrong | fix the URL or start Postgres, start again. The orders wait on the book |
+| bot exits at startup: `Cannot trade vault …: …` (exit 2) | the delegation expired, lost the Phoenix permission, or the vault has no Phoenix trader | renew the delegation, start again. Rolling back does not help: the old bot checks the same |
+| `HALT: position … is not a whole number of grid orders` or `… is beyond the grid's range` | the position does not match the grid: a trade outside the grid, a liquidation, or a `grid.json` older than the chain | the grid has cancelled its orders and left the position. Fix forward on the page: **Details and clear**, then keep or close the position |
+| `HALT: none of our orders are on the book (wrong trader id?)` | the book check found none of the grid's orders | compare the trader id with the snapshot and Phoenix's view. The orders are cancelled; clear the grid on the page |
+| `HALT: unexpected … order at $… on the book` | an order on the market the grid did not place | someone else placed it (`delta-neutral` on the same vault?). Clear the grid on the page |
+
+Roll back when the new bot cannot run at all for a reason you cannot fix in a few minutes (a crash at
+startup, a bug), and the grid is not halted. Fix forward for configuration and database problems, and
+after a halt: a halt has already cancelled the orders on the chain, so the old bot would find the same
+mismatch.
