@@ -1,9 +1,9 @@
 // Grid setup estimates, CEX-style: the user commits an investment (margin) at a leverage. Pure.
 // The grid, its order size and every margin and liquidation figure come from the bot's own buildGrid and
 // gridMargin (the numbers Start enforces); only the fee-per-trip figures are worked out here.
-import { buildGrid, usdPerTick } from "../../../src/grid.js";
+import { buildGrid, notionalUsd, usdPerTick } from "../../../src/grid.js";
 import { gridMargin } from "../../../src/margin.js";
-import { usd } from "./format";
+import { usd } from "./format.js";
 
 export interface Estimate {
   /** Investment × leverage ÷ grids: the notional of each order. */
@@ -30,6 +30,9 @@ export interface Estimate {
   /** Worst case each side, in base units: every buy filled (long), every sell filled (short). */
   maxLongBase: number;
   maxShortBase: number;
+  /** Their value at the price (USD). */
+  maxLongUsd: number;
+  maxShortUsd: number;
   /** Largest one-side notional ÷ investment. */
   leverageUsed: number;
 }
@@ -62,7 +65,8 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
   const market = { tickSize, baseLotsDecimals: d, makerFee: f, maxLeverage, maintenanceFraction };
   const g = buildGrid({ symbol: "", lower: L, upper: U, levels: N, usdPerOrder, marginBudgetUsd: C }, market, P, 0);
   if ("error" in g) return { error: /below one base lot/.test(g.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : g.error };
-  const m = gridMargin(g, Math.round(P / usdPerTick(market)), C);
+  const markTicks = Math.round(P / usdPerTick(market));
+  const m = gridMargin(g, markTicks, C);
   // the bot refuses these at Start (its budget check): refuse them here too, with the same number
   if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${lev}x leverage on a ${maxLeverage}x market. Lower the leverage.` };
   const base = (lots: number) => lots / 10 ** d;
@@ -87,6 +91,8 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
     requiredMarginUsd: m.requiredMarginUsd,
     maxLongBase: base(m.longLots),
     maxShortBase: base(m.shortLots),
+    maxLongUsd: notionalUsd(market, markTicks, m.longLots),
+    maxShortUsd: notionalUsd(market, markTicks, m.shortLots),
     leverageUsed: m.leverage,
   };
 }

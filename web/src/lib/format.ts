@@ -63,3 +63,5 @@ export function age(t: N, now = Date.now()): string {
 }
 export const ago = (t: N, now = Date.now()): string => (ok(t) ? `${Math.max(0, Math.round((now - t) / 1000))} s ago` : DASH);
 export const short = (s: string | null | undefined): string => (typeof s === "string" && s.length > 10 ? `${s.slice(0, 4)}…${s.slice(-4)}` : (s ?? DASH));
+/** A date and time to the minute: "30 Nov 14:05". */
+export const when = (t: N): string => (ok(t) ? new Date(t).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false }).replace(",", "") : DASH);

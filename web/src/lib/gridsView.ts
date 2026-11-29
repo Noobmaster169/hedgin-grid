@@ -1,6 +1,6 @@
 // What the page shows of the bot's grids, read from the state push (pure). No margin or P&L is worked out here:
 // every figure is the bot's own (src/margin.ts, src/grid.ts); this only picks, orders and adds them up.
-import type { BotState, LiveGrid } from "./api";
+import type { BotState, LiveGrid } from "./api.js";
 
 /** The live or halted grid of a market (one per market), never a stopped one. */
 export function gridFor(state: BotState | null, symbol: string): LiveGrid | null {

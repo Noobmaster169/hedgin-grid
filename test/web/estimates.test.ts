@@ -67,6 +67,9 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     expect(est.maxLongBase).toBe(m.longLots / 100);
     expect(est.maxShortBase).toBe(m.shortLots / 100);
     expect(est.leverageUsed).toBeCloseTo(m.leverage, 9);
+    // the max position's value is at the mark: 4.06 SOL × 70.65, 2.9 SOL × 70.65
+    expect(est.maxLongUsd).toBeCloseTo(4.06 * 70.65, 9);
+    expect(est.maxShortUsd).toBeCloseTo(2.9 * 70.65, 9);
     // and the size is buildGrid's: 0.58 SOL = floor(41.67 / 70.65 in 0.01 lots); 7 buys of 0.58 is the worst side
     expect(g.sizeLots).toBe(58);
     expect(est.maxLongBase).toBeCloseTo(7 * 0.58, 9);
