@@ -1005,6 +1005,7 @@ describe("Engine", () => {
     deps.now = () => now;
     const e = new Engine(deps);
     await e.start({ ...CFG, stopBelow: 88 });
+    await e.onFill(x.fill(T(99), "s1:0"));
     const save = deps.save;
     deps.save = async () => {
       throw new Error("database down");
@@ -1015,17 +1016,51 @@ describe("Engine", () => {
     expect(e.state().grid?.status).toBe("running");
     deps.save = save;
     const reads = x.bookMinSlots.length;
+    const positionReads = x.positionMinSlots.length;
     const placed = x.placed.length;
-    now += 1_000;
-    await e.check();
+    for (let i = 0; i < 29; i++) {
+      now += 1_000;
+      await e.check();
+    }
     expect(x.bookMinSlots).toHaveLength(reads);
+    expect(x.positionMinSlots).toHaveLength(positionReads);
     expect(x.placed).toHaveLength(placed);
     expect(e.state().grid?.status).toBe("running");
-    // once the stop is tried again and stored, it completes
-    now += 30_000;
-    e.onPrice("SOL", T(87));
+    // the stream is down: no further trade. Once the wait is over, a check alone makes the owed stop
+    now += 1_000;
     await e.check();
     expect(e.state().grid?.status).toBe("stopped");
+    expect(e.state().grid?.stoppedBy).toBe("stop-below");
+    expect(x.saved?.status).toBe("stopped");
+    expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+    expect(x.position).toBe(0);
+    expect(x.placed).toHaveLength(placed);
+    expect(x.alerts.at(-1)).toMatch(/stop-triggered: Stop price reached: SOL\. The grid was stopped/);
+  });
+
+  it("a user's Stop settles a stop that is owed", async () => {
+    const { x, deps } = fakeExchange();
+    let now = 1_000_000;
+    deps.now = () => now;
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    e.onPrice("SOL", T(87));
+    await e.check();
+    deps.save = save;
+    await e.stop();
+    expect(e.state().grid?.status).toBe("stopped");
+    expect(e.state().grid?.stoppedBy).toBe("user");
+    // a new grid runs normally: its checks read the book
+    expect(await e.start(CFG)).toEqual({ ok: true });
+    const reads = x.bookMinSlots.length;
+    now += 60_000;
+    await e.check();
+    expect(x.bookMinSlots.length).toBeGreaterThan(reads);
+    expect(x.closes).toEqual([]);
   });
 
   it("a report that throws after a committed save is logged and does not undo the save", async () => {

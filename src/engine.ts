@@ -99,6 +99,11 @@ export class Engine {
   private stopping = false;
   /** A stop-price attempt failed: no new one starts before this time (ms). */
   private stopRetryAt = 0;
+  /**
+   * A stop price was reached and its stop failed: owed until a stop succeeds or a new grid starts. Once
+   * `stopRetryAt` passed, a book check tries it again instead of reconciling (the stream may be down).
+   */
+  private stopOwed: "stop-below" | "stop-above" | null = null;
   /** What a book check found, reported (alert, log line) only once the check's save is committed. */
   private unreported: (() => void)[] = [];
 
@@ -305,6 +310,7 @@ export class Engine {
       this.lastTicks = null;
       this.stopping = false;
       this.stopRetryAt = 0;
+      this.stopOwed = null;
       this.checkedSlot = 0;
       this.lastLookAt = this.deps.now();
       try {
@@ -379,6 +385,9 @@ export class Engine {
       this.grid = live;
       throw e;
     }
+    // a stored stop, the user's or a stop price's, settles a stop that was owed
+    this.stopOwed = null;
+    this.stopRetryAt = 0;
     if (!opts.close) {
       this.log("stop", "stopped: all orders cancelled, position left as it is");
       return { ok: true as const };
@@ -401,32 +410,48 @@ export class Engine {
     // a failed attempt (the store down, the chain unreachable) is not repeated on every trade
     if (!by || this.deps.now() < this.stopRetryAt) return;
     this.stopping = true;
-    void this.run(async () => {
-      try {
-        if (this.grid !== null && this.grid.status === "running") {
-          const at = this.price(priceTicks);
-          this.log("stop", `STOP PRICE reached: ${symbol} traded at ${at}, ${by === "stop-below" ? "at or below" : "at or above"} the stop. Stopping the grid and closing its position.`);
-          const r = await this.stopNow({ close: true }, by);
-          this.stopRetryAt = 0;
-          let c = r.closed;
-          // a fast market is when a stop fires and when a capped close misses: try again from a fresh book.
-          // Never after "may still land": that one may yet close the position by itself
-          for (let i = 0; i < STOP_CLOSE_RETRIES && c && "error" in c && !c.mayLand; i++) {
-            await this.deps.sleep(RECHECK_MS);
-            this.log("close", `close after the stop price failed; trying again (${i + 2} of ${STOP_CLOSE_RETRIES + 1})`);
-            c = await this.close(symbol, g.basePositionLots);
-          }
-          const outcome = !c ? "" : "error" in c ? ` The close FAILED (${c.error}): the position is still open.` : "nothing" in c ? " There was no position to close." : ` Closed ${this.lotsText(c.lots)} at market.`;
-          this.deps.alert?.("stop-triggered", `Stop price reached: ${symbol} traded at ${at}. The grid was stopped and its orders cancelled.${outcome}`);
+    void this.run(() => this.stopAtPrice(by, priceTicks));
+  }
+
+  /**
+   * Stops the grid because a stop price was reached and closes its position (with retries), on the queue's
+   * turn. `priceTicks`: the trade that reached it; null when a book check retries a stop that is owed.
+   * A failure makes the stop owed and waits 30 s before the next attempt. Never rejects.
+   */
+  private async stopAtPrice(by: "stop-below" | "stop-above", priceTicks: number | null): Promise<void> {
+    this.stopping = true;
+    const g = this.grid;
+    const symbol = g?.config.symbol ?? "";
+    try {
+      if (g !== null && g.status === "running") {
+        const side = by === "stop-below" ? "at or below" : "at or above";
+        const at = priceTicks === null ? null : this.price(priceTicks);
+        this.log(
+          "stop",
+          at !== null
+            ? `STOP PRICE reached: ${symbol} traded at ${at}, ${side} the stop. Stopping the grid and closing its position.`
+            : `STOP PRICE reached earlier (${side} the stop) and the stop is still owed: stopping the grid and closing its position.`,
+        );
+        const r = await this.stopNow({ close: true }, by);
+        let c = r.closed;
+        // a fast market is when a stop fires and when a capped close misses: try again from a fresh book.
+        // Never after "may still land": that one may yet close the position by itself
+        for (let i = 0; i < STOP_CLOSE_RETRIES && c && "error" in c && !c.mayLand; i++) {
+          await this.deps.sleep(RECHECK_MS);
+          this.log("close", `close after the stop price failed; trying again (${i + 2} of ${STOP_CLOSE_RETRIES + 1})`);
+          c = await this.close(symbol, g.basePositionLots);
         }
-      } catch (e) {
-        this.stopRetryAt = this.deps.now() + STOP_RETRY_MS;
-        this.log("error", `stop at the stop price failed: ${msg(e)}. The grid may still be running: press Stop (tried again on the next trade beyond the stop after ${STOP_RETRY_MS / 1000} s).`);
-        this.deps.alert?.("stop-triggered", `Stop price reached on ${symbol}, but stopping failed: ${msg(e)}. Press Stop.`);
-      } finally {
-        this.stopping = false;
+        const outcome = !c ? "" : "error" in c ? ` The close FAILED (${c.error}): the position is still open.` : "nothing" in c ? " There was no position to close." : ` Closed ${this.lotsText(c.lots)} at market.`;
+        this.deps.alert?.("stop-triggered", `Stop price reached: ${symbol}${at !== null ? ` traded at ${at}` : ""}. The grid was stopped and its orders cancelled.${outcome}`);
       }
-    });
+    } catch (e) {
+      this.stopRetryAt = this.deps.now() + STOP_RETRY_MS;
+      this.stopOwed = by;
+      this.log("error", `stop at the stop price failed: ${msg(e)}. The grid may still be running: press Stop (tried again after ${STOP_RETRY_MS / 1000} s, on the next book check or trade beyond the stop).`);
+      this.deps.alert?.("stop-triggered", `Stop price reached on ${symbol}, but stopping failed: ${msg(e)}. Press Stop.`);
+    } finally {
+      this.stopping = false;
+    }
   }
 
   /** Flattens the whole position on `symbol` (the CEX Positions-tab close). Refused while a grid runs there. */
@@ -548,8 +573,12 @@ export class Engine {
       const g = this.grid;
       if (!g || g.status !== "running" || g.traderId === null) return;
       // a stop-price attempt failed: its orders are off the book although the grid still runs in memory. A
-      // check would halt on the empty book or place orders beyond the stop; the stop is tried again instead
-      if (this.stopRetryAt !== 0) return;
+      // check would halt on the empty book or place orders beyond the stop. It reads nothing until the wait
+      // is over, then tries the stop again itself: with the stream down no trade would
+      if (this.stopOwed) {
+        if (this.deps.now() >= this.stopRetryAt && !this.stopping) await this.stopAtPrice(this.stopOwed, null);
+        return;
+      }
       await this.settle();
       let { r, slot } = await this.readAndReconcile(g);
       if (r.actions.some((a) => a.kind === "halt")) {
