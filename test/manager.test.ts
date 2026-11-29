@@ -3,7 +3,7 @@ import type { GridConfig, PlaceAction } from "../src/grid.js";
 import type { GridManager } from "../src/manager.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
 import type { OrderTxRow, StoredGrid } from "../src/store/store.js";
-import { allocatedUsd } from "../src/margin.js";
+import { gridMargin } from "../src/margin.js";
 import { CFG, T } from "./fakeExchange.js";
 import { buildGrid, gridPnl, type GridState } from "../src/grid.js";
 import { Alerts } from "../src/alerts.js";
@@ -110,7 +110,7 @@ describe("GridManager", () => {
     mgr.close();
   });
 
-  it("a halt on SOL leaves BTC running, its feed and its stream filter in place", async () => {
+  it("a halt on SOL leaves BTC running, its feed and its stream filter in place; SOL's market stays followed for its price only", async () => {
     const { chain, stream, timers, mgr } = await setup();
     await mgr.start(cfg("SOL"));
     await mgr.start(cfg("BTC"));
@@ -119,8 +119,8 @@ describe("GridManager", () => {
     await flush();
     expect(grid(mgr, "SOL")!.state.status).toBe("halted");
     expect(grid(mgr, "BTC")!.state.status).toBe("running");
-    expect(stream.sets.at(-1)).toEqual(["BTC"]);
-    // BTC's periodic check and nothing of SOL's
+    // SOL's market stays on the stream for its price, with no feed: BTC's periodic check and nothing of SOL's
+    expect(stream.sets.at(-1)).toEqual(["BTC", "SOL"]);
     expect(timers.live().filter((t) => t.ms !== 2_000).map((t) => t.ms)).toEqual([150_000]);
     chain.markets.BTC!.placed = [];
     mgr.routeFill("BTC", chain.fill("BTC", T(99), "b1:0"));
@@ -265,7 +265,7 @@ describe("GridManager", () => {
     await mgr.start(cfg("SOL", { marginBudgetUsd: 1000 }));
     expect(mgr.allocated()).toBe(1000);
     const r = await mgr.start(cfg("BTC", { marginBudgetUsd: 1000 }));
-    expect(r).toEqual({ error: expect.stringMatching(/^the budget \$1000\.00 is more than the vault has free: .* \$1000\.00 is set aside for the running grids, \$500\.00 is free/) });
+    expect(r).toEqual({ error: expect.stringMatching(/^the budget \$1000\.00 is more than the vault has free: .* \$1000\.00 is set aside for your grids, \$500\.00 is free/) });
     expect(chain.markets.BTC!.placed).toEqual([]);
     expect(await mgr.start(cfg("BTC", { marginBudgetUsd: 400 }))).toEqual({ ok: true, id: expect.any(Number) });
     expect(mgr.allocated()).toBe(1400);
@@ -721,7 +721,9 @@ describe("transactions left open at startup", () => {
     expect(views.map((g) => g.note)).toEqual(["resume-failed", undefined]);
     expect(second.stream.current.map((m) => m.symbol)).toEqual(["BTC"]);
     expect(await second.mgr.start(cfg("SOL"))).toEqual({ error: "a grid is already running on SOL; stop it first" });
-    expect(second.mgr.allocated()).toBeCloseTo(2 * allocatedUsd(views[1]!.state), 6);
+    // the failed one at its own empty level's price, BTC at its mark: both still hold their whole budget
+    const sol0 = views[0]!.state;
+    expect(second.mgr.allocated()).toBeCloseTo(gridMargin(sol0, sol0.levelTicks[sol0.e]!, 1000).budgetLeftUsd + gridMargin(views[1]!.state, views[1]!.markTicks!, 1000).budgetLeftUsd, 6);
     expect(chain.markets.SOL!.logs.join("\n")).toMatch(/could not be loaded/);
     second.mgr.close();
   });
@@ -934,6 +936,189 @@ describe("the account watch", () => {
     expect(mgr.guardAlerts()).toEqual([]);
     expect(mgr.accountTotals().margin.freeUsd).toBeCloseTo(free0, 6);
     mgr.close();
+  });
+
+  /** A fake chain whose book reads wait on the gates pushed to `holds[symbol]`, one gate per read. */
+  const gated = () => {
+    const chain = fakeChain();
+    const holds: Record<string, Promise<void>[]> = { SOL: [], BTC: [] };
+    const engineDeps = (symbol: string, id: () => number | null, market: () => PerpMarket) => {
+      const d = chain.deps(symbol, market, id);
+      return {
+        ...d,
+        readBook: async (sym: string, t: number, minSlot: number) => {
+          const gate = holds[symbol]!.shift();
+          if (gate) await gate;
+          return d.readBook(sym, t, minSlot);
+        },
+      };
+    };
+    const gate = (symbol: string) => {
+      let open: () => void = () => undefined;
+      holds[symbol]!.push(new Promise<void>((r) => (open = r)));
+      return () => open();
+    };
+    return { chain, engineDeps, gate };
+  };
+  /** A guard that counts its runs and keeps every finding's kind. */
+  const counted = () => {
+    const c = { runs: 0, kinds: [] as string[] };
+    const fn: typeof guard = (a, g) => {
+      c.runs++;
+      const f = guard(a, g);
+      c.kinds.push(...f.map((x) => x.kind));
+      return f;
+    };
+    return { c, fn };
+  };
+
+  it("two grids' checks on one shared read: while BTC's is still applying fills the read already holds, SOL's ending runs no guard; one run follows the last", async () => {
+    const { chain, engineDeps, gate } = gated();
+    const { c, fn } = counted();
+    const { mgr } = await setup({ chain, extra: { engineDeps, guard: fn } });
+    await mgr.start(cfg("SOL"));
+    await mgr.start(cfg("BTC"));
+    chain.collateral = 2001; // $1 free
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.accountTotals().margin.freeUsd).toBeCloseTo(1, 6);
+    // BTC's price is stale at 85 and ten of its buys fill unreported: a read alone would make free $45.55 short
+    mgr.routeTrades("BTC", [{ signature: "stale", slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(85), ours: false }]);
+    await flush();
+    for (const p of [99, 98, 97, 96, 95, 94, 93, 92, 91, 90]) chain.fill("BTC", T(p), `m${p}:0`);
+    const release = gate("BTC");
+    c.runs = 0;
+    c.kinds = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    // SOL's check read the account (BTC's fills in it) and ended; BTC's waits on its book read
+    expect(chain.markets.SOL!.bookReads).toBeGreaterThan(0);
+    expect(grid(mgr, "BTC")!.state.e).toBe(10);
+    expect(c.runs).toBe(0);
+    release();
+    await flush();
+    expect(grid(mgr, "BTC")!.state.e).toBe(0);
+    expect(c.runs).toBe(1);
+    expect(c.kinds).not.toContain("over-allocated");
+    expect(mgr.accountTotals().margin.freeUsd).toBeCloseTo(1, 6);
+    mgr.close();
+  });
+
+  it("two overlapping checks of one grid: the first to end does not release the guard; the second's end runs it once", async () => {
+    const { chain, engineDeps, gate } = gated();
+    const { c, fn } = counted();
+    const { mgr } = await setup({ chain, extra: { engineDeps, guard: fn } });
+    await mgr.start(cfg("SOL"));
+    const first = gate("SOL");
+    const second = gate("SOL");
+    c.runs = 0;
+    chain.now += 2_000;
+    mgr.connected();
+    mgr.connected(); // queued behind the first in the engine
+    await flush();
+    expect(c.runs).toBe(0);
+    first();
+    await flush();
+    expect(chain.markets.SOL!.bookReads).toBe(1);
+    expect(c.runs).toBe(0); // the second is still in flight
+    second();
+    await flush();
+    expect(chain.markets.SOL!.bookReads).toBe(2);
+    expect(c.runs).toBe(1);
+    mgr.close();
+  });
+
+  it("a check that never settles stops holding the guard back after 60 s, logged once", async () => {
+    const { chain, engineDeps, gate } = gated();
+    const { c, fn } = counted();
+    const clk = clock();
+    const { mgr, printed } = await setup({ chain, extra: { engineDeps, guard: fn, now: clk.now } });
+    await mgr.start(cfg("SOL"));
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "f1:0")); // 0.49 SOL long: its P&L moves with the price
+    await flush();
+    mgr.connected();
+    await flush();
+    gate("SOL"); // never opened
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    const trade = (usd: number) => mgr.routeTrades("SOL", [{ signature: `t${usd}`, slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(usd), ours: false }]);
+    c.runs = 0;
+    trade(70); // $14.70 moved, more than 1% of the budget: held back
+    expect(c.runs).toBe(0);
+    clk.t += 61_000;
+    trade(40);
+    expect(c.runs).toBe(1);
+    trade(10);
+    expect(c.runs).toBe(2);
+    expect(printed.filter((l) => l.includes("a book check has been in flight for over 60 s"))).toHaveLength(1);
+    mgr.close();
+  });
+
+  it("a halted grid follows its market's price: equity, budget left and grid-over-budget move with a trade after the halt; its market stays on the stream until it is stopped; a fill to it places nothing", async () => {
+    const { chain, mgr, stream } = await setup();
+    const sol = (await mgr.start(cfg("SOL", { marginBudgetUsd: 100 }))) as { id: number };
+    let n = 0;
+    for (const p of [99, 98, 97, 96, 95, 94, 93, 92, 91, 90]) mgr.routeFill("SOL", chain.fill("SOL", T(p), `h${++n}:0`));
+    await flush();
+    chain.markets.SOL!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(grid(mgr, "SOL")!.state.status).toBe("halted");
+    expect(stream.current.map((m) => m.symbol)).toEqual(["SOL"]);
+    // the market trades at 70 after the halt
+    chain.markets.SOL!.price = T(70);
+    mgr.routeTrades("SOL", [{ signature: "after", slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(70), ours: false }]);
+    const v = grid(mgr, "SOL")!;
+    expect(v.markTicks).toBe(T(70));
+    expect(mgr.accountTotals().margin.equityUsd).toBeCloseTo(chain.equity(), 6);
+    expect(v.margin!.budgetLeftUsd).toBeCloseTo(100 - 4.9 * 94.5 + 4.9 * 70, 6); // −20.05
+    expect(mgr.guardAlerts().map((a) => a.id)).toContain(`grid-over-budget:${sol.id}`);
+    // a fill routed to the halted grid is not applied and places nothing
+    chain.markets.SOL!.placed = [];
+    mgr.routeFill("SOL", { seq: "late:0", side: "buy", priceTicks: T(89), lots: 49, slot: chain.slot() + 1, positionAfterLots: 539 });
+    await flush();
+    expect(chain.markets.SOL!.placed).toEqual([]);
+    expect(grid(mgr, "SOL")!.state.e).toBe(0);
+    await mgr.stop(sol.id, {});
+    await flush();
+    expect(stream.current).toEqual([]);
+    mgr.close();
+  });
+
+  it("free is the same with a price, halted, and after a restart before any trade (the reviewer's probe)", async () => {
+    const { chain, mgr, store } = await setup();
+    await mgr.start(cfg("SOL")); // $1,000 of $3,000
+    let n = 0;
+    for (const p of [99, 98, 97, 96, 95, 94, 93, 92, 91, 90, 91, 92]) {
+      mgr.routeFill("SOL", chain.fill("SOL", T(p), `r${++n}:0`));
+      await flush(); // its counter order rests before the next fill
+    }
+    // Phoenix realised the two sells at the average cost of 94.5
+    expect(chain.collateral).toBeCloseTo(3000 + 0.49 * (91 - 94.5) + 0.49 * (92 - 94.5), 6);
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    const free = mgr.accountTotals().margin.freeUsd;
+    expect(free).toBeCloseTo(2000, 6);
+    chain.markets.SOL!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(grid(mgr, "SOL")!.state.status).toBe("halted");
+    expect(mgr.accountTotals().margin.freeUsd).toBeCloseTo(free, 6);
+    mgr.close();
+    const second = await setup({ chain, store });
+    await second.mgr.resumeAll();
+    chain.now += 2_000;
+    await second.account.read(0);
+    expect(grid(second.mgr, "SOL")!.markTicks).toBeNull();
+    expect(second.mgr.accountTotals()).toMatchObject({ read: true });
+    expect(second.mgr.accountTotals().margin.freeUsd).toBeCloseTo(free, 6);
+    second.mgr.close();
   });
 
   it("the guard alerts and stops nothing", async () => {

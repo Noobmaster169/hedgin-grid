@@ -1,23 +1,24 @@
 import type { Alert, Alerts } from "./alerts.js";
 import { type CloseResult, Engine, type EngineDeps } from "./engine.js";
 import type { TxStatus } from "./chain/send.js";
-import { MarketFeed } from "./feed.js";
+import type { MarketFeed } from "./feed.js";
 import type { GridConfig, GridState } from "./grid.js";
-import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, STILL_STARTING, gridDeps, gridView, msg, starting, stateOf } from "./managed.js";
+import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, haltedPriced, STILL_STARTING, gridDeps, gridView, msg, starting, stateOf } from "./managed.js";
 import { type Found, type RepairHost, clearOrphan, closeExtras, settleOpenTxs } from "./repair.js";
 import { type ResumeHost, closeFailed, resumeLate, resumed, retryResume } from "./resume.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import type { StoredGrid } from "./store/store.js";
 import type { AccountMargin } from "./margin.js";
 import type { MarketTrade, StreamFill, StreamStatus } from "./stream.js";
-import { type AccountWatch, accountWatch, watchedEngine } from "./watch.js";
+import type { AccountWatch } from "./watch.js";
+import { accountWatch, feedFor, haltedTrades } from "./watched.js";
 
 export type { ChainDeps, GridNote, GridView } from "./managed.js";
 
 /**
  * Every grid of the account, one per market. Owns their engines (one per grid, for its whole life) and
  * their market feeds (one per starting or running grid), and keeps the fill stream on exactly the markets
- * those follow. Starts run one at a time. A grid's trouble stays its own: what one grid's engine, feed or
+ * those follow and the halted grids' (for their price only). Starts run one at a time. A grid's trouble stays its own: what one grid's engine, feed or
  * deps throw is logged against that grid and reaches no other.
  */
 export class GridManager {
@@ -106,7 +107,8 @@ export class GridManager {
 
   /**
    * Brings feeds and the stream in line with the grids' statuses: a starting or running grid with a row has
-   * a feed and its market on the stream; any other has neither. A stopped grid is dropped once its engine is
+   * a feed and its market on the stream; a halted one only its market on the stream (for its price); any other
+   * has neither. A stopped grid is dropped once its engine is
    * idle. Never throws.
    */
   private sync() {
@@ -128,18 +130,10 @@ export class GridManager {
       const added = want.filter((g) => !g.feed);
       const before = want.length - added.length;
       added.forEach((g, j) => {
-        g.feed = new MarketFeed({
-          symbol: g.symbol,
-          engine: watchedEngine(this.watch, g),
-          checkEveryMs: this.o.bookCheckMs,
-          offsetMs: Math.round(((before + j) * this.o.bookCheckMs) / want.length),
-          soonMs: this.o.soonMs,
-          setTimer: this.o.setTimer,
-          onTrades: (t) => this.o.hub.addTrades(g.symbol, t),
-          log: (m) => this.event(g, "error", m),
-        });
+        g.feed = feedFor(this.watch, this.o, g, Math.round(((before + j) * this.o.bookCheckMs) / want.length), (m) => this.event(g, "error", m));
       });
-      const subs = want.flatMap((g) => (g.market ? [{ symbol: g.symbol, orderbook: g.market.marketPubkey }] : []));
+      // a halted grid keeps its market on the stream (no feed, no checks): its trades keep its price current
+      const subs = [...want, ...this.grids.filter(haltedPriced)].flatMap((g) => (g.market ? [{ symbol: g.symbol, orderbook: g.market.marketPubkey }] : []));
       const key = JSON.stringify(subs);
       if (key !== this.streamKey) {
         this.streamKey = key;
@@ -205,6 +199,7 @@ export class GridManager {
       sync: () => this.sync(),
       remove: (g) => void (this.grids = this.grids.filter((x) => x !== g)),
       changed: () => this.o.hub.changed(),
+      during: (g, p) => this.watch.during(g, p),
     };
   }
 
@@ -319,8 +314,12 @@ export class GridManager {
     this.feedOf(symbol)?.onFill(f);
   }
 
+  /** Trades go to the market's feed, or to its halted grid's price (and the page), which nothing else of a trade reaches. */
   routeTrades(symbol: string, t: MarketTrade[]): void {
-    this.feedOf(symbol)?.onTrades(t);
+    const feed = this.feedOf(symbol);
+    if (feed) return feed.onTrades(t);
+    const g = this.grids.find((x) => x.symbol === symbol && haltedPriced(x));
+    if (g) haltedTrades(this.watch, g, t, (m) => this.event(g, "error", m), () => this.o.hub.addTrades(symbol, t));
   }
 
   /** A transaction touched several followed orderbooks: none of its fills were applied; each market's check finds them. */

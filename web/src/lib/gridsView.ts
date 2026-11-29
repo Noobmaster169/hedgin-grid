@@ -40,7 +40,7 @@ export function accountTotals(state: BotState): { totalPnlUsd: number | null; bu
 }
 
 /**
- * The setup form's Available: the account's equity no running grid's budget holds, and whether Create may be blocked on it. The figure is
+ * The setup form's Available: the account's equity no grid's budget holds (a halted grid's included), and whether Create may be blocked on it. The figure is
  * fresh while its read is under two book-check intervals old: then an investment above it blocks Create. Older
  * (or none yet) it is shown with its age and blocks nothing: the bot reads the vault again at Start and checks.
  */

@@ -70,6 +70,11 @@ export const FOLLOWED: readonly (GridState["status"] | undefined)[] = ["starting
 const EMPTY_VIEW: EngineView = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
 export const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** A halted grid this process holds the state of: its market stays on the stream so it follows the price. */
+export function haltedPriced(g: Grid): boolean {
+  return g.id !== null && !g.waiting && !g.failed && !g.ending && g.engine.current()?.status === "halted";
+}
+
 export const STILL_STARTING = "the grid is still starting up; try again in a moment";
 
 /** Its resume is waiting or in flight, its Close position as a failed resume is, or (a Start's grid) its engine holds no state yet. */

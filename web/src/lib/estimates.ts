@@ -98,8 +98,8 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
 }
 
 /**
- * Whether the vault has the investment free: Available is the account's equity that no running grid's budget holds
- * (the bot's `account.freeUsd`). Null = fine, no investment typed yet, or the vault not read yet (Start checks it then).
+ * Whether the vault has the investment free: Available is the account's equity that no grid's budget holds, a
+ * halted grid's included (the bot's `account.freeUsd`); a budget fits it to the cent (`fitsFree`, as Start checks). Null = fine, no investment typed yet, or the vault not read yet (Start checks it then).
  */
 export function fundsProblem(investment: number, account: { equityUsd: number | null; allocatedUsd: number; freeUsd: number | null }): string | null {
   if (!Number.isFinite(investment)) return null;
@@ -107,7 +107,7 @@ export function fundsProblem(investment: number, account: { equityUsd: number | 
   if (account.freeUsd === null || account.equityUsd === null) return null;
   // the bot's own test, to the cent: a budget typed as the free amount shown fits
   if (fitsFree(investment, account.freeUsd)) return null;
-  const held = `${usd(account.allocatedUsd)} of the account's ${usd(account.equityUsd)} equity is set aside for the running grids.`;
+  const held = `${usd(account.allocatedUsd)} of the account's ${usd(account.equityUsd)} equity is set aside for your grids.`;
   if (account.freeUsd <= 0) return `Nothing is free: ${held}`;
   return `Investment is more than the ${usd(account.freeUsd)} that is free. ${held}`;
 }

@@ -66,7 +66,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
   const maxLev = market?.maxLeverage ?? 1;
   const set = (k: keyof GridForm) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value === "" ? Number.NaN : Number(e.target.value) });
   const e = est && !("error" in est) ? est : null;
-  // the equity no running grid's budget holds is what a new grid may take (cross margin: one account for all)
+  // the equity no grid's budget holds is what a new grid may take (cross margin: one account for all)
   // a fresh figure blocks an investment above it; an old one (or none) shows its age and blocks nothing
   const avail = availableNow(form.investment, account, bookCheckSeconds, Date.now());
   const funds = avail.problem;

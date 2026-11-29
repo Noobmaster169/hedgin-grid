@@ -1,9 +1,6 @@
 import { type Alert, guardAlert } from "./alerts.js";
-import type { Engine } from "./engine.js";
 import { type GridState, gridPnl } from "./grid.js";
-import type { AccountSnapshot } from "./account.js";
-import { type Grid, type ManagerOptions, OCCUPYING, stateOf } from "./managed.js";
-import type { PerpMarket } from "./phoenix/types.js";
+import { type Grid, stateOf } from "./managed.js";
 import { type AccountMargin, type PricedGrid, accountMargin, guard as guardFn } from "./margin.js";
 import type { FundingRow, Store } from "./store/store.js";
 import type { WriteQueue } from "./store/writeQueue.js";
@@ -22,6 +19,8 @@ const FUNDING_OVERLAP_MS = 3_600_000;
 const FUNDING_LOG_EVERY_MS = 600_000;
 /** A grid halting on an empty book within this long after a `margin-low` finding: its halt alert says Phoenix cancels. */
 export const MARGIN_LOW_HALT_MS = 60_000;
+/** A book check or resume in flight longer than this no longer holds the guard back. */
+export const HOLD_MAX_MS = 60_000;
 /** A trade that moves a grid's total P&L by more than this share of its budget since the guard last ran runs it again. */
 const GUARD_MOVE = 0.01;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -44,8 +43,10 @@ export class AccountWatch {
   /** By grid, its total P&L when the guard last ran. */
   private baseline = new WeakMap<object, number>();
   private guardError: string | null = null;
-  /** The grids whose book check or resume is in flight. */
-  private checking = new Set<object>();
+  /** By grid, when each of its book checks or resumes now in flight began (several may be queued). */
+  private checking = new Map<Grid, number[]>();
+  /** Grids already logged for a check in flight past `HOLD_MAX_MS`. */
+  private overdue = new Set<Grid>();
   /** The last guard run that found `margin-low`, and whether the latest run still found it. */
   private lowAt: number | null = null;
   private lowNow = false;
@@ -101,23 +102,46 @@ export class AccountWatch {
   }
 
   /**
-   * A grid's book check or resume (`p`, which never rejects) is in flight: the guard waits for it, then runs.
-   * Returns `p`'s outcome.
+   * A book check or resume of `g` (`p`, which never rejects) is in flight: the guard waits for it and for every
+   * other one in flight, and runs when the last has ended. Returns `p`'s outcome.
    */
-  during<T>(key: object, p: Promise<T>): Promise<T> {
-    this.checking.add(key);
+  during<T>(g: Grid, p: Promise<T>): Promise<T> {
+    const started = this.now();
+    this.checking.set(g, [...(this.checking.get(g) ?? []), started]);
     return p.finally(() => {
-      this.checking.delete(key);
-      this.run(this.o.collateral(), true);
+      const left = this.checking.get(g)?.filter((t, i, all) => i !== all.indexOf(started)) ?? [];
+      if (left.length) this.checking.set(g, left);
+      else {
+        this.checking.delete(g);
+        this.overdue.delete(g);
+      }
+      this.run();
     });
   }
 
   /**
-   * Runs the guard on the grids as they are now and `collateralUsd` (the newest read's). Not while a grid's check
-   * is in flight (`during`), unless `afterCheck`. Never throws.
+   * Whether a check or resume in flight holds the guard back. One in flight longer than `HOLD_MAX_MS` no longer
+   * does (one that never settles must not silence the guard), logged once per grid.
    */
-  run(collateralUsd: number | null = this.o.collateral(), afterCheck = false): void {
-    if (collateralUsd === null || (!afterCheck && this.checking.size > 0)) return;
+  private held(): boolean {
+    const now = this.now();
+    let held = false;
+    for (const [g, starts] of this.checking) {
+      if (starts.some((t) => now - t <= HOLD_MAX_MS)) held = true;
+      else if (!this.overdue.has(g)) {
+        this.overdue.add(g);
+        this.error(`${g.symbol} #${g.id ?? "-"}: a book check has been in flight for over ${HOLD_MAX_MS / 1000} s; the account guard no longer waits for it`);
+      }
+    }
+    return held;
+  }
+
+  /**
+   * Runs the guard on the grids as they are now and `collateralUsd` (the newest read's). Not while a grid's check
+   * or resume is in flight (`during`): the last one to end runs it. Never throws.
+   */
+  run(collateralUsd: number | null = this.o.collateral()): void {
+    if (collateralUsd === null || this.held()) return;
     try {
       const grids = this.o.grids();
       const a = accountMargin(grids, collateralUsd);
@@ -240,52 +264,4 @@ export class AccountWatch {
       this.error(`grid #${id}: could not take a P&L snapshot: ${msg(e)}`);
     }
   }
-}
-
-/**
- * The manager's starting, running and halted grids as the watch sees them, each with its market's position in
- * `account` (none before the first read; a market not in it holds none). A failed resume has no price.
- */
-export function watched(grids: Grid[], account: AccountSnapshot | null, markets: PerpMarket[]): Watched[] {
-  return grids.flatMap((g) => {
-    const s = stateOf(g);
-    if (!s || !OCCUPYING.includes(s.status)) return [];
-    const m = markets.find((x) => x.symbol === g.symbol) ?? g.market;
-    const position = account && m ? (account.positions.get(m.assetId) ?? { lots: 0, virtualQuoteUsd: 0 }) : null;
-    return [{ key: g, id: g.id, symbol: g.symbol, g: s, priceTicks: g.failed ? null : g.engine.state().markTicks, position }];
-  });
-}
-
-/**
- * What a grid's feed drives: its engine, the watch told of each trade's price (after the engine had it) and of
- * each finished book check (a P&L snapshot of a running grid). The watch's part never throws into the feed.
- */
-export function watchedEngine(w: AccountWatch, g: Grid): Pick<Engine, "onFill" | "onPrice" | "check"> {
-  const e = g.engine;
-  return {
-    onFill: (f) => e.onFill(f),
-    onPrice: (symbol, priceTicks) => {
-      e.onPrice(symbol, priceTicks);
-      w.priced(g, e.current(), priceTicks);
-    },
-    check: () =>
-      w.during(g, e.check()).then(() => {
-        const s = e.current();
-        if (s?.status === "running") w.snapshot(g.id, s, w.markOf(g));
-      }),
-  };
-}
-
-/** The manager's watch over `grids()`: its guard runs after every good account read (a grid's or the periodic one). */
-export function accountWatch(o: ManagerOptions, grids: () => Grid[], print: (line: string) => void): AccountWatch {
-  const w = new AccountWatch({
-    ...o,
-    grids: () => watched(grids(), o.account.last(), o.markets()),
-    collateral: () => o.account.last()?.collateralUsd ?? null,
-    symbols: () => o.markets().map((m) => m.symbol),
-    changed: () => o.hub.changed(),
-    print,
-  });
-  o.account.onRead((a) => w.run(a.collateralUsd));
-  return w;
 }

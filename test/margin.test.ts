@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type GridConfig, type GridState, type MarketParams, applyFill, buildGrid, gridPnl } from "../src/grid.js";
-import { CANCEL_OF_INITIAL, FUNDS_TOLERANCE_USD, MAINTENANCE_OF_INITIAL, MARGIN_LOW_FACTOR, accountMargin, allocatedUsd, fitsFree, gridMargin, guard, startCheck } from "../src/margin.js";
+import { CANCEL_OF_INITIAL, FUNDS_TOLERANCE_USD, MAINTENANCE_OF_INITIAL, MARGIN_LOW_FACTOR, accountMargin, fitsFree, gridMargin, guard, startCheck } from "../src/margin.js";
 
 // SOL-like: $0.01 ticks, 100 lots a SOL, 25x, 2% maintenance (Phoenix's 50% of initial at 25x).
 // Grid 90–110, 20 levels, $500 an order at a 100.3 mark → 498 lots an order, 10 buys at 90…99, 10 sells at 101…110.
@@ -148,7 +148,7 @@ describe("startCheck", () => {
     const r = startCheck(g, T(100.3), { equityUsd: 2500, allocatedUsd: 1000 });
     expect(r).toEqual({ error: expect.stringContaining("$2000.00") });
     const msg = (r as { error: string }).error;
-    expect(msg).toContain("the vault's equity on Phoenix is about $2500.00, $1000.00 is set aside for the running grids, $1500.00 is free");
+    expect(msg).toContain("the vault's equity on Phoenix is about $2500.00, $1000.00 is set aside for your grids, $1500.00 is free");
   });
 
   it("refuses when the worst side's initial margin exceeds the budget", () => {
@@ -210,14 +210,6 @@ describe("startCheck", () => {
     const r = startCheck(g, T(100.3), { equityUsd: 5000, allocatedUsd: 3000 });
     expect(r).toEqual({ ok: true, margin: m });
   });
-});
-
-it("allocated is budget + matched − fees + funding, and ignores floating", () => {
-  const trip = fill(fill(g, 99, "buy", "a"), 100, "sell", "b");
-  const open = fill({ ...trip, feesUsd: 2, fundingUsd: -1 }, 99, "buy", "c"); // an open buy: floating, not collateral
-  expect(allocatedUsd(open)).toBeCloseTo(2000 + 4.98 - 2 - 1, 9);
-  expect(allocatedUsd({ ...open, cashUsd: open.cashUsd - 100 })).toBeCloseTo(2000 + 4.98 - 2 - 1, 9);
-  expect(allocatedUsd({ ...g, config: { ...g.config, marginBudgetUsd: undefined } })).toBe(0);
 });
 
 // The plan's grid after ten buys filled down to 90 (49.8 SOL long at an average of 94.5, cash −4706.10), the
@@ -288,9 +280,14 @@ describe("accountMargin", () => {
     expect(a.freeUsd).toBeCloseTo(508, 9);
   });
 
-  it("a grid with no price adds no unrealised P&L and no margin, and holds budget − fees + funding + matched; no position, no unrealised P&L; a stopped grid adds nothing; a halted one keeps its inventory's margin and its budget", () => {
+  it("a grid with no price is valued at its own empty level on both sides; no position, no unrealised P&L; a stopped grid adds nothing; a halted one keeps its inventory's margin and its budget", () => {
+    // the empty level after the ten buys is 90
+    expect(down.levelTicks[down.e]).toBe(T(90));
     const a = accountMargin([{ g: down, priceTicks: null, position: DOWN_POS }], 2500);
-    expect([a.equityUsd, a.initialMarginUsd, a.allocatedUsd]).toEqual([2500, 0, 2000]);
+    expect(a.equityUsd).toBeCloseTo(2500 - 4706.1 + 49.8 * 90, 9);
+    expect(a.allocatedUsd).toBeCloseTo(2000 - 4706.1 + 49.8 * 90, 9);
+    expect(a.freeUsd).toBeCloseTo(500, 9);
+    expect(a.initialMarginUsd).toBeCloseTo((49.8 * 90) / 25, 9);
     expect(accountMargin([{ g: down, priceTicks: T(88), position: null }], 2500).equityUsd).toBe(2500);
     expect(accountMargin([{ g: { ...down, status: "stopped" }, priceTicks: T(88), position: FLAT }], 2500)).toMatchObject({ equityUsd: 2500, initialMarginUsd: 0, allocatedUsd: 0, freeUsd: 2500 });
     const h = accountMargin([{ g: { ...down, status: "halted" }, priceTicks: T(88), position: DOWN_POS }], 2500);
@@ -304,6 +301,50 @@ describe("accountMargin", () => {
     const a = accountMargin([{ g: { ...down, market: { tickSize: 100, baseLotsDecimals: 2 } }, priceTicks: T(88), position: DOWN_POS }], 2500);
     expect(a.initialMarginUsd).toBe(0);
     expect(a.equityUsd).toBeCloseTo(2176.3, 9);
+  });
+});
+
+describe("free does not depend on having a price", () => {
+  /** Phoenix's bookkeeping of the grid's fills: adds move the virtual quote, reduces realise at average cost. */
+  const phoenix = (fills: [number, number][], collateral: number) => {
+    let lots = 0;
+    let vq = 0;
+    let c = collateral;
+    for (const [d, p] of fills) {
+      const usd = (n: number) => (n / 100) * p;
+      let rest = d;
+      if (lots !== 0 && Math.sign(rest) !== Math.sign(lots)) {
+        const closed = Math.min(Math.abs(rest), Math.abs(lots));
+        const share = vq * (closed / Math.abs(lots));
+        c += share + Math.sign(lots) * usd(closed);
+        vq -= share;
+        lots += Math.sign(rest) * closed;
+        rest -= Math.sign(rest) * closed;
+      }
+      if (rest !== 0) {
+        vq -= Math.sign(rest) * usd(Math.abs(rest));
+        lots += rest;
+      }
+    }
+    return { collateral: c, position: { lots, virtualQuoteUsd: vq } };
+  };
+  // the reviewer's probe: ten buys 99 → 90, then the sells at 91 and 92 (Phoenix realises at average cost)
+  const sold = fill(fill(down, 91, "sell", "s1"), 92, "sell", "s2");
+  const ph = phoenix([...[99, 98, 97, 96, 95, 94, 93, 92, 91, 90].map((p): [number, number] => [498, p]), [-498, 91], [-498, 92]], 2500);
+
+  it("is 500.00 with a price, with none, halted, at any common price", () => {
+    expect(ph.collateral).toBeCloseTo(2500 + 0.1 * -4706.1 + 4.98 * 91 + (0.9 * -4706.1 * 498) / 4482 + 4.98 * 92, 6);
+    expect(ph.position.lots).toBe(3984);
+    for (const priceTicks of [T(92), T(80), T(88), null]) {
+      for (const status of ["running", "halted"] as const) {
+        const a = accountMargin([{ g: { ...sold, status }, priceTicks, position: ph.position }], ph.collateral);
+        expect(a.freeUsd).toBeCloseTo(500, 6);
+      }
+    }
+    // with no price the grid's empty level (92 after the sells) stands in on both sides
+    expect(sold.levelTicks[sold.e]).toBe(T(92));
+    const none = accountMargin([{ g: sold, priceTicks: null, position: ph.position }], ph.collateral);
+    expect(none.equityUsd).toBeCloseTo(accountMargin([{ g: sold, priceTicks: T(92), position: ph.position }], ph.collateral).equityUsd, 9);
   });
 });
 

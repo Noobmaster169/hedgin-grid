@@ -16,6 +16,8 @@ export interface ResumeHost {
   remove(g: Grid): void;
   /** The page's state changed. */
   changed(): void;
+  /** A resume in flight: the account guard waits for it (`AccountWatch.during`). */
+  during<T>(g: Grid, p: Promise<T>): Promise<T>;
 }
 
 /** How long a grid with a transaction still unknown at startup waits before its first check. */
@@ -44,7 +46,7 @@ export function resumeLate(h: ResumeHost, g: Grid): () => void {
   const gate = new Promise<void>((r) => (begin = r));
   g.waiting = gate
     .then(() => new Promise<void>((r) => (h.setTimer ?? realTimer)(r, UNKNOWN_TX_WAIT_MS)))
-    .then(() => (h.closed() ? undefined : g.engine.resume()))
+    .then(() => (h.closed() ? undefined : h.during(g, g.engine.resume())))
     .catch((e) => h.event(g, "error", `resume failed: ${msg(e)}`))
     .finally(() => {
       if (!h.closed()) resumed(h, g);
@@ -69,7 +71,7 @@ export async function retryResume(h: ResumeHost, g: Grid): Promise<void> {
     h.event(g, "error", `could not read grid #${g.id} again: ${msg(e)}`);
   }
   try {
-    await g.engine.resume();
+    await h.during(g, g.engine.resume());
   } finally {
     resumed(h, g);
     h.sync();

@@ -164,7 +164,7 @@ async function main() {
     };
   };
 
-  // one stream for the life of the service, on the markets the manager's running grids follow
+  // one stream for the life of the service, on the markets of the manager's running and halted grids
   const stream: FillStream = startFillStream({
     url: config.grpcUrl,
     token: config.grpcToken,

@@ -117,16 +117,16 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
   it("Available is what is free: an investment above it is an error naming the free amount", () => {
     const account = { equityUsd: 1000, allocatedUsd: 700.5, freeUsd: 299.5 };
     expect(fundsProblem(299.5, account)).toBeNull();
-    expect(fundsProblem(300, account)).toBe("Investment is more than the $299.50 that is free. $700.50 of the account's $1,000.00 equity is set aside for the running grids.");
+    expect(fundsProblem(300, account)).toBe("Investment is more than the $299.50 that is free. $700.50 of the account's $1,000.00 equity is set aside for your grids.");
     // before the bot has read the vault the page can't tell: Start reads it and checks
     expect(fundsProblem(10, { equityUsd: null, allocatedUsd: 0, freeUsd: null })).toBeNull();
     expect(fundsProblem(Number.NaN, account)).toBeNull();
-    expect(fundsProblem(10, { equityUsd: 1000, allocatedUsd: 1000, freeUsd: 0 })).toBe("Nothing is free: $1,000.00 of the account's $1,000.00 equity is set aside for the running grids.");
-    expect(fundsProblem(10, { equityUsd: 900, allocatedUsd: 1000, freeUsd: -100 })).toBe("Nothing is free: $1,000.00 of the account's $900.00 equity is set aside for the running grids.");
+    expect(fundsProblem(10, { equityUsd: 1000, allocatedUsd: 1000, freeUsd: 0 })).toBe("Nothing is free: $1,000.00 of the account's $1,000.00 equity is set aside for your grids.");
+    expect(fundsProblem(10, { equityUsd: 900, allocatedUsd: 1000, freeUsd: -100 })).toBe("Nothing is free: $1,000.00 of the account's $900.00 equity is set aside for your grids.");
     // the bot's own test, to the cent: the free amount as shown fits, on the page as at Start
     const exact = { equityUsd: 1008.12, allocatedUsd: 436.00004249308535, freeUsd: 1008.12 - 436.00004249308535 };
     expect(fundsProblem(572.12, exact)).toBeNull();
     expect(fundsProblem(exact.freeUsd, exact)).toBeNull();
-    expect(fundsProblem(572.14, exact)).toBe("Investment is more than the $572.12 that is free. $436.00 of the account's $1,008.12 equity is set aside for the running grids.");
+    expect(fundsProblem(572.14, exact)).toBe("Investment is more than the $572.12 that is free. $436.00 of the account's $1,008.12 equity is set aside for your grids.");
   });
 });

@@ -33,7 +33,7 @@ export interface EngineDeps {
   readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
   readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
-  /** What the running grids' budgets already hold (USD), so a new grid's budget must fit the rest. Default 0. */
+  /** What the other grids' budgets hold now (USD; halted grids' included), so a new grid's budget must fit the rest of the equity. Default 0. */
   allocated?(): number;
   /** The account's equity on Phoenix (USD), what `allocated` is taken from; absent or null: the collateral read at Start. */
   equity?(): number | null;

@@ -143,10 +143,10 @@ export function startCheck(g: GridState, priceTicks: number, a: { equityUsd: num
   if (tierMaxLots !== undefined && worstLots > tierMaxLots) {
     return { error: `this grid can hold ${base(worstLots)} ${sym} on one side, more than the ${base(tierMaxLots)} ${sym} Phoenix allows at its top leverage of ${maxLeverage}x. Lower the size or use fewer levels.` };
   }
-  // (3) the budget must fit what the running grids have not already claimed
+  // (3) the budget must fit the equity the other grids' budgets do not hold
   const free = a.equityUsd - a.allocatedUsd;
   if (!fitsFree(budget, free)) {
-    return { error: `the budget ${money(budget)} is more than the vault has free: the vault's equity on Phoenix is about ${money(a.equityUsd)}, ${money(a.allocatedUsd)} is set aside for the running grids, ${money(free)} is free. Lower the budget or add margin.` };
+    return { error: `the budget ${money(budget)} is more than the vault has free: the vault's equity on Phoenix is about ${money(a.equityUsd)}, ${money(a.allocatedUsd)} is set aside for your grids, ${money(free)} is free. Lower the budget or add margin.` };
   }
   // (4) Phoenix's initial margin for the worst side, at the higher of the mark and that side's average order price
   if (margin.requiredMarginUsd > budget) {
@@ -165,11 +165,6 @@ export function startCheck(g: GridState, priceTicks: number, a: { equityUsd: num
   return { ok: true, margin };
 }
 
-/** What a live grid's budget holds with no price to mark its inventory at: budget + matched − fees + funding (`accountMargin` uses its budget left once it has a price). */
-export function allocatedUsd(g: GridState): number {
-  return (g.config.marginBudgetUsd ?? 0) + g.spreadUsd - (g.feesUsd ?? 0) + (g.fundingUsd ?? 0);
-}
-
 /** A market's position as Phoenix keeps it: signed base lots, and its virtual quote in USD (negative for a long). */
 export interface AccountPosition { lots: number; virtualQuoteUsd: number }
 
@@ -186,8 +181,11 @@ export interface PricedGrid { g: GridState; priceTicks: number | null; position:
  *   position on a market with no grid is not counted (so with one open this differs from Phoenix's portfolio
  *   value); a position kept open after stopping a grid is no longer counted once its market has no grid.
  * - `allocatedUsd`: what the starting, running and halted grids' budgets hold now: each one's budget left (budget
- *   plus everything it made or lost, floating included); for a grid with no price, its budget − fees + funding +
- *   matched. A halted grid keeps its budget set aside until it is stopped.
+ *   plus everything it made or lost, floating included). A halted grid keeps its budget set aside until it is stopped.
+ * - A grid with no live price (before its first trade or book check, a halted grid after a restart, a failed
+ *   resume) is valued at its own empty level's price, on both sides: that leaves free exact (its floating P&L
+ *   cancels between equity and set aside) and makes equity, its budget left and the margins approximate until a
+ *   price arrives.
  * - `freeUsd`: equity − allocated. The grids' own trading does not move it. It changes when collateral is added or
  *   withdrawn, a grid starts or stops, or a position held on a grid's market before that grid started gains or
  *   loses; fees and funding aside. The same two limits as equity apply: positions on markets with no grid are not
@@ -205,11 +203,17 @@ export function accountMargin(grids: PricedGrid[], collateralUsd: number): Accou
   let initial = 0;
   for (const { g, priceTicks, position } of grids) {
     const budget = g.config.marginBudgetUsd ?? 0;
-    if (HOLDING.includes(g.status)) allocated += priceTicks === null ? allocatedUsd(g) : gridMargin(g, priceTicks, budget).budgetLeftUsd;
-    if (priceTicks === null) continue;
-    if (position) unrealised += position.virtualQuoteUsd + notionalUsd(g.market, priceTicks, position.lots);
+    // without a live price the grid's own empty level (where the market last was for it) stands in, on both sides
+    const ticks = priceTicks ?? g.levelTicks?.[g.e] ?? null;
+    if (ticks === null) {
+      // an unreadable state with no levels: its whole budget is counted as held, nothing as gained or lost
+      if (HOLDING.includes(g.status)) allocated += budget;
+      continue;
+    }
+    if (HOLDING.includes(g.status)) allocated += gridMargin(g, ticks, budget).budgetLeftUsd;
+    if (position) unrealised += position.virtualQuoteUsd + notionalUsd(g.market, ticks, position.lots);
     if (!HOLDING.includes(g.status)) continue;
-    const im = gridMargin(g, priceTicks, budget).initialMarginUsd;
+    const im = gridMargin(g, ticks, budget).initialMarginUsd;
     if (Number.isFinite(im)) initial += im;
   }
   const equityUsd = collateralUsd + unrealised;
