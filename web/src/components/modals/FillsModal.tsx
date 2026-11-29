@@ -1,14 +1,12 @@
-import { type BotState, lotsToBase, tickUsd } from "../../lib/api";
-import { fillNote } from "../../lib/fills";
+import type { BotState } from "../../lib/api";
+import type { FillRow } from "../../lib/fills";
 import { amount, price, time } from "../../lib/format";
 import { Dialog } from "../Dialog";
 
-/** Every fill and every engine notice, newest first. */
-export function FillsModal({ open, onClose, state, decimals }: { open: boolean; onClose(): void; state: BotState | null; decimals: number }) {
-  const g = state?.grid;
-  const t = g ? tickUsd(g.market) : 0;
+/** Every fill on the market (Phoenix's history joined with the bot's records) and every engine notice, newest first. */
+export function FillsModal({ open, onClose, state, symbol, fills, decimals }: { open: boolean; onClose(): void; state: BotState | null; symbol: string; fills: FillRow[]; decimals: number }) {
   const rows = [
-    ...(g?.fills ?? []).map((f) => ({ t: f.t, fill: f, msg: null as string | null })),
+    ...fills.map((f) => ({ t: f.t, fill: f, msg: null as string | null })),
     ...(state?.fills ?? []).filter((l) => !/^fill: /.test(l.msg)).map((l) => ({ t: l.t, fill: null, msg: l.msg })),
   ].sort((a, b) => b.t - a.t);
   return (
@@ -16,12 +14,13 @@ export function FillsModal({ open, onClose, state, decimals }: { open: boolean; 
       {!rows.length && <p className="text-muted">Nothing yet.</p>}
       <ul className="num text-[12px]">
         {rows.map((r, i) => (
-          <li key={i} className="flex gap-3 border-b border-border py-1.5 last:border-0">
+          <li key={r.fill?.key ?? i} className="flex gap-3 border-b border-border py-1.5 last:border-0">
             <span className="w-16 shrink-0 text-faint">{time(r.t)}</span>
             {r.fill ? (
               <span>
-                <span className={r.fill.side === "buy" ? "text-up" : "text-down"}>{r.fill.side}</span> {amount(lotsToBase(r.fill.lots, g!.market))} {g!.config.symbol} @ {price(r.fill.priceTicks * t, decimals)}
-                <span className="text-muted"> · {fillNote(r.fill, (ticks) => price(ticks * t, decimals))}</span>
+                <span className={r.fill.side === "buy" ? "text-up" : "text-down"}>{r.fill.side}</span> {amount(r.fill.size, r.fill.price)} {symbol} @ {price(r.fill.price, decimals)}
+                <span className="text-muted"> · {r.fill.note}</span>
+                {r.fill.source === "bot" && <span className="text-faint"> · not indexed yet</span>}
               </span>
             ) : (
               <span className={/^HALT|failed/.test(r.msg!) ? "text-danger" : "text-muted"}>{r.msg}</span>

@@ -50,6 +50,17 @@ describe("LiveHub", () => {
     expect(hub.live().trades.map((t) => [t.signature, t.blockTime])).toEqual([["b", 2_000], ["a", 1_000]]);
   });
 
+  it("LiveHub remembers since when the stream has had its status", () => {
+    let now = 100;
+    const hub = new LiveHub({ snapshot: () => ({}), now: () => now });
+    hub.setStream("live");
+    now = 500;
+    hub.setStream("live"); // the same status again keeps its start
+    expect(hub.live().streamSince).toBe(100);
+    hub.setStream("offline");
+    expect(hub.live().streamSince).toBe(500);
+  });
+
   it("LiveHub reports the stream status and the projected RPC cost", () => {
     const hub = new LiveHub({ snapshot: () => ({}), now: () => 0 });
     expect(hub.live()).toMatchObject({ stream: "off", rpcProjected30dUsd: null });

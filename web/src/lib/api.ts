@@ -4,7 +4,7 @@ export type Range = "1h" | "24h" | "7d" | "30d";
 export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
 /** `via`: absent = the fill stream; "book" = found by a book check; "close" = our market close (average price). */
-export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close" }
+export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close"; sig?: string; since?: number }
 export interface GridStateJson {
   config: GridConfig;
   market: { tickSize: number; baseLotsDecimals: number };
@@ -26,7 +26,9 @@ export interface GridStateJson {
 /** A trade the bot's fill stream decoded on the running market; `blockTime` = when it landed (ms), null for a moment after; `t` = when it arrived. */
 export interface LiveTrade { signature: string; t: number; blockTime?: number | null; takerSide: Side; lots: number; priceTicks: number; ours: boolean }
 /** The bot's live feed: the fill stream's status ("off" while no grid runs) and its latest trades. */
-export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
+export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; streamSince?: number; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
+/** Shown in red under the header. Conditions (halt, stream down) clear by themselves; events need a dismiss. */
+export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed"; message: string; at: number | null; dismissible: boolean }
 export interface BotState {
   grid: GridStateJson | null;
   /** The engine's log lines. */
@@ -37,6 +39,8 @@ export interface BotState {
   bookCheckSeconds: number;
   /** Absent from bots older than the live feed. */
   live?: LiveState;
+  /** Absent from bots older than alerts. */
+  alerts?: Alert[];
   /** Set only by scripts/dev-server.ts: a fake exchange, nothing reaches Phoenix. */
   simulated?: boolean;
 }
@@ -71,6 +75,7 @@ export const api = {
   start: (cfg: GridConfig) => call<{ ok: true }>("/api/start", cfg),
   stop: (close: boolean) => call<{ ok: true; closed?: CloseResult }>("/api/stop", { close }),
   closePosition: (symbol: string) => call<CloseResult>("/api/close-position", { symbol }),
+  dismissAlert: (id: string) => call<{ ok: true }>("/api/alerts/dismiss", { id }),
 };
 
 /** Decimals that show one tick (e.g. $0.01 → 2). */

@@ -118,7 +118,7 @@ describe("startFillStream", () => {
     const fakeStream = { on: () => fakeStream, write: () => true, end: () => ended.push("end"), destroy: () => ended.push("destroy"), cancel: () => ended.push("cancel") };
     const client = { connect: async () => undefined, subscribe: () => new Promise((r) => (release = () => r(fakeStream))) };
     const { startFillStream } = await import("../src/stream.js");
-    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: "o", meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: () => {}, onReconnect: () => {}, log: () => {}, clientFactory: () => client as never });
+    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: "o", meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: () => {}, onConnect: () => {}, log: () => {}, clientFactory: () => client as never });
     await new Promise((r) => setTimeout(r, 10));
     s.close();
     release();
@@ -136,7 +136,8 @@ describe("startFillStream", () => {
     const trades: unknown[] = [];
     const fills: unknown[] = [];
     const blockTimes: [number, number][] = [];
-    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: OUR, onBlockTime: (slot, ms) => blockTimes.push([slot, ms]), meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: (f) => fills.push(f), onTrades: (t) => trades.push(...t), onStatus: (st) => statuses.push(st), onReconnect: () => {}, log: () => {}, clientFactory: () => client as never });
+    let connects = 0;
+    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: OUR, onBlockTime: (slot, ms) => blockTimes.push([slot, ms]), meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: (f) => fills.push(f), onTrades: (t) => trades.push(...t), onStatus: (st) => statuses.push(st), onConnect: () => void connects++, log: () => {}, clientFactory: () => client as never });
     await new Promise((r) => setTimeout(r, 10));
     const tx = BTC_CRANK_TX;
     const { SubscribeUpdate } = await import("@triton-one/yellowstone-grpc");
@@ -156,6 +157,8 @@ describe("startFillStream", () => {
     handlers.data!(SubscribeUpdate.fromPartial({ blockMeta: { slot: String(tx.slot), blockTime: { timestamp: "1795884698" } }, filters: [] }));
     s.close();
     expect(blockTimes).toEqual([[tx.slot, 1_795_884_698_000]]);
+    // the first connect asks for a book check too: fills before the stream was up are found at once
+    expect(connects).toBe(1);
     expect(statuses[0]).toBe("connecting");
     expect(statuses).toContain("live");
     expect(trades).toEqual([expect.objectContaining({ takerSide: "sell", lots: 1, ours: true })]);

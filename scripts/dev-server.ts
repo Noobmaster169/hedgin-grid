@@ -8,6 +8,7 @@ import { createServer as httpServer } from "node:http";
 import { extname, join } from "node:path";
 import { Engine } from "../src/engine.js";
 import type { GridState, OurOrder } from "../src/grid.js";
+import { Alerts } from "../src/alerts.js";
 import { LiveHub } from "../src/live.js";
 import { Meter } from "../src/meter.js";
 import { createServer } from "../src/server.js";
@@ -52,9 +53,12 @@ const engine = new Engine({
   log: (l) => console.log(l.msg),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   requestCheck: () => void setTimeout(() => void engine.check(), 2_000),
+  alert: (kind, message) => (alerts.raise(kind, message, Date.now()), hub.changed()),
+  missedFills: (n) => (alerts.raise("missed-while-live", `The book check found ${n} fill(s) the fill stream did not report (simulation).`, Date.now()), hub.changed()),
   changed: () => hub.changed(),
 });
-const snapshot = (): object => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true, live: hub.live() });
+const alerts = new Alerts();
+const snapshot = (): object => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true, live: hub.live(), alerts: alerts.list({ grid: engine.state().grid, stream: hub.live().stream, streamSince: hub.live().streamSince, now: Date.now() }) });
 const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
 hub.setRpcProjected(meter.report("24h").projected30dUsd);
 setInterval(() => {
@@ -84,6 +88,11 @@ const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".j
 const inner = createServer({
   state: async () => snapshot(),
   subscribe: (push) => hub.subscribe(push),
+  dismissAlert: (id) => {
+    const ok = alerts.dismiss(id);
+    if (ok) hub.changed();
+    return ok;
+  },
   start: (c) => engine.start(c),
   stop: (o) => engine.stop(o),
   markets: () => [{ symbol: "SOL", tickSize: sol.tickSize, baseLotsDecimals: sol.baseLotsDecimals, makerFee: sol.makerFee, takerFee: sol.takerFee, maxLeverage: (market as { maxLeverage: number }).maxLeverage, name: sol.metadata?.name, logoUri: sol.metadata?.logoUri, maintenanceFraction: 0.02 }],

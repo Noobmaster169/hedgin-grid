@@ -11,6 +11,7 @@ import { createCtx } from "./ctx.js";
 import { Engine, type EngineDeps } from "./engine.js";
 import type { GridState } from "./grid.js";
 import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
+import { Alerts } from "./alerts.js";
 import { CheckScheduler, LiveHub } from "./live.js";
 import { createServer } from "./server.js";
 import { type FillStream, extractOurTakerFills, startFillStream } from "./stream.js";
@@ -45,7 +46,13 @@ async function main() {
   const book = (s: string) => new PublicKey(marketOf(s).marketPubkey);
   let engine: Engine;
   const symbol = () => engine.state().grid?.config.symbol ?? "";
-  const snapshot = (): object => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, live: hub.live() });
+  /** Shown in red under the page's header: a halt, a long stream outage, missed fills, a failed close. */
+  const alerts = new Alerts();
+  const alertList = () => {
+    const live = hub.live();
+    return alerts.list({ grid: engine.state().grid, stream: live.stream, streamSince: live.streamSince, now: Date.now() });
+  };
+  const snapshot = (): object => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, live: hub.live(), alerts: alertList() });
   /** Every open page gets the full state pushed on each change (server-sent events, see /api/events). */
   const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
   /** Early book checks: after a failed place, or a fill whose position the grid can't explain. */
@@ -96,6 +103,17 @@ async function main() {
     log: (l) => console.log(`${new Date(l.t).toISOString()} ${l.msg}`),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     requestCheck: () => soon.request(),
+    alert: (kind, message) => {
+      alerts.raise(kind, message, Date.now());
+      hub.changed();
+    },
+    // missed during an outage is expected; missed while the stream was live means it can't read some fills
+    missedFills: (n, since) => {
+      const live = hub.live();
+      if (live.stream !== "live" || live.streamSince > since) return;
+      alerts.raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to 5 min late).`, Date.now());
+      hub.changed();
+    },
     changed: () => hub.changed(),
   };
   engine = new Engine(deps);
@@ -117,7 +135,8 @@ async function main() {
         onTrades: (t) => hub.addTrades(streamSymbol, t),
         onStatus: (st) => hub.setStream(st),
         onBlockTime: (slot, ms) => hub.setBlockTime(slot, ms),
-        onReconnect: () => void engine.check().then(syncStream).catch((e) => console.error("book check failed:", e)),
+        // on every connect, the first too: fills between placing the orders and the stream coming up are found at once
+        onConnect: () => void engine.check().then(syncStream).catch((e) => console.error("book check failed:", e)),
         log: (msg) => console.log(`${new Date().toISOString()} ${msg}`),
       });
     } else if (!want && stream) {
@@ -138,6 +157,13 @@ async function main() {
     }
   };
   setInterval(() => flush(), 60_000);
+  // a stream outage becomes an alert after 2 minutes: push when the list changes, with no change to trigger it
+  let alertIds = "";
+  setInterval(() => {
+    const ids = alertList().map((a) => a.id).join(",");
+    if (ids !== alertIds) hub.changed();
+    alertIds = ids;
+  }, 15_000);
   // the page's "RPC ~$x/mo" figure, refreshed once a minute and pushed (no page polling)
   const projectRpc = () => hub.setRpcProjected(meter.report("24h").projected30dUsd);
   projectRpc();
@@ -146,6 +172,11 @@ async function main() {
   const server = createServer({
     state: async () => snapshot(),
     subscribe: (push) => hub.subscribe(push),
+    dismissAlert: (id) => {
+      const ok = alerts.dismiss(id);
+      if (ok) hub.changed();
+      return ok;
+    },
     start: async (cfg) => {
       const r = await engine.start(cfg);
       syncStream();

@@ -14,6 +14,24 @@ export function fromPhoenix(r: PhoenixTrade): TradeRow {
 }
 
 /**
+ * Phoenix sends one row per maker fill, so a taker that took several resting orders arrives as several rows
+ * with the same transaction and side. The bot sums them into one; so does this (size added, price averaged
+ * by size), keeping the order rows first appeared in (pure).
+ */
+export function combineFills(rows: TradeRow[]): TradeRow[] {
+  const by = new Map<string, TradeRow>();
+  for (const r of rows) {
+    const c = by.get(r.key);
+    if (!c) by.set(r.key, { ...r });
+    else {
+      const size = c.size + r.size;
+      by.set(r.key, { ...c, price: (c.price * c.size + r.price * r.size) / size, size, ours: c.ours || r.ours });
+    }
+  }
+  return [...by.values()];
+}
+
+/**
  * A trade the bot's own fill stream decoded (lots and ticks → base and USD), timed by its block. Its arrival
  * time stands in only for the moment before the block's time reaches the bot.
  */

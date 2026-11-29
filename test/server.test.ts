@@ -3,11 +3,12 @@ import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type ServerDeps, createServer, parseGridConfig } from "../src/server.js";
 
-const calls: { start: unknown[]; stop: unknown[]; range: string[]; close: string[] } = { start: [], stop: [], range: [], close: [] };
+const calls: { start: unknown[]; stop: unknown[]; range: string[]; close: string[]; dismissed: string[] } = { start: [], stop: [], range: [], close: [], dismissed: [] };
 const pushers = new Set<(v: unknown) => void>();
 const deps: ServerDeps = {
   state: async () => ({ grid: null }),
   subscribe: (push) => (pushers.add(push), () => void pushers.delete(push)),
+  dismissAlert: (id) => (calls.dismissed.push(id), id === "e1"),
   start: async (cfg) => (calls.start.push(cfg), { ok: true }),
   stop: async (opts) => (calls.stop.push(opts), { ok: true, closed: opts.close ? { nothing: "nothing to close" } : undefined }),
   markets: () => [{ symbol: "SOL", tickSize: 1, baseLotsDecimals: 2, makerFee: 0, takerFee: 0.0005, maxLeverage: 10 }],
@@ -57,6 +58,14 @@ describe("server", () => {
     expect(await (await fetch(`${base}/api/rpc-usage`)).json()).toEqual({ range: "24h" });
     expect(await (await fetch(`${base}/api/rpc-usage?range=7d`)).json()).toEqual({ range: "7d" });
     expect(await (await fetch(`${base}/api/rpc-usage?range=bogus`)).json()).toEqual({ range: "24h" });
+  });
+
+  it("POST /api/alerts/dismiss clears one alert by id", async () => {
+    expect((await post("/api/alerts/dismiss", { id: "e1" })).status).toBe(200);
+    expect(calls.dismissed).toEqual(["e1"]);
+    expect((await post("/api/alerts/dismiss", { id: "nope" })).status).toBe(404);
+    expect((await post("/api/alerts/dismiss", {})).status).toBe(400);
+    expect((await post("/api/alerts/dismiss", { id: "e1" }, { origin: "http://evil.example" })).status).toBe(403);
   });
 
   it("GET /api/events streams the state now, then every push, and lets go on disconnect", async () => {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { phoenixGet, phoenixSocket } from "../lib/phoenix-live.js";
-import { liveView, traderStateKey, viewForSymbol } from "./traderViewState.js";
+import { phoenixGet } from "../lib/phoenix-live.js";
+import { liveView, viewForSymbol } from "./traderViewState.js";
+import { useVaultChanges } from "./useVaultChanges.js";
 
 interface Amount { ui: string }
 interface RawPosition { symbol: string; positionSize: Amount; entryPrice: Amount; unrealizedPnl: Amount; positionValue: Amount; liquidationPrice: Amount | null; accumulatedFunding: Amount }
@@ -11,7 +12,6 @@ export interface TraderView { collateral: number | null; equity: number | null; 
 const num = (a: Amount | null | undefined) => (a ? Number(a.ui) : Number.NaN);
 /** A safety net only: Phoenix's traderState push triggers every real re-read. */
 const BACKSTOP_MS = 60_000;
-const DEBOUNCE_MS = 400;
 
 /**
  * Phoenix's view of the vault's trader for one market (display only; the bot's truth is its on-chain read).
@@ -22,28 +22,7 @@ export function useTraderView(trader: string | undefined, vault: string | undefi
   const [view, setView] = useState<(TraderView & { symbol: string; markAtRead: number | undefined }) | null>(null);
   const markRef = useRef(mark);
   markRef.current = mark;
-  const [nudge, setNudge] = useState(0);
-
-  useEffect(() => {
-    if (!vault) return;
-    let last = "";
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    const off = phoenixSocket().subscribe(
-      { channel: "traderState", authority: vault, traderPdaIndex: 0 },
-      (m) => m.channel === "traderState" && m.authority === vault,
-      (m) => {
-        const key = traderStateKey(m as never);
-        if (key === last) return;
-        last = key;
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => setNudge((n) => n + 1), DEBOUNCE_MS);
-      },
-    );
-    return () => {
-      if (timer) clearTimeout(timer);
-      off();
-    };
-  }, [vault]);
+  const nudge = useVaultChanges(vault);
 
   useEffect(() => {
     if (!trader) return;

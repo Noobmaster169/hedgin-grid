@@ -6,7 +6,7 @@ import type { MarketTrade, StreamStatus } from "./stream.js";
  */
 export interface LiveTrade { signature: string; t: number; blockTime: number | null; takerSide: "buy" | "sell"; lots: number; priceTicks: number; ours: boolean }
 /** What the page gets besides the engine's state. `stream`: "off" while no grid runs. */
-export interface LiveState { stream: StreamStatus | "off"; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
+export interface LiveState { stream: StreamStatus | "off"; streamSince: number; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
 
 const PUSH_AFTER_MS = 150;
 /** Block times kept for slots whose trades may still arrive (about 4 minutes of slots). */
@@ -21,7 +21,7 @@ export class LiveHub {
   private timer: ReturnType<typeof setTimeout> | null = null;
   private blockTimes = new Map<number, number>();
   private slotOf = new Map<string, number>();
-  private state: LiveState = { stream: "off", trades: [], tradesSymbol: "", rpcProjected30dUsd: null };
+  private state: LiveState = { stream: "off", streamSince: 0, trades: [], tradesSymbol: "", rpcProjected30dUsd: null };
 
   constructor(private readonly opts: { snapshot(): unknown; now(): number; keepTrades?: number }) {}
 
@@ -65,7 +65,8 @@ export class LiveHub {
   }
 
   setStream(stream: LiveState["stream"]) {
-    this.state = { ...this.state, stream };
+    if (stream === this.state.stream && this.state.streamSince) return;
+    this.state = { ...this.state, stream, streamSince: this.opts.now() };
     this.changed();
   }
 

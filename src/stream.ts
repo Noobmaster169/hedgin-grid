@@ -177,8 +177,9 @@ const MAX_BACKOFF_MS = 30_000;
 
 /**
  * Streams every confirmed, successful transaction touching the orderbook and hands our fills to
- * `onFill`. Reconnects forever with backoff; `onReconnect` fires after each resubscribe so the
- * caller can run a book check for anything missed while down. Every update is metered.
+ * `onFill`. Reconnects forever with backoff; `onConnect` fires after every subscribe, the first one
+ * included, so the caller can run a book check for anything that filled while the stream wasn't up
+ * (an outage, or the start of a grid before its trader id was known). Every update is metered.
  */
 export function startFillStream(opts: {
   url: string;
@@ -193,7 +194,7 @@ export function startFillStream(opts: {
   onStatus?: (s: StreamStatus) => void;
   /** Each confirmed block's time (ms), so trades show when they landed rather than when they arrived. */
   onBlockTime?: (slot: number, ms: number) => void;
-  onReconnect: () => void;
+  onConnect: () => void;
   log: (msg: string) => void;
   /** Tests only: replaces the Yellowstone client. */
   clientFactory?: () => Pick<InstanceType<typeof Client.default>, "connect" | "subscribe">;
@@ -233,10 +234,8 @@ export function startFillStream(opts: {
         current = stream as unknown as Teardown;
         await new Promise<void>((resolve, reject) => {
           ping = setInterval(() => stream.write({ ...request, ping: { id: 1 } }, () => undefined), PING_MS);
-          if (!first) {
-            opts.meter.record("grpc:reconnects", 1, 0, "stream");
-            opts.onReconnect();
-          }
+          if (!first) opts.meter.record("grpc:reconnects", 1, 0, "stream");
+          opts.onConnect();
           first = false;
           backoff = 1_000;
           opts.log("fill stream connected");

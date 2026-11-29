@@ -22,6 +22,8 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     logs: [] as string[],
     bookMinSlots: [] as number[],
     checkRequests: 0,
+    alerts: [] as string[],
+    missed: [] as [number, number][],
     changes: 0,
     closes: [] as string[],
     positionMinSlots: [] as number[],
@@ -58,6 +60,8 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number } = 
     },
     takerFill: async () => null,
     requestCheck: () => void x.checkRequests++,
+    alert: (kind, msg) => void x.alerts.push(`${kind}: ${msg}`),
+    missedFills: (n, since) => void x.missed.push([n, since]),
     changed: () => void x.changes++,
     cancelAll: async () => {
       x.cancels++;
@@ -291,7 +295,7 @@ describe("Engine", () => {
     const e = new Engine(deps);
     await e.start(CFG);
     await e.onFill(x.fill(T(99), "s1:0"));
-    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) } });
+    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, sig: "s1" });
     expect(x.saved?.fills.at(-1)?.priceTicks).toBe(T(99));
   });
 
@@ -301,7 +305,7 @@ describe("Engine", () => {
     await e.start(CFG);
     x.fill(T(99), "missed:0");
     await e.check();
-    expect(e.state().grid?.fills).toEqual([{ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, via: "book" }]);
+    expect(e.state().grid?.fills).toEqual([{ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, via: "book", since: 1_700_000_000_000 }]);
     expect(x.saved?.fills).toHaveLength(1);
   });
 
@@ -363,6 +367,42 @@ describe("Engine", () => {
     const before = x.changes;
     await e.onFill(x.fill(T(99), "s1:0"));
     expect(x.changes).toBeGreaterThan(before);
+  });
+
+  it("a book check that finds missed fills reports how many, and since when it last looked", async () => {
+    const { x, deps } = fakeExchange();
+    let now = 1_000;
+    deps.now = () => now;
+    const e = new Engine(deps);
+    await e.start(CFG); // the grid's start counts as the last look
+    now = 5_000;
+    await e.check(); // nothing missed: no report
+    expect(x.missed).toEqual([]);
+    x.fill(T(99), "a:0");
+    x.fill(T(98), "b:0");
+    now = 9_000;
+    await e.check();
+    expect(x.missed).toEqual([[2, 5_000]]);
+  });
+
+  it("a close that fails raises an alert", async () => {
+    const { x, deps } = fakeExchange();
+    deps.closeMarket = async () => ({ ok: false, error: "blockhash expired" });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    await e.stop({ close: true });
+    expect(x.alerts).toEqual([expect.stringMatching(/^close-failed: .*blockhash expired/)]);
+  });
+
+  it("a close that may still land raises an alert", async () => {
+    const { x, deps } = fakeExchange();
+    deps.closeMarket = async () => ({ ok: false, error: "could not read the status", mayLand: true });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    await e.stop({ close: true });
+    expect(x.alerts).toEqual([expect.stringMatching(/^close-unconfirmed: /)]);
   });
 
   it("a partial fill is recorded without a counter order", async () => {
@@ -489,7 +529,7 @@ describe("Engine", () => {
     await e.onFill(x.fill(T(99), "s1:0"));
     await e.stop({ close: true });
     expect(sigs).toEqual(["close1"]);
-    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "sell", priceTicks: 9950, lots: SIZE, counter: null, via: "close" });
+    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "sell", priceTicks: 9950, lots: SIZE, counter: null, via: "close", sig: "close1" });
     expect(x.saved?.fills.at(-1)?.via).toBe("close");
   });
 

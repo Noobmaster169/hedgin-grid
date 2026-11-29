@@ -15,7 +15,18 @@ export type HaltKind = "position" | "order" | "book" | "startup";
  * fill stream; "book" = a fill the stream missed that a book check found (price = the order's price, time =
  * when it was found); "close" = our market order closing the position (price = its average).
  */
-export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close" }
+export interface FillRecord {
+  t: number;
+  side: Side;
+  priceTicks: number;
+  lots: number;
+  counter: { side: Side; priceTicks: number } | null;
+  via?: "book" | "close";
+  /** The fill's transaction (stream and close fills), to match Phoenix's indexed record of it. */
+  sig?: string;
+  /** Book-check fills: it happened between `since` and `t` (the last look and the check that found it). */
+  since?: number;
+}
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
 export interface GridState {
   config: GridConfig;

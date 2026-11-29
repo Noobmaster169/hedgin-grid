@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fromBot, fromPhoenix, mergeTrades } from "../../web/src/lib/trades.js";
+import { combineFills, fromBot, fromPhoenix, mergeTrades } from "../../web/src/lib/trades.js";
 
 const M = { tickSize: 100, baseLotsDecimals: 4 }; // BTC: 1 tick = $1, 1 lot = 0.0001
 const phx = (sig: string, baseQty: string, price: string, ts = "2026-11-28T16:51:38Z") => ({ marketSymbol: "BTC", baseQty, quoteQty: "0", price, timestamp: ts, transactionSignature: sig, instructionType: "UncrossCrank" });
@@ -25,6 +25,15 @@ describe("trades", () => {
     const rows = mergeTrades(phoenix, bot, 10);
     expect(rows.map((r) => r.signature)).toEqual(["c", "a", "b"]);
     expect(rows[1]).toMatchObject({ price: 59516.99, ours: true, t: 1_000 });
+  });
+
+  it("combineFills sums Phoenix's per-maker rows of one transaction and side, price averaged by size", () => {
+    // recorded on SOL: one taker sell took two resting bids at 70.80 (Phoenix: 0.77 + 0.14; the bot: 0.91)
+    const rows = combineFills([fromPhoenix(phx("x", "-0.77", "70.8")), fromPhoenix(phx("x", "-0.14", "70.8")), fromPhoenix(phx("y", "1", "10")), fromPhoenix(phx("y", "3", "14"))]);
+    expect(rows.map((r) => [r.key, Number(r.size.toFixed(10)), r.price])).toEqual([
+      ["x:sell", 0.91, 70.8],
+      ["y:buy", 4, 13],
+    ]);
   });
 
   it("mergeTrades keeps the newest `limit`", () => {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import type { Level } from "../lib/book";
 import { phoenixGet, phoenixSocket } from "../lib/phoenix-live";
-import { type PhoenixTrade, type TradeRow, fromPhoenix } from "../lib/trades";
+import { type PhoenixTrade, type TradeRow, combineFills, fromPhoenix } from "../lib/trades";
 import { useSocketStatus } from "./useCandles";
 
 const FALLBACK_POLL_MS = 5_000;
@@ -58,7 +58,7 @@ export function useMarketTrades(symbol: string): { trades: TradeRow[]; loading: 
     if (!symbol || status === "connecting") return;
     let gone = false;
     phoenixGet<{ data: PhoenixTrade[] }>(`/v1/trades/${encodeURIComponent(symbol)}/fills?limit=${KEEP_TRADES}`).then(
-      (r) => !gone && add(symbol, r.data.map(fromPhoenix)),
+      (r) => !gone && add(symbol, combineFills(r.data.map(fromPhoenix))),
       (e: unknown) => !gone && setState((s) => (s.symbol === symbol && s.trades.length ? s : { symbol, trades: [], loading: false, error: e instanceof Error ? e.message : String(e) })),
     );
     return () => {
@@ -70,7 +70,7 @@ export function useMarketTrades(symbol: string): { trades: TradeRow[]; loading: 
     return phoenixSocket().subscribe(
       { channel: "fills", marketSymbol: symbol },
       (m) => m.channel === "fills" && m.symbol === symbol,
-      (m) => add(symbol, (m.fills as PhoenixTrade[]).map(fromPhoenix)),
+      (m) => add(symbol, combineFills((m.fills as PhoenixTrade[]).map(fromPhoenix))),
     );
   }, [symbol]);
   const mine = state.symbol === symbol;

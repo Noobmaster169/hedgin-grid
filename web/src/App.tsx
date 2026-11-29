@@ -4,6 +4,7 @@ import { type GridForm, GridPanel, type ModalName } from "./components/GridPanel
 import { Header } from "./components/Header";
 import { MarketPanel } from "./components/MarketPanel";
 import { MarketPicker } from "./components/MarketPicker";
+import { AlertBar } from "./components/AlertBar";
 import { BottomPanel } from "./components/BottomPanel";
 import { Splitter, usePaneSize } from "./components/Splitter";
 import { FillsModal } from "./components/modals/FillsModal";
@@ -15,6 +16,9 @@ import { StopModal } from "./components/modals/StopModal";
 import { useBotState, useMarkets } from "./hooks/useBotState";
 import { useMarketStats } from "./hooks/useMarketStats";
 import { useTraderView } from "./hooks/useTraderView";
+import { useVaultFills } from "./hooks/useVaultFills";
+import { mergeFills } from "./lib/fills";
+import { price } from "./lib/format";
 import { priceDecimals, tickUsd } from "./lib/api";
 import { estimate } from "./lib/estimates";
 import { defaultRange, linesForGrid, markersForFills, previewLines } from "./lib/gridLines";
@@ -55,6 +59,12 @@ export default function App() {
 
   // the position on this market, from Phoenix (free): re-read when Phoenix pushes a change, P&L follows the live mark
   const traderView = useTraderView(state?.trader, state?.vault, symbol, mark);
+  // every fill on this market: Phoenix's indexed history joined with what the bot recorded about each
+  const vaultFills = useVaultFills(state?.vault, symbol);
+  const fillRows = useMemo(
+    () => (market ? mergeFills(vaultFills.fills, grid && grid.config.symbol === symbol ? (grid.fills ?? []) : [], market, (v) => price(v, decimals)) : []),
+    [market, vaultFills.fills, grid, symbol, decimals],
+  );
   // pushed by the bot once a minute
   const rpcProjected = state?.live?.rpcProjected30dUsd ?? null;
 
@@ -95,6 +105,7 @@ export default function App() {
   return (
     <div className="flex min-h-dvh flex-col lg:h-dvh lg:overflow-hidden">
       <Header symbol={symbol} market={market} stats={stats.get(symbol)} decimals={decimals} grid={grid} rpcProjected={rpcProjected} botMid={botMid} stream={state?.live?.stream ?? "off"} push={push} onPickMarket={() => setModal("market")} onHalt={() => setModal("halt")} onRpc={() => setModal("rpc")} />
+      <AlertBar alerts={state?.alerts ?? []} onHaltDetails={() => setModal("halt")} />
       {state?.simulated && (
         <div className="border-b border-warning/40 bg-warning/10 px-4 py-1.5 text-[12px] text-warning">
           <span className="font-semibold">Simulation.</span> This is the dev server on a fake exchange: fills are made up and nothing is sent to Phoenix. The real bot runs on its own port (config.json, default 8787).
@@ -113,7 +124,7 @@ export default function App() {
           </div>
           <Splitter pane="bottom" onResize={setBottomPx} />
           <div className="order-last h-[260px] border-t border-border lg:border-t-0 lg:order-none lg:h-[var(--bottom-px)] lg:shrink-0" style={{ "--bottom-px": `${bottomPx}px` } as React.CSSProperties}>
-            <BottomPanel state={state} symbol={symbol} view={traderView} mark={mark} decimals={decimals} onPosition={() => setModal("position")} onFills={() => setModal("fills")} />
+            <BottomPanel state={state} symbol={symbol} view={traderView} mark={mark} decimals={decimals} fills={fillRows} fillsError={vaultFills.error} onPosition={() => setModal("position")} onFills={() => setModal("fills")} />
           </div>
         </div>
         <Splitter pane="side" onResize={setSidePx} />
@@ -137,7 +148,7 @@ export default function App() {
       <SetupModal open={modal === "setup"} onClose={() => setModal(null)} e={est && !("error" in est) ? est : null} form={form} makerFee={market?.makerFee ?? 0} maxLeverage={market?.maxLeverage ?? 1} mark={mark} decimals={decimals} symbol={symbol} />
       {state && grid && (modal === "stop" || modal === "halt") && <StopModal open onClose={() => setModal(null)} state={state} mark={mark} onDone={refresh} traderView={traderView} halted={modal === "halt"} />}
       {grid && <LevelsModal open={modal === "levels"} onClose={() => setModal(null)} grid={grid} decimals={decimals} mark={mark} />}
-      <FillsModal open={modal === "fills"} onClose={() => setModal(null)} state={state} decimals={decimals} />
+      <FillsModal open={modal === "fills"} onClose={() => setModal(null)} state={state} symbol={symbol} fills={fillRows} decimals={decimals} />
       <PositionModal open={modal === "position"} onClose={() => setModal(null)} symbol={symbol} view={traderView} gridRunning={running} decimals={decimals} baseLotsDecimals={market?.baseLotsDecimals ?? 0} mark={mark} onDone={refresh} />
       <RpcModal open={modal === "rpc"} onClose={() => setModal(null)} />
     </div>

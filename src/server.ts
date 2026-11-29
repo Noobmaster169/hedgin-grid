@@ -7,6 +7,8 @@ export interface ServerDeps {
   state(): Promise<unknown>;
   /** Calls `push` with the full state on every change until the returned function is called. */
   subscribe(push: (state: unknown) => void): () => void;
+  /** Clears one dismissible alert; false when there is none with that id. */
+  dismissAlert(id: string): boolean;
   start(cfg: GridConfig): Promise<{ ok: true } | { error: string }>;
   stop(opts: { close: boolean }): Promise<unknown>;
   /** Active markets with the fields the terminal needs. */
@@ -121,7 +123,7 @@ export function createServer(deps: ServerDeps): Server {
         const r = url.searchParams.get("range") as Range;
         return send(res, 200, deps.rpcUsage(RANGES.includes(r) ? r : "24h"));
       }
-      if (req.method === "POST" && (path === "/api/start" || path === "/api/stop" || path === "/api/close-position")) {
+      if (req.method === "POST" && (path === "/api/start" || path === "/api/stop" || path === "/api/close-position" || path === "/api/alerts/dismiss")) {
         let raw: unknown;
         try {
           raw = await readBody(req);
@@ -130,6 +132,10 @@ export function createServer(deps: ServerDeps): Server {
         }
         const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
         if (path === "/api/stop") return send(res, 200, await deps.stop({ close: b.close === true }));
+        if (path === "/api/alerts/dismiss") {
+          if (typeof b.id !== "string" || !b.id || b.id.length > 64) return send(res, 400, { error: "id is required" });
+          return deps.dismissAlert(b.id) ? send(res, 200, { ok: true }) : send(res, 404, { error: "no such alert" });
+        }
         if (path === "/api/close-position") {
           if (typeof b.symbol !== "string" || !/^[A-Za-z0-9]{1,16}$/.test(b.symbol)) return send(res, 400, { error: "symbol is required (letters and digits)" });
           const r = await deps.closePosition(b.symbol.toUpperCase());

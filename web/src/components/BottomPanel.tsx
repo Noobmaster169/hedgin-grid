@@ -1,7 +1,7 @@
 import { type ReactNode, useState } from "react";
 import type { TraderView } from "../hooks/useTraderView";
 import { type BotState, lotsToBase, tickUsd } from "../lib/api";
-import { fillNote } from "../lib/fills";
+import type { FillRow } from "../lib/fills";
 import { amount, price, time, usd } from "../lib/format";
 
 type Tab = "positions" | "orders" | "fills";
@@ -11,13 +11,17 @@ type Tab = "positions" | "orders" | "fills";
  * Position size comes from the bot's on-chain read while a grid runs on this market (the truth), else from
  * Phoenix; entry, P&L and liquidation always come from Phoenix's trader view.
  */
-export function BottomPanel({ state, symbol, view, mark, decimals, onPosition, onFills }: {
+export function BottomPanel({ state, symbol, view, mark, decimals, fills, fillsError, onPosition, onFills }: {
   state: BotState | null;
   symbol: string;
   view: TraderView | null;
   mark: number | undefined;
   decimals: number;
   onPosition(): void;
+  /** This market's fills, newest first: Phoenix's history joined with the bot's records. */
+  fills: FillRow[];
+  /** Set when Phoenix's history can't be read: only the bot's own records show. */
+  fillsError: string | null;
   onFills(): void;
 }) {
   const [tab, setTab] = useState<Tab>("positions");
@@ -28,7 +32,6 @@ export function BottomPanel({ state, symbol, view, mark, decimals, onPosition, o
   const p = view?.position ?? null;
   const t = g ? tickUsd(g.market) : 0;
   const orders = live ? Object.entries(g.resting).map(([k, r]) => ({ k: Number(k), ...r })).sort((a, b) => b.priceTicks - a.priceTicks) : [];
-  const fills = [...(g?.fills ?? [])].sort((a, b) => b.t - a.t);
   const hasPos = size !== null && size !== 0;
 
   return (
@@ -86,19 +89,30 @@ export function BottomPanel({ state, symbol, view, mark, decimals, onPosition, o
           ))}
         {tab === "fills" &&
           (fills.length ? (
-            <Table head={["Time", "Side", "Price", "Amount", "Note"]}>
-              {fills.slice(0, 50).map((f, i) => (
-                <tr key={`${f.t}:${i}`} className="border-t border-border">
-                  <td className="py-2 text-muted">{time(f.t)}</td>
-                  <td className={f.side === "buy" ? "text-up" : "text-down"}>{f.side === "buy" ? "Buy" : "Sell"}</td>
-                  <td>{price(f.priceTicks * t, decimals)}</td>
-                  <td>{amount(lotsToBase(f.lots, g!.market), mark)} {symbol}</td>
-                  <td className="text-muted">{fillNote(f, (ticks) => price(ticks * t, decimals))}</td>
-                </tr>
-              ))}
-            </Table>
+            <>
+              {fillsError && <p className="pt-2 text-[12px] text-warning">Phoenix's fill history is unavailable ({fillsError}): showing the bot's own records only.</p>}
+              <Table head={["Time", "Side", "Price", "Amount", "Fee", "Note"]}>
+                {fills.slice(0, 50).map((f) => (
+                  <tr key={f.key} className="border-t border-border">
+                    <td className="py-2 text-muted" title={f.source === "phoenix" ? "Block time" : "Not indexed by Phoenix yet: the bot's time"}>
+                      {time(f.t)}
+                    </td>
+                    <td className={f.side === "buy" ? "text-up" : "text-down"}>{f.side === "buy" ? "Buy" : "Sell"}</td>
+                    <td>{price(f.price, decimals)}</td>
+                    <td>
+                      {amount(f.size, f.price)} {symbol}
+                    </td>
+                    <td className="text-muted">{f.fee === null ? "--" : usd(f.fee)}</td>
+                    <td className="text-muted">
+                      {f.note}
+                      {f.source === "bot" && <span className="text-faint"> · not indexed yet</span>}
+                    </td>
+                  </tr>
+                ))}
+              </Table>
+            </>
           ) : (
-            <Empty>No fills yet</Empty>
+            <Empty>{fillsError ? `No fills recorded by the bot; Phoenix's history is unavailable (${fillsError})` : `No fills on ${symbol} yet`}</Empty>
           ))}
       </div>
     </section>

@@ -24,6 +24,10 @@ export interface EngineDeps {
   readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
   /** Asks for a book check soon (main runs one about 2 s later; repeated asks collapse into one). */
   requestCheck(): void;
+  /** Something the operator must see: shown in red on the page until dismissed. */
+  alert?(kind: "close-failed" | "close-unconfirmed", message: string): void;
+  /** A book check found `n` fills the stream had not reported since the last look at `sinceMs`. */
+  missedFills?(n: number, sinceMs: number): void;
   /** Anything the page shows changed: the grid, the log or the view. */
   changed?(): void;
   save(s: GridState | null): void;
@@ -51,6 +55,8 @@ export class Engine {
   private checkedSlot = 0;
   /** Slot of our last confirmed place or cancel: a book read older than it can't show that order. */
   private txSlot = 0;
+  /** When the grid's state was last known to match the chain: its start, or the last book check. */
+  private lastLookAt = 0;
   private view: { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null } = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
 
   constructor(private readonly deps: EngineDeps) {}
@@ -76,7 +82,7 @@ export class Engine {
       const g = this.grid;
       if (!f || f.lots <= 0 || !g || g.config.symbol !== symbol) return;
       const avgTicks = f.quoteUsd / (f.lots / 10 ** g.market.baseLotsDecimals) / usdPerTick(g.market);
-      this.addFills([{ t: this.deps.now(), side: f.side, priceTicks: Math.round(avgTicks * 1e6) / 1e6, lots: f.lots, counter: null, via: "close" }]);
+      this.addFills([{ t: this.deps.now(), side: f.side, priceTicks: Math.round(avgTicks * 1e6) / 1e6, lots: f.lots, counter: null, via: "close", sig: signature }]);
       this.save();
     } catch (e) {
       this.log(`could not read the close's fill price: ${msg(e)}`);
@@ -154,6 +160,7 @@ export class Engine {
       if (base.positionLots !== 0) this.log(`existing position of ${this.lotsTextFor(market, base.positionLots)} is the grid's starting point`);
       this.grid = g;
       this.checkedSlot = 0;
+      this.lastLookAt = this.deps.now();
       this.save();
       this.log(`start ${cfg.symbol} ${cfg.lower}–${cfg.upper}, ${cfg.levels} levels, ${this.lotsText(g.sizeLots)} per order, mark ${mark}`);
       const signature = await this.execute(initialActions(g));
@@ -219,9 +226,11 @@ export class Engine {
       if (!r.ok) {
         if (r.mayLand) {
           this.log(`close sent but unconfirmed: ${r.error}. It may still land: check the position before retrying.`);
+          this.deps.alert?.("close-unconfirmed", `Close of ${this.lotsText(lots)} ${symbol} sent but not confirmed (${r.error}). It may still land: check the position before retrying.`);
           return { error: r.error, mayLand: true };
         }
         this.log(`close failed: ${r.error}. The position is unchanged.`);
+        this.deps.alert?.("close-failed", `Close of ${this.lotsText(lots)} ${symbol} failed: ${r.error}. The position is still open.`);
         return { error: r.error };
       }
       this.txSlot = Math.max(this.txSlot, r.slot);
@@ -255,7 +264,7 @@ export class Engine {
       const s0 = this.grid;
       const r = applyFill(s0, f);
       const placed = r.actions.find((a): a is PlaceAction => a.kind === "place");
-      const record = { t: this.deps.now(), side: f.side, priceTicks: f.priceTicks, lots: f.lots, counter: placed ? { side: placed.side, priceTicks: placed.priceTicks } : null };
+      const record = { t: this.deps.now(), side: f.side, priceTicks: f.priceTicks, lots: f.lots, counter: placed ? { side: placed.side, priceTicks: placed.priceTicks } : null, sig: f.seq.split(":")[0]! };
       this.grid = r.state === this.grid ? r.state : { ...r.state, fills: [...(r.state.fills ?? []), record].slice(-KEEP_FILLS) };
       if (f.positionAfterLots !== undefined) {
         // the event says where the position stands: show it without a read, and check now if the grid can't explain it
@@ -302,10 +311,13 @@ export class Engine {
       }
       this.checkedSlot = Math.max(this.checkedSlot, slot);
       this.grid = r.state;
+      const since = this.lastLookAt;
+      this.lastLookAt = this.deps.now();
       if (r.state.e !== g.e) {
         const m = missedFills(g, r.state, this.deps.now());
+        this.deps.missedFills?.(m.records.length, since);
         this.grid = { ...this.grid, roundTrips: this.grid.roundTrips + m.roundTrips, spreadUsd: this.grid.spreadUsd + m.spreadUsd };
-        this.addFills(m.records);
+        this.addFills(m.records.map((r) => ({ ...r, since })));
         this.log(`book check: fills the stream missed, grid moved from level ${g.e} to ${r.state.e}`);
       }
       this.save();
