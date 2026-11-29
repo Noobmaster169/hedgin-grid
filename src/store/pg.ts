@@ -36,6 +36,8 @@ export function openDb(url: string): Db {
     connectionTimeoutMillis: 10_000,
     query_timeout: 30_000,
     keepAlive: true,
+    // a connection whose network silently went away is noticed in seconds, not after the OS default of hours
+    keepAliveInitialDelayMillis: 10_000,
     // Commits do not wait for the WAL flush. A commit is still atomic and still survives a crash of the bot
     // process; only an operating-system or Postgres crash can lose the last fraction of a second of commits,
     // and then the database is merely behind the chain, which is the case every book check already corrects
@@ -229,56 +231,83 @@ export async function lockAccount(db: Db, accountId: number): Promise<AccountLoc
 }
 
 export interface HoldOptions {
-  /** Called once when the lock is lost and could not be taken again: the process must stop trading. */
+  /** Called once when the lock is lost for good: the process must stop trading. */
   onGone(e: Error): void;
   log(msg: string): void;
   sleep?(ms: number): Promise<void>;
-  /** Attempts to take the lock again, `everyMs` apart (default 15 × 2 s: 30 s). */
-  tries?: number;
+  now?(): number;
+  /** How long, from the loss, the lock is tried for (default 30 s), one attempt every `everyMs` (2 s). */
+  windowMs?: number;
   everyMs?: number;
 }
 
+/** The account's lock for the life of the process. */
+export interface HeldLock {
+  /** True while the lock is held: false from the moment it is lost until it is taken again. */
+  held(): boolean;
+  release(): Promise<void>;
+}
+
 /**
- * The account's lock for as long as the process runs. When its connection is lost, it is taken again
- * every 2 s for up to 30 s (and the new one watched the same way); if that fails, `onGone`. Null when
- * another process holds the lock at the start.
+ * The account's lock for as long as the process runs. When its connection is lost, `held()` turns false and
+ * the lock is tried again every 2 s until 30 s after the loss (by the clock: an attempt that hangs is cut
+ * off at the deadline). Retaken, it is watched the same way. `onGone` when another process holds it (at the
+ * first attempt that finds so) or when the window ends. Null when another process holds it at the start.
  */
-export async function holdAccountLock(db: Db, accountId: number, opts: HoldOptions): Promise<{ release(): Promise<void> } | null> {
+export async function holdAccountLock(db: Db, accountId: number, opts: HoldOptions): Promise<HeldLock | null> {
   const first = await lockAccount(db, accountId);
   if (!first) return null;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
-  const tries = opts.tries ?? 15;
+  const now = opts.now ?? Date.now;
+  const windowMs = opts.windowMs ?? 30_000;
   const everyMs = opts.everyMs ?? 2_000;
   let current: AccountLock | null = first;
   let released = false;
+  /** Gives up an attempt still running at the deadline; a lock it gets later is let go at once. */
+  const attempt = async (deadline: number): Promise<AccountLock | null | "late"> => {
+    const pending = lockAccount(db, accountId);
+    let timer: NodeJS.Timeout | undefined;
+    const late = new Promise<"late">((r) => (timer = setTimeout(() => r("late"), Math.max(0, deadline - now()))));
+    try {
+      const r = await Promise.race([pending, late]);
+      if (r === "late") void pending.then((l) => l?.release()).catch(() => undefined);
+      return r;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   const watch = (lock: AccountLock) => {
     void lock.lost.then(async (e) => {
       if (released || current !== lock) return;
       current = null;
       await lock.release();
       opts.log(`lost the lock on account ${accountId} (${e.message}); taking it again`);
+      const deadline = now() + windowMs;
       let last: Error = e;
-      for (let i = 0; i < tries; i++) {
-        await sleep(everyMs);
+      while (now() < deadline) {
+        await sleep(Math.min(everyMs, Math.max(0, deadline - now())));
         if (released) return;
         try {
-          const again = await lockAccount(db, accountId);
-          if (again && released) return void (await again.release());
-          if (again) {
-            current = again;
-            opts.log(`took the lock on account ${accountId} again`);
-            return watch(again);
+          const again = await attempt(deadline);
+          if (released) return void (again && again !== "late" && (await again.release()));
+          if (again === "late") break;
+          if (again === null) {
+            // another process has it: it may be trading the vault now, so this one stops at once
+            return opts.onGone(new Error(`another process took the lock on account ${accountId}`));
           }
-          last = new Error(`another process holds account ${accountId}'s lock`);
+          current = again;
+          opts.log(`took the lock on account ${accountId} again`);
+          return watch(again);
         } catch (err) {
           last = err instanceof Error ? err : new Error(String(err));
         }
       }
-      if (!released) opts.onGone(last);
+      if (!released) opts.onGone(new Error(`could not take the lock on account ${accountId} again within ${windowMs / 1000} s: ${last.message}`));
     });
   };
   watch(first);
   return {
+    held: () => current !== null && !released,
     release: async () => {
       released = true;
       const lock = current;

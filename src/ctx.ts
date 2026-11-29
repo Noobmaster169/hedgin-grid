@@ -25,7 +25,10 @@ export interface Ctx {
   exchange(): Promise<PhoenixExchange>;
   /** The blockhash, fees and compute units already known, so a counter order is sent with no call first. */
   hot: HotPath;
-  /** Simulates, signs, sends and confirms one transaction (purpose from its label, its polls `confirm`). */
+  /**
+   * Simulates, signs, sends and confirms one transaction (purpose from its label, its polls `confirm`).
+   * While `maySend` is false: a `failed` outcome with no signature, and nothing is built or sent.
+   */
   send(req: TxRequest): Promise<TxOutcome>;
 }
 
@@ -44,8 +47,13 @@ function loadSigner(config: Config, env: Env): Keypair {
   throw new ConfigError("No signing key: set DELEGATE_PRIVATE_KEY in .env");
 }
 
-/** Builds everything without a network call; `usage` is where the meter writes finished minutes. */
-export function createCtx(configPath: string, envPath: string, usage: UsageSink): Ctx {
+export const NOT_HOLDING_LOCK = "not sending: this process does not hold the lock on the vault";
+
+/**
+ * Builds everything without a network call; `usage` is where the meter writes finished minutes. `maySend`:
+ * false while this process does not hold the vault's lock; `send` then sends nothing (see `Ctx.send`).
+ */
+export function createCtx(configPath: string, envPath: string, usage: UsageSink, maySend: () => boolean = () => true): Ctx {
   const env = readEnvFile(envPath, process.env);
   const config = loadConfig(configPath, env);
   const meter = new Meter({ sink: usage, pricing: config.pricing });
@@ -77,6 +85,8 @@ export function createCtx(configPath: string, envPath: string, usage: UsageSink)
         return { program: getProgram(conn), vault, signer: signer.publicKey, delegate: a.signerIsAuthority ? null : delegatePda(vault, signer.publicKey) };
       })),
     exchange: () => (exchange ??= meter.withPurpose("startup", () => loadPhoenixExchange(conn))),
-    send: (req) => meter.withPurpose(purposeOf(req.label), () => sendTx({ io, signer, dryRun: false, hot }, req)),
+    // without the lock nothing is built, simulated or sent; with no signature the engine knows it did not
+    // land, and its book check repairs once sending resumes
+    send: async (req) => (maySend() ? meter.withPurpose(purposeOf(req.label), () => sendTx({ io, signer, dryRun: false, hot }, req)) : { kind: "failed", error: NOT_HOLDING_LOCK }),
   };
 }

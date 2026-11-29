@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Engine } from "../../src/engine.js";
 import { engineStore } from "../../src/store/engineStore.js";
-import { AccountLocked, openStore, type OpenedStore } from "../../src/store/open.js";
+import { AccountLocked, DatabaseUnreachable, openStore, type OpenedStore } from "../../src/store/open.js";
 import { type Db, migrate, openDb } from "../../src/store/pg.js";
 import { PgStore } from "../../src/store/pgStore.js";
 import { CFG, fakeExchange, T } from "../fakeExchange.js";
@@ -63,6 +63,24 @@ describe.skipIf(!URL)("the service on Postgres", () => {
     expect(again.accountId).toBe(first.accountId);
   });
 
+  it("a database that cannot be reached at startup is one line, with nothing left open", async () => {
+    const err = await openStore("postgres://nobody:secret@127.0.0.1:1/none", { vault: "v", trader: "t", signer: "s" }, quiet).then(
+      (o) => (opened.push(o), null),
+      (e: unknown) => e,
+    );
+    expect(err).toBeInstanceOf(DatabaseUnreachable);
+    expect((err as Error).message).toMatch(/^cannot reach the database \(DATABASE_URL\): .*ECONNREFUSED/);
+    expect((err as Error).message).not.toMatch(/secret/);
+  });
+
+  it("the store says whether the lock is held", async () => {
+    const o = await open("vault-held");
+    expect(o.held()).toBe(true);
+    await o.close();
+    opened.splice(opened.indexOf(o), 1);
+    expect(o.held()).toBe(false);
+  });
+
   it("kill and restart: the grid resumes from Postgres with no duplicate order", async () => {
     const o = await open("vault-restart");
     const { x, deps } = fakeExchange();
@@ -117,7 +135,9 @@ describe.skipIf(!URL)("the service on Postgres", () => {
       "select pg_terminate_backend(pid) from pg_stat_activity where application_name = $1 and pid not in (select pid from pg_locks where locktype = 'advisory')",
       [`svc_${schema}`],
     );
-    await sleep(100);
+    // the pool has noticed: its killed idle connections are gone from it
+    for (let i = 0; i < 200 && o.db.pool.idleCount > 0; i++) await sleep(10);
+    expect(o.db.pool.idleCount).toBe(0);
     // a check finds the fill on the chain and places its counter order once its save commits
     await e.check();
     expect(e.state().grid?.e).toBe(9);

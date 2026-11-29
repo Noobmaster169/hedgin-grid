@@ -176,7 +176,9 @@ describe.skipIf(!URL)("Postgres store", () => {
   });
 
   it("a migration whose connection is killed rejects, and the process does not crash", async () => {
-    const own = openDb(inSchema);
+    // its own application name: other test files migrate at the same time and wait on the same lock
+    const app = `migrate_${schema}`;
+    const own = openDb(`${URL}?application_name=${app}&options=${encodeURIComponent(`-c search_path=${schema}`)}`);
     const blocker = await admin.pool.connect();
     try {
       // holds the migrate lock, so migrate waits on it with its client checked out
@@ -185,7 +187,7 @@ describe.skipIf(!URL)("Postgres store", () => {
       let pid: number | undefined;
       for (let i = 0; i < 50 && pid === undefined; i++) {
         await new Promise((r) => setTimeout(r, 20));
-        pid = (await admin.pool.query("select pid from pg_stat_activity where wait_event_type = 'Lock' and query like '%perps-grid:migrate%' limit 1")).rows[0]?.pid;
+        pid = (await admin.pool.query("select pid from pg_stat_activity where wait_event_type = 'Lock' and application_name = $1 limit 1", [app])).rows[0]?.pid;
       }
       expect(pid).toBeDefined();
       await kill(pid!);
@@ -197,43 +199,50 @@ describe.skipIf(!URL)("Postgres store", () => {
     }
   });
 
-  it("holdAccountLock takes the lock again when its connection is killed", async () => {
+  const until = async (cond: () => boolean | Promise<boolean>) => {
+    for (let i = 0; i < 200 && !(await cond()); i++) await new Promise((r) => setTimeout(r, 10));
+    expect(await cond()).toBe(true);
+  };
+
+  it("holdAccountLock is not held from the moment its connection is killed until it takes the lock again", async () => {
     const gone: Error[] = [];
     const logs: string[] = [];
-    const held = await holdAccountLock(db, lockKey, { onGone: (e) => gone.push(e), log: (m) => logs.push(m), sleep: () => new Promise((r) => setTimeout(r, 20)), tries: 10 });
+    // each wait before an attempt is let go by the test, so the gap without the lock can be looked at
+    const gates: (() => void)[] = [];
+    const sleep = () => new Promise<void>((r) => gates.push(r));
+    const held = await holdAccountLock(db, lockKey, { onGone: (e) => gone.push(e), log: (m) => logs.push(m), sleep });
     expect(held).not.toBeNull();
     try {
+      expect(held!.held()).toBe(true);
       const [first] = await lockHolders(lockKey);
       await kill(first!);
-      let now: number[] = [];
-      for (let i = 0; i < 100 && !(now.length === 1 && now[0] !== first); i++) {
-        await new Promise((r) => setTimeout(r, 20));
-        now = await lockHolders(lockKey);
-      }
+      await until(() => gates.length === 1);
+      expect(held!.held()).toBe(false);
+      expect(logs.join("\n")).toMatch(/lost the lock/);
+      gates.shift()!();
+      await until(() => held!.held());
+      const now = await lockHolders(lockKey);
       expect(now).toHaveLength(1);
       expect(now[0]).not.toBe(first);
-      expect(gone).toEqual([]);
-      expect(logs.join("\n")).toMatch(/lost the lock/);
       // the new handle is watched too
       await kill(now[0]!);
-      let again: number[] = [];
-      for (let i = 0; i < 100 && !(again.length === 1 && again[0] !== now[0]); i++) {
-        await new Promise((r) => setTimeout(r, 20));
-        again = await lockHolders(lockKey);
-      }
-      expect(again).toHaveLength(1);
+      await until(() => gates.length === 1);
+      expect(held!.held()).toBe(false);
+      gates.shift()!();
+      await until(() => held!.held());
       expect(gone).toEqual([]);
     } finally {
       await held!.release();
     }
+    expect(held!.held()).toBe(false);
     expect(await lockHolders(lockKey)).toEqual([]);
   });
 
-  it("holdAccountLock gives up when another process took the lock meanwhile", async () => {
+  it("holdAccountLock gives up at the first attempt that finds another process holding the lock", async () => {
     const other = openDb(inSchema);
     let gone: Error | null = null;
-    let tries = 0;
-    const held = await holdAccountLock(db, lockKey, { onGone: (e) => (gone = e), log: () => undefined, sleep: async () => void tries++, tries: 3 });
+    let attempts = 0;
+    const held = await holdAccountLock(db, lockKey, { onGone: (e) => (gone = e), log: () => undefined, sleep: async () => void attempts++ });
     try {
       const [first] = await lockHolders(lockKey);
       // the other process waits for the lock and gets it the moment our connection dies
@@ -241,12 +250,48 @@ describe.skipIf(!URL)("Postgres store", () => {
       await new Promise((r) => setTimeout(r, 50));
       await kill(first!);
       await theirs;
-      for (let i = 0; i < 100 && !gone; i++) await new Promise((r) => setTimeout(r, 20));
-      expect(gone).toBeInstanceOf(Error);
-      expect(tries).toBe(3);
+      await until(() => gone !== null);
+      expect(gone!.message).toMatch(/another process took the lock/);
+      expect(attempts).toBe(1);
+      expect(held!.held()).toBe(false);
     } finally {
       await held!.release();
       await other.close();
+    }
+  });
+
+  it("holdAccountLock tries for 30 s by the clock while the database cannot be reached, then gives up", async () => {
+    const own = openDb(inSchema);
+    let gone: Error | null = null;
+    let clock = 0;
+    let attempts = 0;
+    let closePool!: () => void;
+    const poolClosed = new Promise<void>((r) => (closePool = r));
+    const held = await holdAccountLock(own, lockKey, {
+      onGone: (e) => (gone = e),
+      log: () => undefined,
+      now: () => clock,
+      // each wait moves the clock by what it was asked for; the first waits for the pool to be closed
+      sleep: async (ms) => {
+        await poolClosed;
+        clock += ms;
+        attempts++;
+      },
+    });
+    try {
+      const [first] = await lockHolders(lockKey);
+      await kill(first!);
+      await until(() => !held!.held());
+      // the database is gone for this process: every attempt fails
+      await own.close();
+      closePool();
+      await until(() => gone !== null);
+      expect(gone!.message).toMatch(/within 30 s/);
+      expect(attempts).toBe(15);
+      expect(clock).toBe(30_000);
+      expect(held!.held()).toBe(false);
+    } finally {
+      await held!.release();
     }
   });
 

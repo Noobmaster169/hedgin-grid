@@ -13,7 +13,7 @@ import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
 import { Alerts, type EventKind } from "./alerts.js";
 import type { UsageSink } from "./meter.js";
 import { engineStore } from "./store/engineStore.js";
-import { AccountLocked, openStore } from "./store/open.js";
+import { AccountLocked, DatabaseUnreachable, openStore } from "./store/open.js";
 import type { Store } from "./store/store.js";
 import { WriteQueue } from "./store/writeQueue.js";
 import { CheckScheduler, LiveHub } from "./live.js";
@@ -43,7 +43,9 @@ async function main() {
     return db;
   };
   const usage: UsageSink = { add: async (rows) => store().addUsage(rows), since: async (ms) => store().usageSince(ms) };
-  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"), usage);
+  // nothing goes to the chain unless this process holds the vault's lock (and is not shutting down)
+  let maySend = (): boolean => false;
+  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"), usage, () => maySend());
   const { meter, conn, config } = ctx;
   const trader = phoenixTraderAddress(ctx.vault);
   const vault = ctx.vault.toBase58();
@@ -58,6 +60,8 @@ async function main() {
   });
   db = opened.store;
   const { accountId } = opened;
+  let stopping = false;
+  maySend = () => !stopping && opened.held();
   /** Log lines and RPC usage: written in order, off the engine's path; a failure is only logged. */
   const writes = new WriteQueue((msg) => console.error(stamp(msg)));
   await meter.load();
@@ -182,6 +186,8 @@ async function main() {
 
   /** The stream runs exactly while a grid starts or runs. */
   function syncStream() {
+    // shutting down: the stream stays closed
+    if (stopping) return;
     const g = engine.state().grid;
     // from the moment a grid starts, before its trader id is known: fills that land while Start is still
     // placing orders wait in the engine's queue instead of being found by the first book check
@@ -216,21 +222,24 @@ async function main() {
 
   await engine.resume();
   syncStream();
-  setInterval(() => void engine.check().then(syncStream, (e) => console.error("book check failed:", e)), config.bookCheckSeconds * 1000);
+  /** Stopped first on shutdown. */
+  const timers: NodeJS.Timeout[] = [];
+  const every = (ms: number, fn: () => void) => void timers.push(setInterval(fn, ms));
+  every(config.bookCheckSeconds * 1000, () => void engine.check().then(syncStream, (e) => console.error("book check failed:", e)));
   // finished minutes of RPC usage, once a minute (a failed write is retried the next minute)
   const flush = (final = false) => writes.push("RPC usage", () => meter.flush(final));
-  setInterval(() => flush(), 60_000);
+  every(60_000, () => flush());
   // a stream outage becomes an alert after 2 minutes: push when the list changes, with no change to trigger it
   let alertIds = "";
-  setInterval(() => {
+  every(15_000, () => {
     const ids = alertList().map((a) => a.id).join(",");
     if (ids !== alertIds) hub.changed();
     alertIds = ids;
-  }, 15_000);
+  });
   // the page's "RPC ~$x/mo" figure, refreshed once a minute and pushed (no page polling)
   const projectRpc = () => hub.setRpcProjected(meter.report("24h").projected30dUsd);
   projectRpc();
-  setInterval(projectRpc, 60_000);
+  every(60_000, projectRpc);
 
   const server = createServer({
     state: async () => snapshot(),
@@ -267,10 +276,13 @@ async function main() {
 
   // the last RPC usage and log lines, then the lock (the pool waits for its connection), then the pool.
   // Orders stay on the book. A second signal, or a database that does not answer, exits at once
-  let stopping = false;
   const shutdown = () => {
     if (stopping) process.exit(0);
+    // nothing more is sent from here on: no timer, no stream, no send, before the lock is let go
     stopping = true;
+    for (const t of timers) clearInterval(t);
+    stream?.close();
+    stream = null;
     flush(true);
     const done = writes.idle().then(() => opened.close());
     void Promise.race([done, new Promise((r) => setTimeout(r, SHUTDOWN_MS))])
@@ -282,7 +294,7 @@ async function main() {
 }
 
 main().catch((e) => {
-  const refused = e instanceof ConfigError || e instanceof AccountLocked;
+  const refused = e instanceof ConfigError || e instanceof AccountLocked || e instanceof DatabaseUnreachable;
   console.error(refused ? e.message : e);
   process.exit(refused ? 2 : 1);
 });
