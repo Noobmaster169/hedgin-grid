@@ -6,6 +6,8 @@ export interface AccountSnapshot {
   positions: Map<number, number>;
 }
 
+const copy = (s: AccountSnapshot): AccountSnapshot => ({ ...s, positions: new Map(s.positions) });
+
 /** How long a snapshot serves later requests (at or below its slot) without a new read. */
 const FRESH_MS = 1_000;
 
@@ -23,7 +25,12 @@ export class AccountReader {
     private readonly now: () => number = Date.now,
   ) {}
 
+  /** Each caller gets its own copy: one changing its snapshot never changes another's. */
   read(minSlot: number): Promise<AccountSnapshot> {
+    return this.shared(minSlot).then(copy);
+  }
+
+  private shared(minSlot: number): Promise<AccountSnapshot> {
     const c = this.cached;
     if (c && c.s.slot >= minSlot && this.now() - c.at < FRESH_MS) return Promise.resolve(c.s);
     const shared = this.inflight.find((r) => r.minSlot >= minSlot);
@@ -45,6 +52,6 @@ export class AccountReader {
 
   /** The newest snapshot read, or null before the first one. */
   last(): AccountSnapshot | null {
-    return this.cached?.s ?? null;
+    return this.cached ? copy(this.cached.s) : null;
   }
 }

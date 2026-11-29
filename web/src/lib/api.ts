@@ -35,7 +35,7 @@ export interface LiveTrade { signature: string; t: number; blockTime?: number | 
 /** The bot's live feed: the fill stream's status ("off" while no grid runs) and its latest trades. */
 export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; streamSince?: number; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
 /** Shown in red under the header. Conditions (halt, stream down) clear by themselves; events need a dismiss. */
-export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered"; message: string; at: number | null; dismissible: boolean }
+export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid"; message: string; at: number | null; dismissible: boolean }
 export interface BotState {
   grid: GridStateJson | null;
   /** The engine's log lines. */

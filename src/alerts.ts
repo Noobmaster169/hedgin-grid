@@ -6,7 +6,7 @@
 import type { GridState } from "./grid.js";
 import type { Store } from "./store/store.js";
 
-export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered";
+export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid";
 export type EventKind = Exclude<AlertKind, "halt" | "stream-down">;
 /** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). */
 export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean }

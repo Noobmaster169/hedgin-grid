@@ -78,4 +78,17 @@ describe("AccountReader", () => {
     c.calls[1]!.resolve(snap(6));
     expect((await again).slot).toBe(6);
   });
+
+  it("one caller changing its snapshot changes no other caller's, nor the cache", async () => {
+    const c = chain();
+    const r = new AccountReader(c.read, () => 0);
+    const both = Promise.all([r.read(1), r.read(1)]);
+    c.calls[0]!.resolve(snap(5));
+    const [a, b] = await both;
+    a.positions.set(1, 999);
+    a.positions.set(2, 3);
+    expect(b.positions.get(1)).toBe(5);
+    expect((await r.read(5)).positions).toEqual(new Map([[1, 5]]));
+    expect(r.last()?.positions.get(2)).toBeUndefined();
+  });
 });

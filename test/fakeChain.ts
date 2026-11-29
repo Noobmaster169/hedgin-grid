@@ -52,10 +52,13 @@ export function fakeChain() {
       c.accountReads++;
       return { slot, collateralUsd: c.collateral, positions: new Map(Object.values(c.markets).map((x) => [x.market.assetId, x.position])) };
     },
-    deps(symbol: string): ChainDeps {
+    /** `marketOf`: the manager's resolver, called on every chain call as main's deps do. */
+    deps(symbol: string, resolve?: () => PerpMarket): ChainDeps {
       const x = c.markets[symbol]!;
+      const marketOf = resolve ?? (() => x.market);
       const own = (s: string) => {
         if (s !== symbol) throw new Error(`${symbol}'s deps called for ${s}`);
+        if (marketOf().symbol !== symbol) throw new Error(`${symbol}'s deps resolved ${marketOf().symbol}`);
         if (c.broken.has(symbol)) throw new Error(`${symbol} chain is broken`);
       };
       return {
@@ -117,7 +120,7 @@ export function manualTimers() {
   return { t, setTimer, fire, live: () => t.list.filter((x) => x.live) };
 }
 
-export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: Store; maxGrids?: number; accountId?: number; writes?: { push(what: string, write: () => Promise<void>): void } } = {}) {
+export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: Store; maxGrids?: number; accountId?: number; markets?: () => PerpMarket[]; writes?: { push(what: string, write: () => Promise<void>): void } } = {}) {
   const chain = o.chain ?? fakeChain();
   const store = o.store ?? new MemoryStore();
   await store.upsertMarkets([SOL, BTC], 0);
@@ -130,9 +133,9 @@ export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: S
   const mgr = new GridManager({
     store,
     accountId,
-    markets: () => [SOL, BTC],
+    markets: o.markets ?? (() => [SOL, BTC]),
     maxGrids: o.maxGrids ?? 5,
-    engineDeps: (symbol) => chain.deps(symbol),
+    engineDeps: (symbol, _id, market) => chain.deps(symbol, market),
     stream,
     account,
     hub,

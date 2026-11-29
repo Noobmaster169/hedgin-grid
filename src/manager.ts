@@ -20,8 +20,8 @@ interface Grid {
   /** Null until its first save created its row. */
   id: number | null;
   symbol: string;
-  orderbook: string | null;
-  assetId: number | null;
+  /** Its market as it was when the grid was created or resumed: used when a refreshed list no longer has it. */
+  market: PerpMarket | null;
   engine: Engine;
   feed: MarketFeed | null;
   /** The stored grid it resumes (null for a new one). */
@@ -57,7 +57,8 @@ export class GridManager {
       accountId: number;
       markets(): PerpMarket[];
       maxGrids: number;
-      engineDeps(symbol: string, gridId: () => number): ChainDeps;
+      /** `market()`: the market as the current list has it, else as the grid was created with; throws only when neither knows it. */
+      engineDeps(symbol: string, gridId: () => number, market: () => PerpMarket): ChainDeps;
       stream: FillStream;
       account: AccountReader;
       hub: LiveHub;
@@ -88,7 +89,7 @@ export class GridManager {
 
   private create(symbol: string, stored: StoredGrid | null): Grid {
     const m = this.o.markets().find((x) => x.symbol === symbol);
-    const g: Grid = { id: stored?.id ?? null, symbol, orderbook: m?.marketPubkey ?? null, assetId: m?.assetId ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false };
+    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false };
     g.engine = new Engine(this.deps(g));
     return g;
   }
@@ -99,7 +100,7 @@ export class GridManager {
       if (s !== g.symbol) throw new Error(`the ${g.symbol} grid asked about ${s}`);
     };
     return {
-      ...this.o.engineDeps(g.symbol, () => g.id ?? 0),
+      ...this.o.engineDeps(g.symbol, () => g.id ?? 0, () => this.marketOf(g)),
       save: async (s, sync) => {
         if (g.id !== null) return store.saveGrid(g.id, s, sync);
         try {
@@ -113,19 +114,14 @@ export class GridManager {
       // every position read of every grid is the account's one shared read
       readPosition: async (s, minSlot) => {
         mine(s);
-        if (g.assetId === null) throw new Error(`unknown market ${g.symbol}`);
+        const { assetId } = this.marketOf(g);
         const a = await account.read(minSlot);
-        return { positionLots: a.positions.get(g.assetId) ?? 0, collateralUsd: a.collateralUsd, slot: a.slot };
+        return { positionLots: a.positions.get(assetId) ?? 0, collateralUsd: a.collateralUsd, slot: a.slot };
       },
       // a grid's Start is checked against what the other grids hold
       allocated: () => this.allocated() - this.share(g),
       requestCheck: () => g.feed?.checkSoon(),
-      log: (l) => {
-        this.print(`${new Date(l.t).toISOString()} [${l.kind}] ${g.symbol} #${g.id ?? "-"}: ${l.msg}`);
-        // a line from before the grid's row exists has no grid to belong to: output only
-        const id = g.id;
-        if (id !== null) this.o.writes.push("a log line", () => store.addEvent(id, l.kind, l.msg, l.t));
-      },
+      log: (l) => this.event(g, l.kind, l.msg, l.t),
       alert: (kind, message) => this.raise(kind, message, g),
       // missed during an outage is expected; missed while the stream was live means it can't read some fills
       missedFills: (n, since) => {
@@ -138,6 +134,19 @@ export class GridManager {
         this.sync();
       },
     };
+  }
+
+  private marketOf(g: Grid): PerpMarket {
+    const m = this.o.markets().find((x) => x.symbol === g.symbol) ?? g.market;
+    if (!m) throw new Error(`unknown market ${g.symbol}`);
+    return m;
+  }
+
+  /** A line of the grid's log: printed, and stored as its event once its row exists. */
+  private event(g: Grid, kind: string, message: string, t = Date.now()) {
+    this.print(`${new Date(t).toISOString()} [${kind}] ${g.symbol} #${g.id ?? "-"}: ${message}`);
+    const id = g.id;
+    if (id !== null) this.o.writes.push("a log line", () => this.o.store.addEvent(id, kind, message, t));
   }
 
   private raise(kind: Parameters<Alerts["raise"]>[0], message: string, g: Grid) {
@@ -186,10 +195,10 @@ export class GridManager {
           soonMs: this.o.soonMs,
           setTimer: this.o.setTimer,
           onTrades: (t) => this.o.hub.addTrades(g.symbol, t),
-          log: (m) => this.print(`${new Date().toISOString()} [error] ${m}`),
+          log: (m) => this.event(g, "error", m),
         });
       });
-      const subs = want.flatMap((g) => (g.orderbook ? [{ symbol: g.symbol, orderbook: g.orderbook }] : []));
+      const subs = want.flatMap((g) => (g.market ? [{ symbol: g.symbol, orderbook: g.market.marketPubkey }] : []));
       const key = JSON.stringify(subs);
       if (key !== this.streamKey) {
         this.streamKey = key;
@@ -222,7 +231,7 @@ export class GridManager {
   }
 
   private async resumeNow(): Promise<void> {
-    const rows = await this.o.store.loadGrids(this.o.accountId, ["starting", "running", "halted"]);
+    const rows = await this.closeExtras(await this.o.store.loadGrids(this.o.accountId, ["starting", "running", "halted"]));
     this.resuming = true;
     try {
       const gs = rows.map((r) => this.create(r.state.config.symbol, r));
@@ -233,6 +242,34 @@ export class GridManager {
       this.resuming = false;
     }
     this.sync();
+  }
+
+  /**
+   * One grid per market: of several rows stored for one market, the starting or running one (else the newest)
+   * is kept; each other is stored as stopped without touching the market, so the kept grid's orders stay.
+   */
+  private async closeExtras(rows: StoredGrid[]): Promise<StoredGrid[]> {
+    const keep = new Map<string, StoredGrid>();
+    const rank = (r: StoredGrid) => [FOLLOWED.includes(r.state.status) ? 1 : 0, r.id];
+    for (const r of rows) {
+      const k = keep.get(r.state.config.symbol);
+      const [a, b] = [rank(r), k && rank(k)];
+      if (!b || a[0]! > b[0]! || (a[0] === b[0] && a[1]! > b[1]!)) keep.set(r.state.config.symbol, r);
+    }
+    for (const r of rows) {
+      const k = keep.get(r.state.config.symbol)!;
+      if (k === r) continue;
+      const g: Grid = { id: r.id, symbol: k.state.config.symbol, market: null, engine: null as unknown as Engine, feed: null, stored: r, liveExists: false, ending: true };
+      const text = `two grids were stored for ${g.symbol}: #${r.id} was closed without touching the market; #${k.id} continues`;
+      try {
+        await this.o.store.saveGrid(r.id, { ...r.state, status: "stopped", stoppedBy: "user" }, r.sync);
+        this.event(g, "stop", text);
+        this.raise("duplicate-grid", text, g);
+      } catch (e) {
+        this.event(g, "error", `could not close #${r.id}, a second grid stored for ${g.symbol} (left out; tried again at the next start): ${msg(e)}`);
+      }
+    }
+    return rows.filter((r) => keep.get(r.state.config.symbol) === r);
   }
 
   start(cfg: GridConfig): Promise<{ ok: true; id: number } | { error: string }> {
@@ -275,7 +312,12 @@ export class GridManager {
     const g = this.create(sym, row);
     await g.engine.resume();
     if (g.engine.state().grid?.status === "halted") await g.engine.stop().catch((e) => this.print(`${new Date().toISOString()} [error] ${sym} #${row.id}: could not stop the unfinished start: ${msg(e)}`));
-    if (g.engine.state().grid?.status !== "stopped") return { error: `a previous start on ${sym} did not finish and could not be cleared yet (see the log); press Start again to retry` };
+    if (g.engine.state().grid?.status !== "stopped") {
+      // kept as a halted grid: it holds its market until its Stop clears it
+      this.grids.push(g);
+      this.sync();
+      return { error: `a previous start on ${sym} did not finish and could not be cancelled yet; clear the halted ${sym} grid` };
+    }
     return { error: `a previous start on ${sym} did not finish and was cancelled; press Start again` };
   }
 

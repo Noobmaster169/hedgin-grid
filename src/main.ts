@@ -83,11 +83,6 @@ async function main() {
       console.error(stamp(`market list refresh failed (the old list stays): ${e instanceof Error ? e.message : String(e)}`));
     }
   };
-  const marketOf = (symbol: string): PerpMarket => {
-    const m = markets.find((x) => x.symbol === symbol);
-    if (!m) throw new Error(`unknown market ${symbol}`);
-    return m;
-  };
   /** Shown in red under the page's header: a halt, a long stream outage, missed fills, a failed close. */
   const alerts = new Alerts(store(), accountId, (msg) => console.error(stamp(msg)));
   await alerts.load();
@@ -110,18 +105,18 @@ async function main() {
   const account = new AccountReader((minSlot) => meter.withPurpose("position", () => readAccount(conn, trader, ex, ctx.signer.publicKey, minSlot)));
 
   /** What reaches the chain for one market's grid; Ctx.send is called only here (place, cancel all, close). */
-  const engineDeps = (symbol: string, _gridId: () => number): ChainDeps => {
+  const engineDeps = (symbol: string, _gridId: () => number, marketOf: () => PerpMarket): ChainDeps => {
     const own = (s: string) => {
       if (s !== symbol) throw new Error(`the ${symbol} grid's deps were asked about ${s}`);
-      return marketOf(symbol);
+      return marketOf();
     };
-    const book = () => new PublicKey(marketOf(symbol).marketPubkey);
+    const book = () => new PublicKey(marketOf().marketPubkey);
     return {
       now: Date.now,
       market: async (s) => own(s),
       // every call is counted against its market (a send's own purpose comes from its label)
       mark: (s) => meter.withPurpose("startup", () => readMark(conn, ex, own(s)), symbol),
-      place: (actions, opts) => meter.withPurpose("place-order", async () => placeResult(await ctx.send(await placeLimitTx(await ctx.ix(), ex, marketOf(symbol), actions, opts))), symbol),
+      place: (actions, opts) => meter.withPurpose("place-order", async () => placeResult(await ctx.send(await placeLimitTx(await ctx.ix(), ex, marketOf(), actions, opts))), symbol),
       resolveTraderId: (s, sig) => meter.withPurpose("startup", () => (own(s), resolveTraderId(conn, sig, trader, book())), symbol),
       cancelAll: (s) =>
         meter.withPurpose(

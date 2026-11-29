@@ -27,7 +27,7 @@ export class MarketFeed {
       symbol: string;
       engine: Pick<Engine, "onFill" | "onPrice" | "check">;
       checkEveryMs: number;
-      /** When the first periodic check runs after the feed is created; 0 = one full period (the phase is the same). */
+      /** When the first periodic check runs after the feed is created (0: at once). */
       offsetMs: number;
       /** How long after the first early-check request the check runs (repeated requests collapse). Default 2 s. */
       soonMs?: number;
@@ -37,7 +37,7 @@ export class MarketFeed {
     },
   ) {
     this.setTimer = o.setTimer ?? realTimer;
-    this.schedule(o.offsetMs > 0 ? o.offsetMs : o.checkEveryMs);
+    this.schedule(o.offsetMs);
   }
 
   private schedule(ms: number) {

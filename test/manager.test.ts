@@ -3,7 +3,8 @@ import type { GridConfig, PlaceAction } from "../src/grid.js";
 import type { GridManager } from "../src/manager.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
 import { CFG, T } from "./fakeExchange.js";
-import { flush, setup } from "./fakeChain.js";
+import { buildGrid, type GridState } from "../src/grid.js";
+import { BTC, SOL, flush, setup } from "./fakeChain.js";
 
 const cfg = (symbol: string, over: Partial<GridConfig> = {}): GridConfig => ({ ...CFG, symbol, ...over });
 const placesOf = (p: PlaceAction[]) => p.map((a) => `${a.side}@${a.level}`);
@@ -71,6 +72,10 @@ describe("GridManager", () => {
     const { mgr } = await setup();
     expect(await mgr.start(cfg("ETH"))).toEqual({ error: "unknown market ETH" });
     mgr.close();
+    const inactive = await setup({ markets: () => [SOL, { ...BTC, active: false }] });
+    expect(await inactive.mgr.start(cfg("BTC"))).toEqual({ error: "market BTC is not active" });
+    expect(inactive.chain.markets.BTC!.cancels).toBe(0);
+    inactive.mgr.close();
   });
 
   it("the grid count is capped at maxGrids", async () => {
@@ -245,7 +250,7 @@ describe("GridManager", () => {
     expect(chain.markets.BTC!.placed).toHaveLength(placed.BTC);
     expect(second.stream.sets).toEqual([["BTC", "SOL"]]);
     // staggered: the two periodic checks half a period apart
-    expect(second.timers.live().filter((t) => t.ms !== 2_000).map((t) => t.ms).sort()).toEqual([150_000, 300_000]);
+    expect(second.timers.live().filter((t) => t.ms !== 2_000).map((t) => t.ms).sort((a, b) => a - b)).toEqual([0, 150_000]);
     second.mgr.close();
   });
 
@@ -318,6 +323,90 @@ describe("GridManager", () => {
     await flush();
     const events = await store.events(r.id, { limit: 50 });
     expect(events.map((e) => e.message).join("\n")).toMatch(/orders placed; trader id 7/);
+    mgr.close();
+  });
+
+  it("an unfinished start whose clearing fails is kept as a halted grid until its Stop clears it", async () => {
+    const store = new MemoryStore();
+    const create = store.createGrid.bind(store);
+    const save = store.saveGrid.bind(store);
+    let lose = true;
+    let failStop = true;
+    store.createGrid = async (...a) => {
+      const id = await create(...a);
+      if (lose) {
+        lose = false;
+        throw new Error("connection terminated");
+      }
+      return id;
+    };
+    store.saveGrid = async (id, st, sync) => {
+      if (st.status === "stopped" && failStop) {
+        failStop = false;
+        throw new Error("database down");
+      }
+      return save(id, st, sync);
+    };
+    const { chain, mgr, accountId } = await setup({ store });
+    await mgr.start(cfg("SOL"));
+    const [orphan] = await store.listGrids(accountId, { limit: 1 });
+    expect(await mgr.start(cfg("SOL"))).toEqual({ error: "a previous start on SOL did not finish and could not be cancelled yet; clear the halted SOL grid" });
+    expect(mgr.live().map((g) => [g.id, g.state.config.symbol, g.state.status])).toEqual([[orphan!.id, "SOL", "halted"]]);
+    expect(await mgr.start(cfg("SOL"))).toEqual({ error: "clear the halted SOL grid first (Stop cancels its orders and lets you close or keep the position)" });
+    expect(chain.markets.SOL!.placed).toEqual([]);
+    expect(await mgr.stop(orphan!.id, {})).toEqual({ ok: true });
+    await flush();
+    expect(mgr.live()).toEqual([]);
+    expect((await store.getGrid(orphan!.id))!.state.status).toBe("stopped");
+    const r = (await mgr.start(cfg("SOL"))) as { id: number };
+    expect(r).toEqual({ ok: true, id: expect.any(Number) });
+    expect((await store.listGrids(accountId, { live: true, limit: 10 })).map((g) => g.id)).toEqual([r.id]);
+    mgr.close();
+  });
+
+  it("resumeAll with two rows on one market keeps the running one and closes the other without touching the market", async () => {
+    const first = await setup();
+    const { chain, store, accountId } = first;
+    const halted = { ...(buildGrid(CFG, SOL, 100.3, 1) as GridState), status: "halted" as const, haltKind: "position" as const, haltReason: "position changed", traderId: 7 };
+    const sync = { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 };
+    const old = await store.createGrid(accountId, halted, sync);
+    const running = (await first.mgr.start(cfg("SOL"))) as { id: number };
+    first.mgr.close();
+    expect(running.id).toBeGreaterThan(old);
+    const cancels = chain.markets.SOL!.cancels;
+    const second = await setup({ chain, store });
+    await second.mgr.resumeAll();
+    expect(second.mgr.live().map((g) => [g.id, g.state.status])).toEqual([[running.id, "running"]]);
+    expect((await store.getGrid(old))!.state.status).toBe("stopped");
+    expect((await store.getGrid(old))!.state.stoppedBy).toBe("user");
+    expect(chain.markets.SOL!.cancels).toBe(cancels);
+    expect(chain.markets.SOL!.book).toHaveLength(20);
+    expect(second.alerts).toEqual([`duplicate-grid: two grids were stored for SOL: #${old} was closed without touching the market; #${running.id} continues`]);
+    expect(second.stream.sets).toEqual([["SOL"]]);
+    second.mgr.close();
+  });
+
+  it("a grid whose market left the refreshed list still cancels, reads its position and stops", async () => {
+    let list = [SOL, BTC];
+    const { chain, mgr } = await setup({ markets: () => list });
+    const r = (await mgr.start(cfg("SOL"))) as { id: number };
+    list = [BTC];
+    const cancels = chain.markets.SOL!.cancels;
+    expect(await mgr.stop(r.id, { close: true })).toEqual({ ok: true, closed: { nothing: expect.any(String) } });
+    expect(chain.markets.SOL!.cancels).toBe(cancels + 1);
+    mgr.close();
+  });
+
+  it("a feed's error is stored as an event of its grid", async () => {
+    const { mgr, store, hub } = await setup();
+    const r = (await mgr.start(cfg("SOL"))) as { id: number };
+    hub.addTrades = () => {
+      throw new Error("hub down");
+    };
+    mgr.routeTrades("SOL", [{ signature: "t", slot: 1, takerSide: "buy", lots: 1, priceTicks: T(100), ours: false }]);
+    await flush();
+    const events = await store.events(r.id, { limit: 50 });
+    expect(events.find((e) => e.kind === "error")?.message).toMatch(/SOL: the trades list failed: hub down/);
     mgr.close();
   });
 });

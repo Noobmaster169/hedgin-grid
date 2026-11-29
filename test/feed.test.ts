@@ -44,19 +44,21 @@ describe("MarketFeed", () => {
     f.close();
   });
 
-  it("with no offset the first periodic check is one period after it is created", () => {
+  it("with no offset the first periodic check runs at once, then every period", () => {
     const e = fakeEngine();
     const f = new MarketFeed({ symbol: "SOL", engine: e, checkEveryMs: 60_000, offsetMs: 0, onTrades: () => undefined });
-    vi.advanceTimersByTime(59_999);
-    expect(e.checks).toBe(0);
-    vi.advanceTimersByTime(1);
+    vi.advanceTimersByTime(0);
     expect(e.checks).toBe(1);
+    vi.advanceTimersByTime(59_999);
+    expect(e.checks).toBe(1);
+    vi.advanceTimersByTime(1);
+    expect(e.checks).toBe(2);
     f.close();
   });
 
   it("an early check runs once, soonMs after the first of any number of requests", () => {
     const e = fakeEngine();
-    const f = new MarketFeed({ symbol: "SOL", engine: e, checkEveryMs: 600_000, offsetMs: 0, onTrades: () => undefined });
+    const f = new MarketFeed({ symbol: "SOL", engine: e, checkEveryMs: 600_000, offsetMs: 300_000, onTrades: () => undefined });
     f.checkSoon();
     f.checkSoon();
     vi.advanceTimersByTime(1_000);
