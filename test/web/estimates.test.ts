@@ -102,8 +102,8 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     const tight = { ...MARGIN_IN, lower: 100, upper: 120, investment: 400, leverage: 25 };
     expect(model(tight).m.requiredMarginUsd).toBeCloseTo((99.6 * 110.5) / 25, 9);
     // and Start refuses the same grid, with the same number
-    expect(startCheck(model(tight).g, T(100.3), { collateralUsd: 1e6, allocatedUsd: 0 })).toEqual({ error: expect.stringContaining("needs $440.23 of initial margin at 25x") });
-    expect(estimate(tight)).toEqual({ error: "Investment is below the margin this grid needs: $440.23 at 25x. Raise the investment, or lower the leverage or the number of grids." });
+    expect(startCheck(model(tight).g, T(100.3), { collateralUsd: 1e6, allocatedUsd: 0 })).toEqual({ error: expect.stringContaining("needs $440.23 of initial margin at 25x, more than its budget of $400.00: its short side, 99.6 SOL with every sell filled, valued at $110.50") });
+    expect(estimate(tight)).toEqual({ error: "Investment is below the margin this grid needs: $440.23 at 25x. Raise the investment or lower the leverage." });
     // $450 at 22x: 493 lots, 98.6 × 110.5 ÷ 25 = $435.81 ≤ $450
     const fits = { ...tight, investment: 450, leverage: 22 };
     const est = ok(fits);

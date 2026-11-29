@@ -63,7 +63,7 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
   if ("error" in g) return { error: /below one base lot/.test(g.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : g.error };
   const m = gridMargin(g, Math.round(P / usdPerTick(market)), C);
   // the bot refuses these at Start (its budget check): refuse them here too, with the same number
-  if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${maxLeverage}x. Raise the investment, or lower the leverage or the number of grids.` };
+  if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${maxLeverage}x. Raise the investment or lower the leverage.` };
   const base = (lots: number) => lots / 10 ** d;
   const q = base(g.sizeLots);
   const spacing = (U - L) / N;

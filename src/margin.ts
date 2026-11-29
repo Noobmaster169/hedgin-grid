@@ -15,12 +15,18 @@ import { type GridState, gridPnl, notionalUsd } from "./grid.js";
  * real liquidation is at or beyond these prices.
  */
 
-/** Phoenix: maintenance is half of initial margin, orders are cancelled at three quarters. */
+/**
+ * Phoenix: maintenance is half of initial margin, orders are cancelled at three quarters. For a grid's
+ * liquidation price the market's own `maintenanceFraction` (of notional) is authoritative; these are for the account's margins.
+ */
 export const MAINTENANCE_OF_INITIAL = 0.5;
 export const CANCEL_OF_INITIAL = 0.75;
 
 export interface GridMargin {
-  /** Worst case each side, in lots: inventory plus every resting order of that side, floored at 0. */
+  /**
+   * Worst case each side, in lots: inventory plus every resting order of that side, floored at 0. A stopped or
+   * halted grid's orders were cancelled: its sides are its inventory alone (0 once it was closed).
+   */
   longLots: number;
   shortLots: number;
   /** What Phoenix reserves for this grid now: max(longLots, shortLots) in base × price ÷ max leverage. NaN when the market's max leverage is unknown. */
@@ -31,6 +37,9 @@ export interface GridMargin {
    * the larger side. What Start's budget check compares with the budget. NaN when max leverage is unknown.
    */
   requiredMarginUsd: number;
+  /** The side `requiredMarginUsd` comes from, and the price (USD) its lots were valued at. */
+  requiredSide: "long" | "short";
+  requiredPriceUsd: number;
   /** budget − fees + funding + cash + inventory × price: the grid as if its budget were its own account. */
   budgetLeftUsd: number;
   /** Price at which, with every buy (sell) filled, budget left equals that position's maintenance margin. Null = none (or the market's maintenance is unknown). */
@@ -40,9 +49,10 @@ export interface GridMargin {
   leverage: number;
 }
 
-/** The resting orders of each side: total lots and Σ priceTicks × lots (integers). */
+/** The resting orders of each side: total lots and Σ priceTicks × lots (integers). None once stopped or halted: those were cancelled. */
 function sides(g: GridState) {
   const s = { buy: { lots: 0, tickLots: 0 }, sell: { lots: 0, tickLots: 0 } };
+  if (g.status === "stopped" || g.status === "halted") return s;
   for (const r of Object.values(g.resting)) {
     s[r.side].lots += r.remainingLots;
     s[r.side].tickLots += r.priceTicks * r.remainingLots;
@@ -72,17 +82,24 @@ export function gridMargin(g: GridState, priceTicks: number, budgetUsd: number):
       const x = (buysUsd - R) / (base(longLots) * (1 - m));
       liqDown = x > 0 ? x : null;
     }
-    if (shortLots > 0) liqUp = (R + sellsUsd) / (base(shortLots) * (1 + m));
+    if (shortLots > 0) {
+      const x = (R + sellsUsd) / (base(shortLots) * (1 + m));
+      liqUp = x > 0 ? x : null;
+    }
   }
   const worstUsd = notionalUsd(mk, priceTicks, worstLots);
   // a side's lots at the higher of the price and its average order price (Σ ticks × lots ÷ Σ lots)
-  const atWorst = (lots: number, side: { lots: number; tickLots: number }) => notionalUsd(mk, side.lots > 0 ? Math.max(priceTicks, side.tickLots / side.lots) : priceTicks, lots);
-  const requiredUsd = Math.max(atWorst(longLots, s.buy), atWorst(shortLots, s.sell));
+  const atTicks = (side: { lots: number; tickLots: number }) => (side.lots > 0 ? Math.max(priceTicks, side.tickLots / side.lots) : priceTicks);
+  const long = { side: "long" as const, ticks: atTicks(s.buy), usd: notionalUsd(mk, atTicks(s.buy), longLots) };
+  const short = { side: "short" as const, ticks: atTicks(s.sell), usd: notionalUsd(mk, atTicks(s.sell), shortLots) };
+  const req = short.usd > long.usd ? short : long;
   return {
     longLots,
     shortLots,
     initialMarginUsd: maxLeverage ? worstUsd / maxLeverage : Number.NaN,
-    requiredMarginUsd: maxLeverage ? requiredUsd / maxLeverage : Number.NaN,
+    requiredMarginUsd: maxLeverage ? req.usd / maxLeverage : Number.NaN,
+    requiredSide: req.side,
+    requiredPriceUsd: notionalUsd(mk, req.ticks, 10 ** mk.baseLotsDecimals),
     budgetLeftUsd: R + notionalUsd(mk, priceTicks, p),
     liqDown,
     liqUp,
@@ -118,7 +135,9 @@ export function startCheck(g: GridState, priceTicks: number, a: { collateralUsd:
   }
   // (4) Phoenix's initial margin for the worst side, at the higher of the mark and that side's average order price
   if (margin.requiredMarginUsd > budget) {
-    return { error: `this grid needs ${money(margin.requiredMarginUsd)} of initial margin at ${maxLeverage}x (its larger side, up to ${base(worstLots)} ${sym}, at the higher of the mark and that side's average order price), more than its budget of ${money(budget)}. ${fix}` };
+    const long = margin.requiredSide === "long";
+    const lots = long ? margin.longLots : margin.shortLots;
+    return { error: `this grid needs ${money(margin.requiredMarginUsd)} of initial margin at ${maxLeverage}x, more than its budget of ${money(budget)}: its ${margin.requiredSide} side, ${base(lots)} ${sym} with every ${long ? "buy" : "sell"} filled, valued at ${money(margin.requiredPriceUsd)} (the higher of the mark and that side's average order price). Lower the size or raise the budget.` };
   }
   // (5) the budget must carry each side to the end of the range
   const { lower, upper, stopBelow, stopAbove } = g.config;

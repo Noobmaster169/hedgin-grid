@@ -102,6 +102,43 @@ describe("gridMargin", () => {
   it("no liquidation below when the budget covers every buy", () => {
     expect(gridMargin(g, T(100.3), 5000).liqDown).toBeNull();
   });
+
+  it("no liquidation above when budget left plus the sells is not positive", () => {
+    expect(gridMargin(g, T(100.3), -6000).liqUp).toBeNull(); // −6000 + 5253.90 < 0
+  });
+
+  describe("a stopped or halted grid: its orders were cancelled, only its inventory counts", () => {
+    const bought = fill(g, 99, "buy", "a"); // long 498 lots bought at 99, cash −493.02; the 20 resting entries kept
+
+    it("closed: nothing left on either side; budget left is what the round trip left", () => {
+      // closed at 97: cash −493.02 + 483.06 = −9.96
+      const closed: GridState = { ...bought, status: "stopped", closed: true, cashUsd: bought.cashUsd + 4.98 * 97 };
+      expect(Object.keys(closed.resting).length).toBe(20);
+      const mc = gridMargin(closed, T(97), 2000);
+      expect([mc.longLots, mc.shortLots, mc.initialMarginUsd, mc.requiredMarginUsd]).toEqual([0, 0, 0, 0]);
+      expect(mc.liqDown).toBeNull();
+      expect(mc.liqUp).toBeNull();
+      expect(mc.budgetLeftUsd).toBeCloseTo(1990.04, 9);
+    });
+
+    for (const status of ["stopped", "halted"] as const) {
+      it(`${status} with its inventory kept: the long side is that inventory alone`, () => {
+        const kept: GridState = { ...bought, status };
+        const mk = gridMargin(kept, T(99), 100);
+        expect(mk.longLots).toBe(498);
+        expect(mk.shortLots).toBe(0);
+        expect(mk.liqUp).toBeNull();
+        expect(mk.initialMarginUsd).toBeCloseTo((4.98 * 99) / 25, 9);
+        // the rule: at x, budget left = 100 − 493.02 + 4.98·x; maintenance = 0.02 · 4.98·x; equal at
+        // x = (493.02 − 100) ÷ (4.98 × 0.98)
+        const x = (4.98 * 99 - 100) / (4.98 * (1 - 0.02));
+        expect(100 - 4.98 * 99 + 4.98 * x).toBeCloseTo(0.02 * 4.98 * x, 9);
+        expect(mk.liqDown).toBeCloseTo(x, 9); // ≈ 80.53
+        // a budget that covers the whole inventory leaves no liquidation price
+        expect(gridMargin(kept, T(99), 2000).liqDown).toBeNull();
+      });
+    }
+  });
 });
 
 describe("startCheck", () => {
@@ -121,8 +158,26 @@ describe("startCheck", () => {
     expect((r as { error: string }).error).toContain("$210.16");
     expect((r as { error: string }).error).toContain("$205.00");
     expect((r as { error: string }).error).toContain("25x");
-    // 211 clears the margin check; its liquidation price (92.11) is then inside the range, a different refusal
-    expect(startCheck(grid({ marginBudgetUsd: 211 }), T(100.3), a)).not.toEqual({ error: expect.stringMatching(/initial margin/) });
+    expect((r as { error: string }).error).toContain("its short side, 49.8 SOL with every sell filled, valued at $105.50");
+    // 211 clears the margin check; its liquidation price (4706.10 − 211) ÷ (49.8 × 0.98) = 92.11 is then inside the range
+    expect(startCheck(grid({ marginBudgetUsd: 211 }), T(100.3), a)).toEqual({
+      error: "with its budget of $211.00, this grid could be liquidated near $92.11, inside its own range (90–110), if the price falls through every buy. Lower the size, raise the budget or narrow the range.",
+    });
+  });
+
+  it("names the side the required margin comes from, even when it holds fewer lots", () => {
+    // 1–101, 5 levels, mark 52 → empty level 61; 10 SOL an order: 3 buys (1, 21, 41), 2 sells (81, 101)
+    // long: 30 SOL at the 52 mark (above the buys' 21 average) ÷ 25 = $62.40; short: 20 SOL at their 91 average ÷ 25 = $72.80
+    const p = buildGrid({ symbol: "SOL", lower: 1, upper: 101, levels: 5, usdPerOrder: 520, marginBudgetUsd: 70 }, M, 52, 0);
+    if ("error" in p) throw new Error(p.error);
+    expect(p.sizeLots).toBe(1000);
+    const pm = gridMargin(p, T(52), 70);
+    expect(pm.longLots).toBe(3000);
+    expect(pm.shortLots).toBe(2000);
+    expect(pm.requiredSide).toBe("short");
+    expect(pm.requiredPriceUsd).toBeCloseTo(91, 9);
+    expect(pm.requiredMarginUsd).toBeCloseTo((20 * 91) / 25, 9);
+    expect(startCheck(p, T(52), a)).toEqual({ error: expect.stringContaining("needs $72.80 of initial margin at 25x, more than its budget of $70.00: its short side, 20 SOL with every sell filled, valued at $91.00") });
   });
 
   it("refuses a liquidation price inside the range", () => {
