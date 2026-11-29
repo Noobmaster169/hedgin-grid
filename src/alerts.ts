@@ -38,7 +38,7 @@ export class Alerts {
   list(s: AlertInputs): Alert[] {
     const out: Alert[] = [];
     if (s.grid?.status === "halted") out.push({ id: "halt", kind: "halt", message: `Grid halted: ${s.grid.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.`, at: null, dismissible: false });
-    if (s.grid?.status === "running" && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {
+    if ((s.grid?.status === "running" || s.grid?.status === "starting") && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {
       const mins = Math.floor((s.now - s.streamSince) / 60_000);
       out.push({ id: "stream-down", kind: "stream-down", message: `Fill stream down for ${mins} min: fills reach the grid only through book checks (every 5 min) until it reconnects.`, at: s.streamSince, dismissible: false });
     }

@@ -1,4 +1,5 @@
 import { Keypair, PublicKey, TransactionInstruction, type VersionedTransaction } from "@solana/web3.js";
+import bs58 from "bs58";
 import { describe, expect, it } from "vitest";
 import { type ChainIo, HotPath, type TxRequest, sendTx } from "../src/chain/send.js";
 
@@ -84,6 +85,22 @@ describe("sendTx", () => {
     fail = false;
     await sendTx({ io, signer, dryRun: false, hot }, req({ fast: true }));
     expect(calls.simulate).toBe(2);
+  });
+
+  it("onSigned runs with the signature before anything is sent, and a throw from it sends nothing", async () => {
+    const order: string[] = [];
+    const { io, calls } = fakeIo({ send: async (raw) => (order.push(`send:${bs58.encode(raw.subarray(1, 65))}`), "sig") });
+    const out = await sendTx({ io, signer, dryRun: false, onSigned: async (sig) => void order.push(`signed:${sig}`) }, req());
+    expect(out.kind).toBe("confirmed");
+    const sig = (out as { signature: string }).signature;
+    expect(order.slice(0, 2)).toEqual([`signed:${sig}`, `send:${sig}`]);
+    const before = calls.send;
+    await expect(
+      sendTx({ io, signer, dryRun: false, onSigned: async () => {
+        throw new Error("database down");
+      } }, req()),
+    ).rejects.toThrow(/database down/);
+    expect(calls.send).toBe(before);
   });
 
   it("the same order twice on one blockhash still gets two signatures", async () => {

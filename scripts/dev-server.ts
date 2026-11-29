@@ -13,6 +13,8 @@ import { Alerts } from "../src/alerts.js";
 import { LiveHub } from "../src/live.js";
 import { Meter } from "../src/meter.js";
 import { createServer } from "../src/server.js";
+import { LIVE_STATUSES, type Store } from "../src/store/store.js";
+import { MemoryStore } from "../src/store/memoryStore.js";
 
 const port = Number(process.argv[2] ?? 8799);
 const API = "https://perp-api.phoenix.trade";
@@ -29,7 +31,13 @@ const meter = new Meter({ file: join(tmpdir(), "perps-grid-dev-rpc-usage.jsonl")
 let book: OurOrder[] = [];
 let position = 0;
 let slot = 1;
-let saved: GridState | null = null;
+// the grid is kept in the in-memory store, as the real service keeps it in Postgres
+const store: Store = new MemoryStore();
+await store.upsertMarkets([market], Date.now());
+const accountId = await store.ensureAccount({ vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", signer: "dev" });
+/** The stored grid the engine is saving to: a new one for each Start. */
+let gridId: number | null = null;
+let gridStartedAt: number | null = null;
 let n = 0;
 let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number; feeUsd: number } | null = null;
 let px = Math.round(mark0 / tickUsd);
@@ -50,9 +58,20 @@ const engine = new Engine({
   takerFill: async () => (meter.record("getTransaction", 1, 3_000, "close"), lastClose),
   readBook: async () => (meter.record("getAccountInfo", 1, 1_580_288, "book-check"), { orders: book.map((o) => ({ ...o })), midTicks: px, slot }),
   readPosition: async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { positionLots: position, collateralUsd: 1240.5, slot }),
-  save: (s) => void (saved = s),
-  load: () => saved,
-  log: (l) => console.log(l.msg),
+  save: async (s: GridState, sync) => {
+    if (gridId === null || gridStartedAt !== s.startedAt) {
+      gridId = await store.createGrid(accountId, s, sync);
+      gridStartedAt = s.startedAt;
+    } else await store.saveGrid(gridId, s, sync);
+  },
+  load: async () => {
+    const g = (await store.loadGrids(accountId, [...LIVE_STATUSES])).at(-1);
+    if (!g) return null;
+    gridId = g.id;
+    gridStartedAt = g.state.startedAt;
+    return { state: g.state, sync: g.sync };
+  },
+  log: (l) => console.log(`[${l.kind}] ${l.msg}`),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   requestCheck: () => void setTimeout(() => void engine.check(), 2_000),
   alert: (kind, message) => (alerts.raise(kind, message, Date.now()), hub.changed()),

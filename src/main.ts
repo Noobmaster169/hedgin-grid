@@ -10,6 +10,7 @@ import { ConfigError } from "./config.js";
 import { createCtx } from "./ctx.js";
 import { Engine, type EngineDeps } from "./engine.js";
 import type { GridState } from "./grid.js";
+import type { SyncMarks } from "./store/store.js";
 import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
 import { Alerts } from "./alerts.js";
 import { CheckScheduler, LiveHub } from "./live.js";
@@ -99,13 +100,14 @@ async function main() {
       }),
     readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
     readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),
-    save: (g) => {
+    // the grid and the engine's sync marks in one file, replaced whole (the store takes over in the next step)
+    save: async (grid, sync) => {
       mkdirSync(config.dataDir, { recursive: true });
-      writeFileSync(`${gridFile}.tmp`, JSON.stringify(g, null, 1));
+      writeFileSync(`${gridFile}.tmp`, JSON.stringify({ grid, sync }, null, 1));
       renameSync(`${gridFile}.tmp`, gridFile);
     },
-    load: () => (existsSync(gridFile) ? (JSON.parse(readFileSync(gridFile, "utf8")) as GridState | null) : null),
-    log: (l) => console.log(`${new Date(l.t).toISOString()} ${l.msg}`),
+    load: async () => readGridFile(gridFile),
+    log: (l) => console.log(`${new Date(l.t).toISOString()} [${l.kind}] ${l.msg}`),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     requestCheck: () => soon.request(),
     alert: (kind, message) => {
@@ -130,12 +132,12 @@ async function main() {
   };
   engine = new Engine(deps);
 
-  /** The stream runs exactly while a grid runs. */
+  /** The stream runs exactly while a grid starts or runs. */
   function syncStream() {
     const g = engine.state().grid;
-    // from the moment a grid runs, even before its trader id is known: fills that land while Start is still
+    // from the moment a grid starts, before its trader id is known: fills that land while Start is still
     // placing orders wait in the engine's queue instead of being found by the first book check
-    const want = g?.status === "running";
+    const want = g?.status === "starting" || g?.status === "running";
     if (want && !stream) {
       const streamSymbol = g!.config.symbol;
       stream = startFillStream({
@@ -226,6 +228,17 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+}
+
+const NO_MARKS: SyncMarks = { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 };
+
+/** `{ grid, sync }`, or the bare grid (or null) an older version saved: that one loads with zero marks. */
+function readGridFile(file: string): { state: GridState; sync: SyncMarks } | null {
+  if (!existsSync(file)) return null;
+  const j = JSON.parse(readFileSync(file, "utf8")) as { grid: GridState | null; sync?: SyncMarks } | GridState | null;
+  if (!j) return null;
+  if ("config" in j) return { state: j, sync: NO_MARKS };
+  return j.grid ? { state: j.grid, sync: { ...NO_MARKS, ...j.sync } } : null;
 }
 
 main().catch((e) => {

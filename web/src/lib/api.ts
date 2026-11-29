@@ -16,7 +16,8 @@ export interface GridStateJson {
   resting: Record<string, Resting>;
   roundTrips: number;
   spreadUsd: number;
-  status: "running" | "stopped" | "halted";
+  /** `starting`: Start is placing its orders (shown like running). */
+  status: "starting" | "running" | "stopped" | "halted";
   haltReason: string | null;
   haltKind: "position" | "order" | "book" | "startup" | null;
   traderId: number | null;
@@ -37,7 +38,7 @@ export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-whil
 export interface BotState {
   grid: GridStateJson | null;
   /** The engine's log lines. */
-  fills: { t: number; msg: string }[];
+  fills: { t: number; kind?: string; msg: string }[];
   view: { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null };
   vault: string;
   trader: string;

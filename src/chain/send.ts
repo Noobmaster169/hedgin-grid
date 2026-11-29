@@ -50,6 +50,11 @@ export interface SendCtx {
   confirmTimeoutMs?: number;
   /** What is already known, so a send needs fewer calls first; without it every send asks for everything. */
   hot?: HotPath;
+  /**
+   * Awaited once the transaction is signed and before its first send: the caller records the signature
+   * (the store's `order_txs`). A throw from it sends nothing and rejects the send.
+   */
+  onSigned?: (signature: string) => Promise<void>;
 }
 
 const FEE_TTL_MS = 60_000;
@@ -143,7 +148,7 @@ function simError(err: unknown, logs: string[]): string {
 
 /**
  * Builds, simulates and sends one transaction. Order: fee and blockhash → simulate → (dry-run stops
- * here) → sign and send → poll until confirmed, failed, expired or timed out. A `fast` request whose
+ * here) → sign → `onSigned` → send → poll until confirmed, failed, expired or timed out. A `fast` request whose
  * shape was simulated before skips the simulation, and with a streamed blockhash and a remembered fee
  * it is sent with no RPC call first (see HotPath).
  */
@@ -184,6 +189,7 @@ export async function sendTx(ctx: SendCtx, req: TxRequest): Promise<TxOutcome> {
   tx.sign([signer]);
   const signature = bs58.encode(tx.signatures[0]!);
   const raw = tx.serialize();
+  await ctx.onSigned?.(signature);
   const resend = async () => {
     try {
       await io.send(raw);

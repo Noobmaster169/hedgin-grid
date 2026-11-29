@@ -33,7 +33,7 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
           Neutral
         </span>
       </div>
-      {g?.status === "running" ? (
+      {g?.status === "running" || g?.status === "starting" ? (
         <Running state={state!} mark={mark} open={open} />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">

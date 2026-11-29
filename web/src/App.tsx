@@ -36,7 +36,7 @@ export default function App() {
   const markets = useMarkets();
   const stats = useMarketStats();
   const grid = state?.grid ?? null;
-  const running = grid?.status === "running";
+  const running = grid?.status === "running" || grid?.status === "starting";
   const [picked, setPicked] = useState(readSymbol);
   // a running or halted grid pins the market; otherwise the picker chooses
   const symbol = grid && grid.status !== "stopped" ? grid.config.symbol : picked;

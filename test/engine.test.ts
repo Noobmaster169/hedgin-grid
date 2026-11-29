@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { PerpMarket } from "../src/phoenix/types.js";
 import { Engine, type EngineDeps } from "../src/engine.js";
 import { type GridState, type OurOrder, type PlaceAction, buildGrid } from "../src/grid.js";
+import type { SyncMarks } from "../src/store/store.js";
 
 // 1 tick = $0.01, 100 lots per base; grid 90–110, 20 levels, mark 100.3 → e0 = 10, size 49 lots
 const MARKET = { symbol: "SOL", assetId: 1, marketPubkey: "book", tickSize: 100, baseLotsDecimals: 2 } as PerpMarket;
@@ -10,13 +11,18 @@ const SIZE = 49;
 const T = (usd: number) => Math.round(usd * 100);
 
 /** An in-memory exchange: a book of our orders, a position, a slot clock and a saved grid. */
-function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number; mayHaveLanded?: boolean } = {}) {
+function fakeExchange(opts: { saved?: GridState | null; sync?: SyncMarks; failPlaces?: number; mayHaveLanded?: boolean } = {}) {
   let slot = 100;
   let failPlaces = opts.failPlaces ?? 0;
   const x = {
     book: [] as OurOrder[],
     position: 0,
     saved: opts.saved ?? (null as GridState | null),
+    sync: opts.sync ?? ({ checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 } as SyncMarks),
+    /** Every status a save stored, in order. */
+    statuses: [] as GridState["status"][],
+    /** The order of saves and placements ("save", "place"). */
+    order: [] as string[],
     placed: [] as PlaceAction[],
     /** One entry per place transaction: how many orders it carried, and whether it skipped simulation. */
     txs: [] as { n: number; fast: boolean }[],
@@ -44,6 +50,7 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number; may
     market: async () => MARKET,
     mark: async () => 100.3,
     place: async (actions, o) => {
+      x.order.push("place");
       x.txs.push({ n: actions.length, fast: o?.fast === true });
       if (failPlaces > 0) {
         failPlaces--;
@@ -76,10 +83,13 @@ function fakeExchange(opts: { saved?: GridState | null; failPlaces?: number; may
     },
     readBook: async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
     readPosition: async (_s, minSlot) => (x.positionMinSlots.push(minSlot), { positionLots: x.position, collateralUsd: 1000, slot }),
-    save: (s) => {
-      x.saved = s ? (JSON.parse(JSON.stringify(s)) as GridState) : null;
+    save: async (s, sync) => {
+      x.order.push("save");
+      x.saved = JSON.parse(JSON.stringify(s)) as GridState;
+      x.sync = { ...sync };
+      x.statuses.push(s.status);
     },
-    load: () => x.saved,
+    load: async () => (x.saved ? { state: JSON.parse(JSON.stringify(x.saved)) as GridState, sync: { ...x.sync } } : null),
     log: (l) => x.logs.push(l.msg),
     sleep: async () => undefined,
   };
@@ -263,13 +273,15 @@ describe("Engine", () => {
     expect(e.state().grid?.status).toBe("stopped");
   });
 
-  it("resume of a running grid without a trader id cancels and halts", async () => {
+  it("resume of a grid saved as 'starting' cancels and halts", async () => {
     const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
-    const { x, deps } = fakeExchange({ saved: { ...g, traderId: null } });
+    const { x, deps } = fakeExchange({ saved: { ...g, status: "starting", traderId: null } });
     const e = new Engine(deps);
     await e.resume();
     expect(x.cancels).toBe(1);
     expect(e.state().grid?.status).toBe("halted");
+    expect(e.state().grid?.haltKind).toBe("startup");
+    expect(x.saved?.status).toBe("halted");
   });
 
   it("a failing read during a check is logged, not thrown", async () => {
@@ -288,7 +300,7 @@ describe("Engine", () => {
     const { x, deps } = fakeExchange();
     const e = new Engine(deps);
     await e.start(CFG);
-    deps.save = () => {
+    deps.save = async () => {
       throw new Error("disk full");
     };
     await expect(e.onFill(x.fill(T(99), "s1:0"))).resolves.toBeUndefined();
@@ -300,7 +312,7 @@ describe("Engine", () => {
     const e = new Engine(deps);
     await e.start(CFG);
     await e.onFill(x.fill(T(99), "s1:0"));
-    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, sig: "s1" });
+    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, sig: "s1", seq: "s1:0" });
     expect(x.saved?.fills.at(-1)?.priceTicks).toBe(T(99));
   });
 
@@ -310,7 +322,7 @@ describe("Engine", () => {
     await e.start(CFG);
     x.fill(T(99), "missed:0");
     await e.check();
-    expect(e.state().grid?.fills).toEqual([{ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, via: "book", since: 1_700_000_000_000 }]);
+    expect(e.state().grid?.fills).toEqual([{ t: 1_700_000_000_000, side: "buy", priceTicks: T(99), lots: SIZE, counter: { side: "sell", priceTicks: T(100) }, via: "book", since: 1_700_000_000_000, seq: "book:1700000000000:9" }]);
     expect(x.saved?.fills).toHaveLength(1);
   });
 
@@ -534,7 +546,7 @@ describe("Engine", () => {
     await e.onFill(x.fill(T(99), "s1:0"));
     await e.stop({ close: true });
     expect(sigs).toEqual(["close1"]);
-    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "sell", priceTicks: 9950, lots: SIZE, counter: null, via: "close", sig: "close1" });
+    expect(e.state().grid?.fills.at(-1)).toEqual({ t: 1_700_000_000_000, side: "sell", priceTicks: 9950, lots: SIZE, counter: null, via: "close", sig: "close1", seq: "close:close1" });
     expect(x.saved?.fills.at(-1)?.via).toBe("close");
   });
 
@@ -845,5 +857,172 @@ describe("Engine", () => {
     expect(x.position).toBe(0);
     expect(x.alerts.at(-1)).toMatch(/Closed 0\.49 at market/);
   });
-});
 
+  it("a fill is saved before its counter order is sent", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(x.order.slice(-2)).toEqual(["save", "place"]);
+    expect(x.saved?.e).toBe(9);
+  });
+
+  it("a save that fails applies nothing and sends nothing; the next check recovers the fill", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.txs = [];
+    x.placed = [];
+    const save = deps.save;
+    let fail = true;
+    deps.save = async (s, sync) => {
+      if (fail) {
+        fail = false;
+        throw new Error("database down");
+      }
+      return save(s, sync);
+    };
+    await e.onFill(x.fill(T(99), "s1:0"));
+    expect(x.txs).toHaveLength(0);
+    expect(e.state().grid?.e).toBe(10);
+    expect(x.checkRequests).toBe(1);
+    expect(x.logs.join("\n")).toMatch(/database down/);
+    await e.check();
+    expect(e.state().grid?.e).toBe(9);
+    expect(placesOf(x.placed)).toEqual(["sell@10"]);
+  });
+
+  it("a grid is 'starting' until its trader id is known, then 'running'", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    expect(x.statuses[0]).toBe("starting");
+    expect(x.statuses.at(-1)).toBe("running");
+    // the first save is committed before the first order goes out
+    expect(x.order[0]).toBe("save");
+    expect(x.order.filter((o) => o === "save")).toHaveLength(2);
+  });
+
+  it("a fill that arrives while Start runs waits for the grid to be running", async () => {
+    const { x, deps } = fakeExchange();
+    const resolve = deps.resolveTraderId;
+    let fill: Promise<void> | null = null;
+    const e = new Engine(deps);
+    deps.resolveTraderId = async (s, sig) => {
+      fill = e.onFill(x.fill(T(99), "s1:0"));
+      return resolve(s, sig);
+    };
+    await e.start(CFG);
+    await fill;
+    expect(e.state().grid?.e).toBe(9);
+    expect(x.statuses.slice(0, 3)).toEqual(["starting", "running", "running"]);
+  });
+
+  it("a Start whose first save fails places nothing", async () => {
+    const { x, deps } = fakeExchange();
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    const e = new Engine(deps);
+    expect(await e.start(CFG)).toEqual({ error: expect.stringMatching(/database down/) });
+    expect(x.txs).toHaveLength(0);
+    expect(e.state().grid).toBeNull();
+  });
+
+  it("the sync marks survive a restart: a stream fill at or before the saved checked slot is dropped", async () => {
+    const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
+    const { x, deps } = fakeExchange({ saved: { ...g, traderId: 7 }, sync: { checkedSlot: 500, txSlot: 450, fillSlot: 400, lastLookAt: 123 } });
+    x.book = Object.values(g.resting).map((r) => ({ side: r.side, priceTicks: r.priceTicks, remainingLots: r.remainingLots }));
+    const e = new Engine(deps);
+    await e.resume();
+    expect(x.bookMinSlots[0]).toBe(450);
+    expect(e.state().sync).toMatchObject({ checkedSlot: 500, txSlot: 450 });
+    x.placed = [];
+    await e.onFill({ ...x.fill(T(99), "s1:0"), slot: 480 });
+    expect(x.placed).toEqual([]);
+    expect(e.state().grid?.e).toBe(10);
+    expect(x.sync.checkedSlot).toBe(500);
+  });
+
+  it("every fill record carries a seq, unique within the grid", async () => {
+    const { x, deps } = fakeExchange();
+    deps.takerFill = async () => ({ side: "sell", lots: 2 * SIZE, quoteUsd: 2 * 0.49 * 97, feeUsd: 0 });
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    x.fill(T(98), "never-streamed:0");
+    x.fill(T(97), "never-streamed:1");
+    const o = x.book.find((b) => b.priceTicks === T(96))!;
+    o.remainingLots -= 20;
+    x.position += 20;
+    await e.check();
+    await e.stop({ close: true });
+    const seqs = e.state().grid!.fills.map((f) => f.seq);
+    expect(seqs).toEqual(["s1:0", "book:1700000000000:p6", "book:1700000000000:8", "book:1700000000000:7", "close:close1"]);
+    expect(x.saved?.fills.map((f) => f.seq)).toEqual(seqs);
+  });
+
+  it("a loaded grid's records without a seq get one, once", async () => {
+    const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
+    const fills = [
+      { t: 5, side: "buy" as const, priceTicks: T(99), lots: SIZE, counter: null, sig: "abc" },
+      { t: 6, side: "sell" as const, priceTicks: T(100), lots: SIZE, counter: null, via: "book" as const },
+      { t: 7, side: "sell" as const, priceTicks: T(100), lots: SIZE, counter: null, seq: "kept:0" },
+    ];
+    const { deps } = fakeExchange({ saved: { ...g, status: "stopped", traderId: 7, fills } });
+    const e = new Engine(deps);
+    await e.resume();
+    expect(e.state().grid?.fills.map((f) => f.seq)).toEqual(["stream:abc:0", "book:6:1", "kept:0"]);
+  });
+
+  it("two saves requested back to back reach the store one after the other, the second with the newer state", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    let releaseFunding!: () => void;
+    const fundingGate = new Promise<void>((r) => (releaseFunding = r));
+    deps.funding = async () => (await fundingGate, -0.5);
+    await e.check(); // asks for the funding, which answers later
+    const save = deps.save;
+    let inFlight = 0;
+    let overlapped = false;
+    const seen: number[] = [];
+    let release!: () => void;
+    const saveGate = new Promise<void>((r) => (release = r));
+    deps.save = async (s, sync) => {
+      if (++inFlight > 1) overlapped = true;
+      seen.push(s.fundingUsd);
+      if (seen.length === 1) await saveGate;
+      await save(s, sync);
+      inFlight--;
+    };
+    const checked = e.check(); // its save is held
+    await new Promise((r) => setTimeout(r, 5));
+    releaseFunding(); // the funding answers while that save is in flight
+    await new Promise((r) => setTimeout(r, 5));
+    release();
+    await checked;
+    await new Promise((r) => setTimeout(r, 5));
+    expect(overlapped).toBe(false);
+    expect(seen).toEqual([0, -0.5]);
+    expect(x.saved?.fundingUsd).toBe(-0.5);
+  });
+
+  it("a stop whose save fails sends no close and can be pressed again", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    await expect(e.stop({ close: true })).rejects.toThrow(/database down/);
+    expect(x.closes).toEqual([]);
+    expect(e.state().grid?.status).toBe("running");
+    deps.save = save;
+    const r = await e.stop({ close: true });
+    expect(r.closed).toMatchObject({ side: "sell", lots: SIZE });
+    expect(x.saved?.status).toBe("stopped");
+  });
+});

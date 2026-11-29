@@ -8,6 +8,7 @@ import { TokenLogo } from "./TokenLogo";
 
 const STATUS = {
   idle: { label: "idle", dot: "bg-white/30", text: "text-muted" },
+  starting: { label: "starting", dot: "bg-up", text: "text-up" },
   running: { label: "running", dot: "bg-up", text: "text-up" },
   halted: { label: "halted", dot: "bg-danger", text: "text-danger" },
 } as const;
@@ -35,9 +36,9 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, bo
   onHalt(): void;
   onRpc(): void;
 }) {
-  const status = grid?.status === "running" ? STATUS.running : grid?.status === "halted" ? STATUS.halted : STATUS.idle;
+  const status = grid?.status === "starting" ? STATUS.starting : grid?.status === "running" ? STATUS.running : grid?.status === "halted" ? STATUS.halted : STATUS.idle;
   const ch = change24h(stats);
-  const locked = grid?.status === "running";
+  const locked = grid?.status === "running" || grid?.status === "starting";
   const tone = ch === null ? "" : ch >= 0 ? "text-up" : "text-down";
   const fTone = stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : "";
   const diff = stats && ch !== null ? stats.mark - stats.prevDayMark : null;
@@ -102,7 +103,7 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, bo
           </span>
         )}
         <button type="button" onClick={grid?.status === "halted" ? onHalt : undefined} className={`flex items-center gap-2 text-[12px] ${status.text} ${grid?.status === "halted" ? "cursor-pointer" : "cursor-default"}`}>
-          <span className={`size-2 rounded-full ${status.dot} ${grid?.status === "running" ? "animate-pulse" : ""}`} />
+          <span className={`size-2 rounded-full ${status.dot} ${grid?.status === "running" || grid?.status === "starting" ? "animate-pulse" : ""}`} />
           Grid {status.label}
         </button>
         <button type="button" onClick={onRpc} className="flex flex-col items-end rounded px-2 py-0.5 leading-tight hover:bg-secondary" title="RPC usage">
