@@ -52,6 +52,8 @@ export interface TxLog {
 export function txLogOf(store: () => Pick<Store, "orderTxSent" | "orderTxSettled">, writes: Pick<WriteQueue, "push">): TxLog {
   return {
     sent: (row) => store().orderTxSent(row),
+    // a settle dropped (queue backed up) or failed (database down) leaves the row `sent`: the next
+    // startup's lookup (`settleOpenTxs`) finds it on chain and settles it then
     settled: (signature, r) => writes.push("a transaction's outcome", () => store().orderTxSettled(signature, r)),
   };
 }

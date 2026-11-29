@@ -5,7 +5,7 @@ import { MemoryStore } from "../src/store/memoryStore.js";
 import type { OrderTxRow } from "../src/store/store.js";
 import { CFG, T } from "./fakeExchange.js";
 import { buildGrid, type GridState } from "../src/grid.js";
-import { BTC, SOL, flush, setup } from "./fakeChain.js";
+import { BTC, ETH, SOL, flush, setup } from "./fakeChain.js";
 
 const cfg = (symbol: string, over: Partial<GridConfig> = {}): GridConfig => ({ ...CFG, symbol, ...over });
 const placesOf = (p: PlaceAction[]) => p.map((a) => `${a.side}@${a.level}`);
@@ -605,22 +605,84 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 
-  it("not found and young: stays unknown, and its grid's first check waits 2 s while the other grid's does not", async () => {
-    const { chain, store, leave, accountId } = await stopped();
-    await leave("young", 10_000);
-    const second = await setup({ chain, store });
-    await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => ({ state: "pending" })));
+  /** SOL left with a young transaction the lookup does not find; a new process (markets SOL, BTC, ETH) looks it up. */
+  async function waiting() {
+    const left = await stopped();
+    await left.leave("young", 10_000);
+    const second = await setup({ chain: left.chain, store: left.store, markets: () => [SOL, BTC, ETH] });
+    await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => null));
+    const reads = { SOL: left.chain.markets.SOL!.bookReads, BTC: left.chain.markets.BTC!.bookReads };
+    return { ...left, second, reads };
+  }
+  /** The 2 s wait of the waiting grid (and any feed's early check due then). */
+  const fireWait = (second: Awaited<ReturnType<typeof setup>>) => second.timers.fire(2_000);
+
+  it("not found and young: stays unknown; its grid resumes 2 s later off the queue while the others run at once", async () => {
+    const { chain, store, accountId, sol, second, reads } = await waiting();
     expect((await store.openOrderTxs(accountId)).map((r) => [r.signature, r.status])).toEqual([["young", "unknown"]]);
-    const reads = { SOL: chain.markets.SOL!.bookReads, BTC: chain.markets.BTC!.bookReads };
-    const resumed = second.mgr.resumeAll();
-    await flush();
+    // resumeAll is done before the wait is over
+    await second.mgr.resumeAll();
     expect(chain.markets.SOL!.bookReads).toBe(reads.SOL);
     expect(chain.markets.BTC!.bookReads).toBe(reads.BTC + 1);
-    expect(second.timers.live().map((t) => t.ms)).toEqual([2_000]);
-    second.timers.fire(2_000);
-    await resumed;
+    expect(second.stream.current.map((m) => m.symbol)).toEqual(["BTC"]);
+    // SOL is listed and holds its market meanwhile
+    expect(second.mgr.live().map((g) => [g.id, g.state.config.symbol, g.state.status])).toEqual(expect.arrayContaining([[sol.id, "SOL", "running"]]));
+    expect(await second.mgr.start(cfg("SOL"))).toEqual({ error: "a grid is already running on SOL; stop it first" });
+    // BTC has its feed: a fill on it places its counter order
+    chain.markets.BTC!.placed = [];
+    second.mgr.routeFill("BTC", chain.fill("BTC", T(99), "b1:0"));
+    await flush();
+    expect(placesOf(chain.markets.BTC!.placed)).toEqual(["sell@10"]);
+    expect(await second.mgr.start(cfg("ETH"))).toEqual({ ok: true, id: expect.any(Number) });
+    expect(second.stream.current.map((m) => m.symbol).sort()).toEqual(["BTC", "ETH"]);
+    fireWait(second);
+    await flush();
     expect(chain.markets.SOL!.bookReads).toBe(reads.SOL + 1);
-    expect(second.mgr.live().map((g) => g.state.status)).toEqual(["running", "running"]);
+    expect(second.stream.current.map((m) => m.symbol).sort()).toEqual(["BTC", "ETH", "SOL"]);
+    expect(second.mgr.live().map((g) => [g.state.config.symbol, g.state.status])).toEqual([["SOL", "running"], ["BTC", "running"], ["ETH", "running"]]);
+    second.mgr.close();
+  });
+
+  it("a Stop of a grid still waiting to resume waits for its resume, then stops it", async () => {
+    const { chain, sol, second, reads } = await waiting();
+    await second.mgr.resumeAll();
+    let done: unknown = null;
+    const stopping = second.mgr.stop(sol.id, {}).then((r) => (done = r));
+    await flush();
+    expect(done).toBe(null);
+    expect(chain.markets.SOL!.cancels).toBe(1);
+    fireWait(second);
+    await stopping;
+    expect(done).toEqual({ ok: true });
+    expect(chain.markets.SOL!.bookReads).toBe(reads.SOL + 2);
+    expect(chain.markets.SOL!.cancels).toBe(2);
+    await flush();
+    expect(second.mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    expect(second.stream.current.map((m) => m.symbol)).toEqual(["BTC"]);
+    second.mgr.close();
+  });
+
+  it("a waiting grid whose delayed resume fails logs it against that grid and nothing else", async () => {
+    const { chain, second } = await waiting();
+    await second.mgr.resumeAll();
+    chain.broken.add("SOL");
+    fireWait(second);
+    await flush();
+    expect(chain.markets.SOL!.logs.join("\n")).toMatch(/SOL chain is broken/);
+    expect(chain.markets.BTC!.logs.join("\n")).not.toMatch(/broken/);
+    chain.markets.BTC!.placed = [];
+    second.mgr.routeFill("BTC", chain.fill("BTC", T(99), "b1:0"));
+    await flush();
+    expect(placesOf(chain.markets.BTC!.placed)).toEqual(["sell@10"]);
+    second.mgr.close();
+  });
+
+  it("seen but not confirmed is left unknown, however old", async () => {
+    const { store, leave, chain, accountId } = await stopped();
+    await leave("seen", 200_000);
+    const second = await setup({ chain, store });
+    await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => ({ state: "pending" })));
+    expect((await store.openOrderTxs(accountId)).map((r) => [r.signature, r.status])).toEqual([["seen", "unknown"]]);
     second.mgr.close();
   });
 });

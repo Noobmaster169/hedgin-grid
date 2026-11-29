@@ -96,6 +96,19 @@ describe("recordedSend", () => {
     expect(l.settles).toEqual([]);
   });
 
+  it("a send that throws after its row was written is settled unknown, and the throw goes on", async () => {
+    const { l, txs } = log();
+    const wire: string[] = [];
+    const send = async (onSigned?: SendCtx["onSigned"]): Promise<TxOutcome> => {
+      await onSigned?.(info);
+      wire.push("s1");
+      throw new Error("socket hang up");
+    };
+    await expect(recordedSend(send, tag, txs, () => 1_000)).rejects.toThrow("socket hang up");
+    expect(l.rows).toHaveLength(1);
+    expect(l.settles).toEqual([["s1", "unknown", undefined, "socket hang up"]]);
+  });
+
   it("failed is stored as failed; may-land and blockhash-expired as unknown; a failed simulation and an untagged send not at all", async () => {
     const cases: [TxOutcome, unknown[]][] = [
       [{ kind: "failed", signature: "s1", error: "custom program error" }, [["s1", "failed", undefined, "custom program error"]]],

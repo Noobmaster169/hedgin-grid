@@ -79,8 +79,8 @@ export type Found = Map<number, { txSlot: number; unknown: boolean }>;
 
 /**
  * At startup, before any grid resumes: every transaction still `sent` or `unknown` is looked up once.
- * Confirmed or failed, it is settled so; not found (or not yet confirmed), it can no longer land once its
- * blockhash expired (150 s after it was sent) and is settled failed, else it is left `unknown`. A lookup
+ * Confirmed or failed, it is settled so; not found, it can no longer land once its blockhash expired (150 s
+ * after it was sent) and is settled failed; seen but not confirmed, or younger, it is left `unknown`. A lookup
  * that throws changes no row, and every grid with an open row counts as having an unknown one. Each row
  * counts only for its own grid. Never rejects.
  */
@@ -116,7 +116,8 @@ export async function settleOpenTxs(store: Store, accountId: number, status: (si
       settle = { status: "confirmed", slot: s.slot };
       of(r.gridId).txSlot = Math.max(of(r.gridId).txSlot, s.slot);
     } else if (s?.state === "failed") settle = { status: "failed", error: s.error };
-    else if (now - r.sentAt > TX_LIFE_MS) settle = { status: "failed", error: "expired before landing (found at startup)" };
+    // only one the node does not know at all is expired; one seen but not yet confirmed may still confirm
+    else if (s === null && now - r.sentAt > TX_LIFE_MS) settle = { status: "failed", error: "expired before landing (found at startup)" };
     else {
       of(r.gridId).unknown = true;
       settle = r.status === "sent" ? { status: "unknown" } : null;

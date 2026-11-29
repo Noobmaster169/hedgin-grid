@@ -17,6 +17,7 @@ const market = (symbol: string, assetId: number): PerpMarket => ({
 });
 export const SOL = market("SOL", 1);
 export const BTC = market("BTC", 2);
+export const ETH = market("ETH", 3);
 /** Lets every queued promise and zero-delay step run. */
 export const flush = async () => {
   for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
@@ -27,7 +28,7 @@ export function fakeChain() {
   let slot = 100;
   const m = (mk: PerpMarket) => ({ market: mk, book: [] as OurOrder[], position: 0, placed: [] as PlaceAction[], cancels: 0, bookReads: 0, minSlots: [] as number[], logs: [] as string[] });
   const c = {
-    markets: { SOL: m(SOL), BTC: m(BTC) } as Record<string, ReturnType<typeof m>>,
+    markets: { SOL: m(SOL), BTC: m(BTC), ETH: m(ETH) } as Record<string, ReturnType<typeof m>>,
     /** Part of every signature this chain makes. */
     id: Math.random().toString(36).slice(2, 8),
     collateral: 3000,
@@ -167,7 +168,7 @@ export function manualTimers() {
 export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: Store; maxGrids?: number; accountId?: number; markets?: () => PerpMarket[]; writes?: { push(what: string, write: () => Promise<void>): void } } = {}) {
   const chain = o.chain ?? fakeChain();
   const store = o.store ?? new MemoryStore();
-  await store.upsertMarkets([SOL, BTC], 0);
+  await store.upsertMarkets([SOL, BTC, ETH], 0);
   const accountId = o.accountId ?? (await store.ensureAccount({ vault: "v", trader: "t", signer: "s" }));
   const stream = fakeStream();
   const timers = manualTimers();
