@@ -130,7 +130,7 @@ export class AccountWatch {
       if (starts.some((t) => now - t <= HOLD_MAX_MS)) held = true;
       else if (!this.overdue.has(g)) {
         this.overdue.add(g);
-        this.error(`${g.symbol} #${g.id ?? "-"}: a book check has been in flight for over ${HOLD_MAX_MS / 1000} s; the account guard no longer waits for it`);
+        this.error(`${g.symbol} #${g.id ?? "-"}: a book check or resume has been in flight for over ${HOLD_MAX_MS / 1000} s; the account guard no longer waits for it`);
       }
     }
     return held;

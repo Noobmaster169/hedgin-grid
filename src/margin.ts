@@ -185,7 +185,7 @@ export interface PricedGrid { g: GridState; priceTicks: number | null; position:
  * - A grid with no live price (before its first trade or book check, a halted grid after a restart, a failed
  *   resume) is valued at its own empty level's price, on both sides: that leaves free exact (its floating P&L
  *   cancels between equity and set aside) and makes equity, its budget left and the margins approximate until a
- *   price arrives.
+ *   price arrives. A grid that could not be loaded (a failed resume) keeps the stand-in price until its Stop loads it.
  * - `freeUsd`: equity − allocated. The grids' own trading does not move it. It changes when collateral is added or
  *   withdrawn, a grid starts or stops, or a position held on a grid's market before that grid started gains or
  *   loses; fees and funding aside. The same two limits as equity apply: positions on markets with no grid are not

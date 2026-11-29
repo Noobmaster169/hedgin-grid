@@ -1053,7 +1053,7 @@ describe("the account watch", () => {
     expect(c.runs).toBe(1);
     trade(10);
     expect(c.runs).toBe(2);
-    expect(printed.filter((l) => l.includes("a book check has been in flight for over 60 s"))).toHaveLength(1);
+    expect(printed.filter((l) => l.includes("a book check or resume has been in flight for over 60 s"))).toHaveLength(1);
     mgr.close();
   });
 

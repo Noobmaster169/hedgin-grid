@@ -161,7 +161,7 @@ export class GridManager {
     this.o.hub.changed();
   }
 
-  /** Every grid stored as starting, running or halted gets its engine back and a check; then the stream follows the running ones. */
+  /** Every grid stored as starting, running or halted gets its engine back and a check; then the stream follows the running and halted ones (the halted ones for their price only). */
   resumeAll(): Promise<void> {
     return this.serial(() => this.resumeNow());
   }

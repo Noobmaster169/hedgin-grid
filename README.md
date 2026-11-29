@@ -1,151 +1,419 @@
 # perps-grid
 
-A minimal futures grid bot on Phoenix perps, traded from a **Hedgin vault** as its delegate. You set a
-range, a number of levels and a dollar size per order in the page. The bot places post-only limit
-orders across the range: buys below the price, sells above. Every time one fills, it places the
-opposite order one level away (a buy at $99 fills → sell at $100).
+A futures grid bot on Phoenix perps, traded from a **Hedgin vault** as its delegate. It runs several grids at
+once, one per market, from the same vault. For each grid you set a range, a number of levels and an
+investment in the page. The bot places post-only limit orders across the range: buys below the price, sells
+above. Every time one fills, it places the opposite order one level away (a buy at $99 fills → sell at $100).
 
-Design: [docs/superpowers/specs/2026-11-27-perps-grid-design.md](docs/superpowers/specs/2026-11-27-perps-grid-design.md).
+The grids, their orders, fills and logs, the alerts and the RPC usage are kept in Postgres.
 
-What comes next:
-- [Multi-grid on Postgres](docs/superpowers/specs/2026-11-30-multi-grid-design.md): several grids at once, one per market, with its [data model](docs/multi-grid-data-model.md).
-- [A standalone grid product](docs/superpowers/specs/2026-11-30-grid-product-design.md): user-owned grids in a program, run by a relayer that can only place the grid's own orders.
-
-## How it works
-
-- **Fills come from Triton's Dragon's Mouth gRPC stream.** It carries every confirmed transaction on the
-  market's orderbook. The bot decodes Phoenix's fill events (tag 3 and tag 5 maker fills, tag 6 for our
-  own market orders) and places the counter order within about a slot. Every fill event carries the
-  position after it, so the position shown stays current without an RPC read; a position the grid can't
-  explain triggers a book check about 2 s later. Bandwidth is about $0.25–2.50/month depending on the market.
-- **Start places four orders per transaction, the transactions side by side.** An order costs about 300k
-  compute units, so four is what fits under Solana's 1.4M limit (`scripts/spike-batch.ts` measured it). A
-  20-level grid is up in a few seconds instead of most of a minute. The fill stream starts with the grid,
-  before its orders are placed, so a fill during Start is handled like any other.
-- **A counter order is sent with no RPC call first, and never waits for the one before it.** The blockhash
-  comes from the stream's block updates, the priority fee is remembered for a minute, and the compute budget
-  comes from the last simulation of the same kind of transaction, so nothing is asked before the send. The
-  send confirms in the background while the next fill is handled; a book check, a stop and a close wait for
-  sends still on their way, so an order is never placed twice.
-- **A full check runs every 5 min**, at startup, each time the stream connects (the first time too, which covers fills between placing the orders and the stream coming up) and about 2 s after a failed order.
-  It reads the orderbook (1.6 MB) and the vault's settled position. The **position is the
-  truth**: the grid works out where it should be from the position, records any fills the stream missed
-  ("found by book check") and re-places any missing order. This covers orders Phoenix's risk engine
-  cancelled too. It costs about $1.20/month (it was $5.90 at the old 60 s).
-- **The page is pushed, not polled.** The bot sends its full state on every change over server-sent events
-  (`GET /api/events`); the page only polls `/api/state` while that connection is down. Market data comes
-  straight from Phoenix's public websocket in the browser: mark and stats, candles, order book, trades and
-  the vault's `traderState` (which triggers re-reading the position view). None of it costs RPC.
-- **Before Start, the bot checks the vault's Phoenix collateral can carry the grid.** Worst case the price
-  runs through every buy or every sell. Start is refused when the collateral can't open that side at the
-  market's maximum leverage, when that side would be liquidated inside the grid's own range, or when a stop
-  price sits beyond the liquidation price it is meant to prevent. A refusal touches nothing on the market.
-- **Stop prices (optional)** are set with the grid: one below the range, one above. A trade at or beyond one
-  (or, with the stream down, the book's mid at a check) stops the grid, cancels its orders and closes the
-  grid's position at market, trying the close up to four times if the market moves away from it. A red
-  alert says what happened and whether the close went through. A halted grid has no stop: it is already
-  stopped, with its position left open for you to decide.
-- **P&L is the whole picture, not the spread alone.** Total = grid profit (completed round trips, at the real
-  tick prices; a fill completes one only when it reduces the grid's inventory) − Phoenix's fees + funding + floating P&L (what the open inventory has gained or lost at the
-  last traded price). Fees and the fills' quote are booked per fill; funding is read from Phoenix's funding
-  history at each book check and covers the whole position on that market.
-- **The grid halts** when something doesn't add up, and cancels all its orders. The position is left as it is.
-  - the position changed outside the grid (liquidation, ADL or a manual trade)
-  - an order on the book that the grid didn't place
-  - all of our orders gone while the position didn't move
-- **Stop** cancels the grid's orders and leaves the position open.
+Design: [the first design](docs/superpowers/specs/2026-11-27-perps-grid-design.md), then
+[multi-grid on Postgres](docs/superpowers/specs/2026-11-30-multi-grid-design.md) and its
+[data model](docs/multi-grid-data-model.md). Next:
+[a standalone grid product](docs/superpowers/specs/2026-11-30-grid-product-design.md) (user-owned grids in a
+program, run by a relayer that can only place the grid's own orders).
 
 ## Setup
 
+You need Node 22 or later and a Postgres database (14 or later is what it runs on).
+
+Create the database once, as a Postgres superuser (for example with `sudo -u postgres` before each command):
+
 ```
-npm install && npm run build
+psql -c "create role perps_grid login password 'perps_grid'"
+psql -c "create database perps_grid owner perps_grid"
 ```
 
-`.env` (never commit or share it):
+The bot creates its tables itself at startup. Then build:
+
+```
+npm ci && npm run build
+```
+
+`.env` (never commit or share it; `.env.example` lists every key):
 
 ```
 VAULT_ADDRESS=<vault>
 DELEGATE_PRIVATE_KEY=<base58 key or JSON byte array>   # or DELEGATE_KEYPAIR_PATH=<file>
 RPC_URL=https://<name>.mainnet.rpcpool.com/<token>    # your Triton link, exactly as the dashboard gives it
-DATABASE_URL=postgres://<user>:<password>@127.0.0.1:5432/<db>   # where the grid, alerts and RPC usage are kept
+DATABASE_URL=postgres://perps_grid:perps_grid@127.0.0.1:5432/perps_grid
 ```
 
-The database is migrated at startup. Only one process may trade a vault: a second one exits (code 2) with
-`another perps-grid process is trading vault <vault>`, and a process that loses its lock on the vault and
-cannot take it back within 30 s exits (code 1), leaving its orders on the book.
+The gRPC stream (Dragon's Mouth) is worked out from that link: the same host on port 443, with the link's
+token sent as the `x-token` header. Set `GRPC_URL` / `GRPC_TOKEN` only to override it, for example to use
+Riptide (`https://riptide.rpcpool.com:443`). Your Triton account needs Dragon's Mouth (shared gRPC) enabled;
+if it isn't, the log shows `fill stream error` with a 403 / permission message.
 
-The gRPC stream (Dragon's Mouth) is worked out from that link: the same host on port 443, with the
-link's token sent as the `x-token` header. Set `GRPC_URL` / `GRPC_TOKEN` only to override it, for
-example to use Riptide (`https://riptide.rpcpool.com:443`). Your Triton account needs Dragon's Mouth
-(shared gRPC) enabled; if it isn't, the log shows `fill stream error` with a 403 / permission message.
+The vault must already have Phoenix collateral, and its delegate needs the Phoenix permission. The bot checks
+the delegation (it exists, has the Phoenix permission, has not expired) and the vault's Phoenix trader at
+startup, and exits with the reason if one is missing. Add collateral with `delta-neutral`'s `margin add`.
+
+> **Don't run a grid on a vault and market that `delta-neutral` also trades.** Both cancel *every* order the
+> vault has on the market.
+
+## Run
+
+```
+npm start                      # http://127.0.0.1:<port> (config.json "port", default 8787)
+                               # from your computer: ssh -L <port>:localhost:<port> <host>
+```
+
+**One bot process per vault.** At startup the bot takes a lock on the vault in Postgres. A second process for
+the same vault exits (code 2) with `another perps-grid process is trading vault <vault>`. Nothing is sent to
+the chain while the lock is not held. If the bot loses its connection and with it the lock, it tries to take
+the lock back every 2 s for 30 s; if it cannot, it exits (code 1) and leaves its orders on the book. The next
+process to start picks every grid up.
+
+Stopping the bot (Ctrl-C or SIGTERM) leaves every order on the book. While no bot runs, fills are not
+countered and stop prices are not watched. On the next start, each grid's first book check finds the fills it
+missed from the position and places the counter orders.
+
+## Running several grids
+
+There is at most one grid per market. Each is started and stopped on its own: a halt, a stop or a close on
+one market leaves the others alone. `maxGrids` in `config.json` (default 5) caps how many grids may be
+starting, running or halted at once.
+
+**The terminal.**
+
+- **Header:** market, live price, 24h change, funding, the fill stream's status, the account's
+  **Collateral**, **Set aside**, **Free** and total **P&L** (click them for the Account view), and the RPC cost.
+- **Grids strip** under the header: one chip per grid that is starting, running, halted or could not be loaded
+  (market, status, total P&L). Clicking one selects its market. **History ›** lists the stopped grids, with
+  their final P&L and what stopped them.
+- **Market picker:** marks the markets that have a grid.
+- **Chart:** mark-price candles from Phoenix (5m–1D). While you set up, drag the two blue lines to set the
+  range; the levels preview between them. While a grid runs, its resting orders show as green and red dashed
+  lines, and each fill shows as ▲ or ▼.
+- **Grid panel:** the selected market's grid, or the setup form if it has none. The form has the range, the
+  number of grids (levels), the **Investment** (the grid's budget, below), the leverage, optional stop prices,
+  and live estimates; **i** explains each one. **Create**, then **Confirm**, starts it. While a grid runs: total
+  P&L with its four parts, its budget figures, position, **Grid levels** and **Stop**.
+- **Account view** (click Collateral / Set aside / Free in the header): the bot's own figures beside
+  Phoenix's, one line each.
+- **RPC cost** opens the RPC usage view: every Triton call and byte by purpose and by method, for
+  1h/24h/7d/30d, with an estimated cost and a 30-day projection.
+- **Deep links:** `#setup`, `#stop`, `#halt`, `#levels`, `#fills`, `#position`, `#rpc`, `#history`, `#account`
+  and `#market` open those views.
+
+Charts, prices and Phoenix's position view come from Phoenix's public API in your browser, so they cost no
+Triton.
+
+**Stop** works the CEX way: cancel every order of the grid's market, then either **close the grid's position
+at market** (reduce-only, at most 0.5 % through the book) or **keep the position open**. A position you held
+on that market before the grid started is not touched. A kept position shows in the positions table and the
+Position view, with Phoenix's own size, entry, P&L and `Liquidation price (Phoenix)`; **Close position** there
+flattens it, and is disabled while a grid runs on that market.
+
+**Stop prices (optional)** are set with the grid: one below the range, one above. A trade at or beyond one (or,
+at a book check, the book's mid) stops the grid, cancels its orders and closes the grid's position at market,
+trying the close up to four times if the market moves away from it. A `stop-triggered` alert says what happened
+and whether the close went through. If the stop itself fails (the database or the chain unreachable), it is
+tried again after 30 s, on the next trade beyond the stop or the next book check; book checks of that grid do
+nothing else meanwhile.
+
+## Budgets and what the numbers mean
+
+Your Phoenix account is **cross margin**: one collateral balance backs every grid, and Phoenix liquidates the
+account, not a grid. The bot gives each grid a **budget** so that grids cannot be started beyond what the
+account can carry. A budget is the bot's bookkeeping; Phoenix knows nothing of it.
+
+Which figures are whose:
+- **Phoenix's own:** the collateral, Phoenix's initial, maintenance and cancel margin and its risk state (in
+  the Account view's Phoenix column), and `Liquidation price (Phoenix)` for an open position (Position view
+  and positions table). These are what Phoenix enforces.
+- **The bot's estimates:** everything else here, worked out by `src/margin.ts` from Phoenix's rules and the
+  bot's last reads. The Account view shows them beside Phoenix's; with no position outside your grids they
+  should agree to within a few percent. If they don't, trust Phoenix.
+
+### The figures
+
+- **Investment / Margin budget.** What you put behind the grid when you create it, in USDC. The order size
+  is Investment × Leverage ÷ number of grids. Phoenix has no per-position leverage; the leverage only sizes
+  the orders.
+- **Budget left.** What the grid would be worth if its budget were its own account: the budget, plus its
+  grid profit, minus its fees, plus or minus its funding, plus the value of its open inventory at the latest
+  price. It is the budget plus the grid's total P&L. Red when it is used up.
+- **Set aside.** Every starting, running or halted grid's budget left, added up. A halted grid keeps its
+  budget set aside until you stop it.
+- **Equity (est.).** The collateral plus the gain or loss of the positions on your grids' markets, at the
+  bot's latest prices, worked out from Phoenix's own bookkeeping of each position. A position on a market
+  with no grid is not counted (nor one kept open after its grid stopped), so with one open this differs
+  from Phoenix's portfolio value.
+- **Free** (the setup form calls it **Available**). Equity − set aside: the account's equity that no grid's
+  budget holds, what a new grid's budget may take. Your grids' own trading does not move it: a grid's gain
+  or loss moves its budget left and the equity by the same amount. It changes when you add or withdraw
+  collateral, start or stop a grid, or when a position you already held on a grid's market gains or loses.
+  Between a fill and the next account read it can be off by roughly the fill's size × the distance from
+  the fill price to the current price; the next read puts it right. The bot reads the account at startup,
+  every `bookCheckSeconds` and at each book check, and works it out again when you press Create. The page
+  blocks Create on funds only while its figure is fresh (no older than two `bookCheckSeconds`); the bot
+  checks again either way. A budget may be at most one cent above Free (rounding). Fees and funding can
+  move Free by small amounts while the bot's booking of them trails Phoenix's (funding is read at most once
+  a minute).
+- **Margin Phoenix reserves.** Phoenix sets aside initial margin for resting orders as well as positions:
+  the larger side's quantity at the mark price ÷ the market's max leverage. A side is the position plus
+  every resting order of that side (a long and the resting sells net). It moves with the price.
+- **Margin needed.** What the grid needs to open: its larger side valued at the higher of the current price
+  and that side's average order price, ÷ max leverage. Start is refused when the budget is below it.
+- **Est. liq. price (this grid's budget).** Worked out as if this grid had only its own budget, with every
+  order on that side filled: the price at which budget left falls to that position's maintenance margin
+  (the market's maintenance fraction of the position's value). One price below, one above; "none" when the
+  budget covers that side whatever the price. It does not move when an order fills (the cost just moves
+  from orders to inventory); fees move it a little closer, a completed round trip moves it away by its
+  profit.
+  - Because the account is cross margin, Phoenix liquidates only when the whole account's equity falls
+    below its maintenance margin. While every grid's price stays inside its own estimated prices and the
+    budgets fit the account (Free is not negative), the account is not liquidated, so the real liquidation
+    is at or beyond these prices.
+  - Phoenix cancels an account's resting orders when its equity falls below three quarters of its initial
+    margin (its cancel margin; the maintenance margin is half). Measured on a grid's budget alone, that
+    point comes a little before its estimated liquidation price: expect the orders to be cancelled (and the
+    grid to halt) before the liquidation.
+  - Fees on the fills in between are not included.
+- **Liquidation price (Phoenix).** Phoenix's own liquidation price for the market's whole open position,
+  from its trader view, for the whole account. Use it for a position that is open now.
+- **Initial margin, Maintenance margin (est.), Cancel margin (est.)** (Account view). The bot's are its
+  grids' Margin Phoenix reserves added up (starting, running and halted grids), and half and three quarters
+  of that. Phoenix's cover the whole account.
+
+**Start is refused** (and nothing on the market is touched) when the market's margin rules are unknown, when
+one side would be larger than Phoenix allows at its top leverage, when the budget is more than Free, when the
+budget is below Margin needed, when an estimated liquidation price falls inside the grid's own range, or when
+a stop price is at or beyond the estimated liquidation price it is meant to prevent. Each refusal says why
+with the numbers.
+
+### A worked example
+
+SOL at $100.30, max leverage 25x, maintenance 2 % of a position's value (half of the 4 % initial margin).
+Collateral $5,000, no other grids, no other positions. A grid from $90 to $110, 20 grids, Investment
+$2,000 at 5x leverage:
+
+- Each order is $2,000 × 5 ÷ 20 = $500, which at $100.30 is 4.98 SOL. Ten buys rest at $90, $91 … $99 and
+  ten sells at $101 … $110; the $100 level is empty.
+- Each side is 10 × 4.98 = 49.8 SOL. **Margin Phoenix reserves:** 49.8 × $100.30 ÷ 25 = **$199.80**.
+- **Margin needed:** the sells average $105.50, above the price, so 49.8 × $105.50 ÷ 25 = **$210.16**. The
+  $2,000 budget is above it.
+- **Est. liq. price (this grid's budget): $55.45 / $142.80.** Below: with every buy filled the grid is 49.8
+  SOL long, bought for $4,706.10 (an average of $94.50). There its budget left, $2,000 − $4,706.10 +
+  49.8 × $55.45 ≈ $55.23, equals the position's maintenance margin, 2 % × 49.8 × $55.45 ≈ $55.23. Above,
+  the same with every sell filled: 49.8 SOL short, sold for $5,253.90.
+- **Budget left** $2,000. **Set aside** $2,000. **Equity** $5,000. **Free** $3,000.
+- The price falls to $95 and five buys fill ($99 … $95). The grid is 24.9 SOL long and $49.80 down.
+  **Budget left** is $1,950.20, **set aside** $1,950.20, **equity** $4,950.20, and **Free is still
+  $3,000**. Est. liq. price below is still $55.45. Margin Phoenix reserves is now 49.8 × $95 ÷ 25 = $189.24.
+- At $90.50 it is the same story: budget left $1,838.15, equity $4,838.15, Free $3,000.
+
+The fresh grid's figures are the ones `test/margin.test.ts` checks; the rest come from the same functions
+(`gridMargin`, `accountMargin`), with fees and funding left at zero.
+
+## Alerts
+
+Red lines under the header. Conditions clear by themselves once they no longer hold; events stay until you
+dismiss them (across restarts).
+
+Conditions:
+- `halt`: the grid halted (below). Its orders were cancelled; the position is left open. **Clear it:** open
+  the grid, **Details and clear**.
+- `resume-failed`: a grid could not be loaded at startup, so its orders are not being managed. Press **Stop**
+  to try again, or **Close position** to cancel its orders and close the position.
+- `stream-down`: the fill stream has been down for 2 minutes while a grid runs. Fills reach the grids only
+  through book checks until it reconnects. Nothing to do unless it lasts; check the RPC link and Triton.
+- `over-allocated`: your grids' budgets no longer fit the account: set aside is more than the equity (by
+  more than a cent). Add margin or stop a grid.
+- `margin-low`: the account's equity is within a quarter of the bot's estimate of the cancel margin (below
+  1.25 × it). Below the cancel margin Phoenix cancels every resting order of the account. Add margin or stop
+  a grid.
+- `grid-over-budget`: a grid has used up its budget: its budget left is below its position's maintenance
+  margin, so it is past its Est. liq. price (this grid's budget) and leaning on the rest of the account.
+  Stop it, or add margin and accept that it uses more than its budget.
+
+The last three are the **account guard**. It runs after every good account read, after each book check, and
+when a trade moves a grid's P&L by more than 1 % of its budget; while a grid's book check or resume is in
+flight it waits for it, so both sides of its figures are in step. **The guard stops nothing:** which grid to
+stop is your call, and each grid's own stop prices are the automatic control. If a grid halts because its
+orders were gone while margin was low, its halt alert adds that Phoenix cancels an account's orders when its
+equity falls below its cancel margin.
+
+Events:
+- `stop-triggered`: a stop price was reached; the grid was stopped and says whether the close went through.
+  If it says stopping failed, press **Stop**.
+- `close-failed`: a close at market failed; the position is still open. Close it from the Position view or
+  try Stop's close again.
+- `close-unconfirmed`: a close was sent but not confirmed. It may still land: check the position before
+  retrying.
+- `missed-while-live`: a book check found fills the stream did not report although it was live. The grid is
+  correct (the book check applied them); a fill in a transaction that touched several orderbooks (below) is
+  also reported this way. If it happens often for a single market, tell the developer.
+- `duplicate-grid`: two grids were stored for one market at startup; the extra one was closed in the
+  database without touching the market, and the other continues. Check that market's orders.
+
+## Halts
+
+A grid **halts** when something doesn't add up. It cancels all its orders and leaves the position as it is:
+- the position changed outside the grid (a liquidation, ADL or a manual trade)
+- an order on the book that the grid didn't place
+- none of the grid's orders are on the book while the position didn't move (Phoenix's risk engine cancels
+  every order of the account when its equity falls below its cancel margin)
+- a Start that could not find its orders on the book after placing them, or the process stopped while the
+  grid was starting
+
+A check that would halt reads the book again 2 s later and halts only if it still disagrees.
+
+A halted grid stays in the grids strip. It keeps its budget set aside, keeps following its market's price
+(so its P&L, budget left and Est. liq. price stay current), and counts towards `maxGrids`. A new grid on that
+market is refused until you clear it. **Details and clear** gives the same choice as Stop: close the grid's
+position at market, or keep it. After a halt caused by the position changing outside the grid, closing closes
+the whole position.
+
+## How the bot learns of fills
+
+- **One gRPC stream (Triton's Dragon's Mouth) for every market** that has a starting, running or halted grid,
+  one filter per market. The bot decodes Phoenix's fill events (tag 3 and tag 5 maker fills, tag 6 for its
+  own market orders) and places the counter order within about a slot. Every fill event carries the position
+  after it, so the position shown stays current without an RPC read; a position the grid can't explain
+  triggers a book check about 2 s later. Adding or dropping a market rewrites the subscription on the open
+  connection. A halted grid's market stays on the stream for its price only.
+- **A transaction that touches more than one Phoenix orderbook is not applied from the stream.** Its events
+  do not say which market each fill belongs to, so the bot does not guess: each followed market among them
+  gets a book check about 2 seconds later, which finds the fills from the position. The RPC usage view counts
+  them as `grpc:ambiguous`. If that count is high, many fills are countered 2 s late instead of within a slot.
+- **The book check is the safety net.** It runs every `bookCheckSeconds` per market (staggered across
+  markets), at startup, each time the stream connects, about 2 s after a failed order, and as above. It reads
+  the orderbook (1.6 MB) and the vault's settled account once (one read serves every market). The **position
+  is the truth**: the grid works out where it should be from the position, records any fills the stream
+  missed ("found by book check") and re-places any missing order. This covers orders Phoenix's risk engine
+  cancelled too.
+- **A counter order is sent with no RPC call first, and never waits for the one before it.** The blockhash
+  comes from the stream's block updates, the priority fee is remembered for a minute, and the compute budget
+  comes from the last simulation of the same kind of transaction. A book check, a stop and a close wait for
+  sends still on their way, so an order is never placed twice.
+- **Start places four orders per transaction** (`ordersPerTx`; an order costs about 300k compute units, so four fit under
+  Solana's 1.4M), the transactions side by side. Start first cancels anything left on the market, and the
+  stream follows the market before the orders are placed, so a fill during Start is handled like any other.
+- **The page is pushed, not polled.** The bot sends its full state on every change over server-sent events
+  (`GET /api/events`), each grid with its newest 100 fills (the rest are paged); the page polls
+  `/api/state` only while that connection is down.
+
+**P&L** is the whole picture, not the spread alone. Total = grid profit (completed round trips, at the real
+tick prices; a fill completes one only when it reduces the grid's inventory) − Phoenix's fees + funding +
+floating P&L (what the open inventory has gained or lost at the last traded price). Fees and the fills' quote
+are booked per fill. Funding is read from Phoenix's funding history at most once a minute, kept per market and
+hour, and summed for each grid since its start; it covers the whole position on that market, so a position
+you held there before the grid adds its funding to the grid's.
+
+## Durability
+
+A grid's change is committed to Postgres **before** the transaction that depends on it is sent. If the bot
+dies between the two, the database says an order rests that doesn't, and the next book check places it; an
+order is never placed twice.
+
+The database connection uses `synchronous_commit = off`, so a commit does not wait for the disk. A commit is
+still atomic and survives a crash of the bot. An operating-system or Postgres crash can lose the last
+fraction of a second of commits; the database is then behind the chain, and the next book check corrects the
+grid from the chain (the position is the truth). What can be lost is fill history from those moments, not
+orders.
+
+## Settings
 
 `config.json` is optional:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `bookCheckSeconds` | `300` | how often the full book and position check runs (a safety net: the fill stream drives the grid, and a check also runs each time the stream connects, ~2 s after a failed order, and when a fill shows a position the grid cannot explain) |
-| `port` | `8787` | the page's port |
+| `bookCheckSeconds` | `300` | how often each market's full book and position check runs, and how often the account is read (at least 5) |
+| `port` | `8787` | the page's port (the page listens on 127.0.0.1 only) |
+| `maxGrids` | `5` | the most grids that may be starting, running or halted at once (1–20) |
 | `ordersPerTx` | `4` | orders placed per transaction at Start and after a book check (1–4; an order is about 300k compute units) |
-| `priorityFee` | `"high"` | priority fee level for transactions |
+| `priorityFee` | `"high"` | priority fee level for transactions (`low`, `medium`, `high`) |
 | `pricing` | `{ "perMillionCalls": 10, "perGb": 0.08 }` | the rates the RPC page uses to estimate cost |
-| `dataDir` | `"./data"` | where the old `grid.json` and RPC usage files were written (read only by the one-off import to Postgres, `npm run import-json`: see [docs/cutover.md](docs/cutover.md)) |
+| `dataDir` | `"./data"` | where the previous version kept `grid.json` and `rpc-usage.jsonl`; read only by `npm run import-json` |
 
-The vault must already have Phoenix collateral, and its delegate needs the Phoenix permission. The bot
-checks both the delegation (it exists, has the Phoenix permission, has not expired) and the vault's Phoenix
-trader at startup and exits with the reason if one is missing. Add collateral with `delta-neutral`'s
-`margin add`.
+`vault`, `rpcUrl`, `grpcUrl`, `grpcToken`, `databaseUrl` and `keypairPath` may also be set in `config.json`;
+the matching `.env` key wins.
 
-> **Don't run a grid on a vault and market that `delta-neutral` also trades.** Both cancel *every* order
-> the vault has on the market.
+`.env` (real environment variables of the same name win over the file):
 
-## Run
+| Key | What it is |
+|---|---|
+| `VAULT_ADDRESS` | the Hedgin vault the bot trades |
+| `DELEGATE_PRIVATE_KEY` | the vault delegate's private key (base58, or the JSON byte array of a keypair file) |
+| `DELEGATE_KEYPAIR_PATH` | instead of the key: a Solana keypair file |
+| `RPC_URL` | your Triton RPC link |
+| `DATABASE_URL` | the Postgres database |
+| `GRPC_URL`, `GRPC_TOKEN` | optional: the gRPC endpoint and token, when not the RPC link's |
+
+## API
+
+The page's server answers only on 127.0.0.1, only to a local `Host`, and a POST must be JSON from the page
+itself.
+
+| Route | Does |
+|---|---|
+| `GET /api/state` | the account's totals, every starting, running and halted grid (each with its P&L, margin and newest 100 fills), alerts, stream status |
+| `GET /api/events` | the same state as server-sent events, again on every change |
+| `GET /api/grids?status=live` | the starting, running and halted grids |
+| `GET /api/grids?status=all&before=<id>` | every grid, newest first, 100 a page before grid `<id>` |
+| `POST /api/grids` | start a grid: `{ symbol, lower, upper, levels, usdPerOrder, investment, stopBelow?, stopAbove? }` |
+| `GET /api/grids/:id` | one grid in full |
+| `GET /api/grids/:id/fills?before=…` | its fills, newest first, paged |
+| `GET /api/grids/:id/events?before=…` | its log, newest first, paged |
+| `GET /api/grids/:id/pnl` | its P&L snapshots (one per book check and one at stop) |
+| `POST /api/grids/:id/stop` | stop it: `{ close: true }` closes its position at market |
+| `POST /api/close-position` | flatten the whole position on a market: `{ symbol }` |
+| `POST /api/alerts/dismiss` | dismiss an event alert: `{ id }` |
+| `GET /api/markets` | Phoenix's active markets |
+| `GET /api/rpc-usage?range=1h\|24h\|7d\|30d&symbol=…` | RPC usage and cost |
+
+## Moving from the single-grid version
+
+The previous version kept one grid in `data/grid.json`. `npm run import-json` copies it and
+`data/rpc-usage.jsonl` into the database once, with the bot stopped; `npm run import-json -- --reset` (then
+`-- --reset --yes-delete`) clears the vault's records for a cutover after a rollback. The whole procedure,
+with what to check at each step and how to go back: [docs/cutover.md](docs/cutover.md).
+
+## Checking the bot's margin figures against Phoenix
 
 ```
-npm run build && npm start     # http://127.0.0.1:<port> (config.json "port", default 8787)
-                               # from your computer: ssh -L <port>:localhost:<port> <host>
+npx tsx scripts/check-margin.ts [bot url]      # default http://127.0.0.1:<config.json port, else 8787>
 ```
 
-**The terminal.** The main view has a slim header (market, live price, 24h change, funding, grid status,
-RPC cost), the chart, one grid panel and a one-line fills strip. Everything else opens in a modal.
+It reads the running bot's `/api/state` and Phoenix's public trader view for the vault, and prints them side
+by side: collateral (within 0.5 % or $0.05), equity and the initial, maintenance and cancel margins (within
+3 % or $0.50), and each grid's initial margin beside Phoenix's for that market. It also shows Phoenix's
+unrealised P&L beside its discounted one, and its effective collateral beside its collateral; those two rows
+never fail. While Phoenix holds a position or orders on a market with no grid, the account's equity and
+margin rows are shown only, since the bot does not count that market. It is read-only: it sends nothing and
+holds no key. Exit code 0 when every checked row is within tolerance, 1 when one is not (it names it), 2 when
+it could not read the bot or Phoenix.
 
-- **Chart:** mark-price candles from Phoenix (5m–1D). While you set up, drag the two blue lines to set the
-  range; the levels preview between them. While a grid runs, its resting orders show as green and red
-  dashed lines, and each fill shows as ▲ or ▼.
-- **Grid panel:** the setup form with live estimates (profit per round trip, return, margin; **i** explains
-  them) and the optional stop prices. While a grid runs: total P&L with its four parts, range, round trips,
-  stop prices, position, **Grid levels** and **Stop grid**.
-- **Stop grid** works the CEX way: cancel every order, then either **close the grid's position at market**
-  (reduce-only, at most 0.5 % through the book) or **keep it open**. A position you held before the grid is
-  not touched.
-- **Halted:** a red banner and **Details and clear**, which gives the same choice. After a halt caused by the
-  position changing outside the grid, closing closes the whole position.
-- **A kept position** shows as "Open position ›". Its modal shows size, entry, P&L and liquidation price from
-  Phoenix, and **Close position** flattens it, which is disabled while a grid runs on that market.
-- **RPC cost** in the header opens the RPC usage view: every Triton call and byte by purpose and by method,
-  for 1h/24h/7d/30d, with an estimated cost and a 30-day projection.
-- **Deep links:** `#rpc`, `#fills`, `#levels`, `#position`, `#setup` and `#market` open those modals.
-
-Charts, prices and the position view come from Phoenix's public API in your browser, so they cost no Triton.
-The grid's state is committed to Postgres before every order that depends on it is sent, and a restarted
-process picks the grid up. Alerts stay until dismissed, across restarts; the grid's log lines and the RPC
-usage are kept there too.
-
-**UI work:** `npm run dev:web` runs Vite with hot reload and proxies `/api` to the bot (`BOT_URL`, default
-`http://127.0.0.1:8788`). `npx tsx scripts/dev-server.ts` serves the built terminal on port 8799 over a fake
-exchange seeded from the real SOL market, with no chain and no keys. `POST /api/dev/halt` forces a halt there.
+Run it after the cutover with one grid, again with two, and after any change Phoenix makes to its margin
+rules. A row out of tolerance means one of the bot's assumptions about Phoenix's rules is wrong: trust
+Phoenix's figures, and find out why before changing anything.
 
 ## First live run (checklist)
 
-1. Start a tiny grid on SOL: 3 levels, a range of about ±0.3 % around the price, and the smallest size. Two orders should appear (`orders placed; trader id N` in the log).
+1. Start a tiny grid on SOL: 3 levels, a range of about ±0.3 % around the price, and a small investment. Two
+   orders should appear (`orders placed; trader id N` in the log).
 2. Wait for a fill: the log shows `fill: … → …`, and the counter order should be placed within about a second.
-3. Kill the process and start it again. The grid resumes with no duplicate orders, and the RPC totals keep growing.
-4. Press Stop. Our orders are gone from the book and the position is unchanged.
-5. After about an hour, the RPC page's 30-day projection should be near the design's estimate (about $8 on SOL).
+3. Start a second tiny grid on another market. Both run; a fill on one does not move the other.
+4. Kill the process and start it again. Both grids resume with no duplicate orders, and the RPC totals keep
+   growing.
+5. Run `npx tsx scripts/check-margin.ts`: exit 0.
+6. Press Stop on each. Their orders are gone from the book and the positions are unchanged.
+7. After about an hour, the RPC page's 30-day projection should be near the design's estimate (about $8 on
+   SOL).
 
 ## Development
 
-`npm test`, `npm run typecheck`, `npm run build`.
-- `scripts/spike-*.ts` are the throwaway scripts that proved the Phoenix event format (see the spec's "Spike findings").
-- The code is this project's own: `src/chain` (send pipeline), `src/vault` (the Hedgin vault program) and
-  `src/phoenix` (Phoenix accounts, instructions and API). It started as a copy of `delta-neutral`'s and no
-  longer tracks it.
+`npm test`, `npm run typecheck`, `npm run build`. The store's Postgres tests run only with
+`TEST_DATABASE_URL` set (a database they may create schemas in); without it they are skipped.
+
+- **UI work:** `npm run dev:web` runs Vite with hot reload and proxies `/api` to a running bot (`BOT_URL`,
+  default `http://127.0.0.1:8788`). `npx tsx scripts/dev-server.ts` serves the built terminal on port 8799 over
+  a fake exchange seeded from the real SOL market, with no chain, no keys and no database.
+  `POST /api/dev/halt` forces a halt there.
+- `scripts/spike-*.ts` are the throwaway scripts that proved the Phoenix event format (see the first spec's
+  "Spike findings"); `scripts/diag-*.ts` are read-only diagnostics of the stream.
+- The code is this project's own: `src/chain` (send pipeline), `src/vault` (the Hedgin vault program),
+  `src/phoenix` (Phoenix accounts, instructions and API) and `src/store` (Postgres). It started as a copy of
+  `delta-neutral`'s and no longer tracks it.

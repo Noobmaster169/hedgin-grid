@@ -1,7 +1,8 @@
 # Multi-grid: several grids at once, one per market, on Postgres
 
 Date: 2026-11-30
-Status: proposed
+Status: built (branch `feat/multi-grid`). Where the build departed from this document, the body is
+corrected and [What changed while building](#what-changed-while-building) says what and why.
 
 Data model, entity by entity, with diagrams: [../../multi-grid-data-model.md](../../multi-grid-data-model.md).
 
@@ -25,7 +26,8 @@ account, per-market feeds shared by every grid on a market, and state in a datab
 - One fill stream covering every market that has a running grid.
 - State in Postgres instead of `grid.json` and `rpc-usage.jsonl`, with full history of fills,
   transactions sent, and events.
-- Each grid has a margin budget; Start refuses a grid the remaining collateral can't carry.
+- Each grid has a margin budget; Start refuses a grid whose budget is more than the account's equity the
+  other grids' budgets do not hold ("free").
 - The hot path stays as fast as it is: a fill's counter order goes out without waiting on anything
   but one local database commit.
 - A restart resumes every grid with no duplicate orders, as today.
@@ -55,7 +57,7 @@ account, per-market feeds shared by every grid on a market, and state in a datab
 
 | Part | Today | Multi-grid |
 |---|---|---|
-| `Engine` (src/engine.ts) | "owns the one grid"; one queue | one `GridRunner` per grid, each with its own queue; a `GridManager` owns the set |
+| `Engine` (src/engine.ts) | "owns the one grid"; one queue | one `Engine` per grid (called `GridRunner` below), each with its own queue; a `GridManager` owns the set |
 | Saved state | `data/grid.json`, rewritten whole after every change | Postgres; each step is one transaction of small row changes |
 | Fill stream (src/stream.ts) | one subscription, one orderbook | one subscription, one named filter per market; the request is rewritten in place when a market is added or dropped |
 | Book and position reads (src/book.ts) | per grid | one `MarketFeed` per market reads the book once for every grid on it; one account read per check holds every market's position |
@@ -63,7 +65,7 @@ account, per-market feeds shared by every grid on a market, and state in a datab
 | `main.ts` | a global `symbol()`; `deps.place` takes no market | deps are built per grid and carry its market |
 | API (src/server.ts) | `/api/start`, `/api/stop`, one grid in `/api/state` | grid ids in the routes; the state push carries a list |
 | Page | one grid panel for the selected market | a grids list; the panel shows the selected market's grid, if it has one |
-| Margin check (src/risk.ts) | the whole collateral behind the one grid | each grid has a budget; budgets must fit the collateral |
+| Margin check (src/risk.ts) | the whole collateral behind the one grid | `src/margin.ts`, shared by the bot and the page: each grid has a budget; budgets must fit the account's equity |
 | RPC meter (src/meter.ts) | a JSONL file | a table, with the market a call belongs to |
 
 The pure grid maths (src/grid.ts) does not change: a grid is still one empty level, and the position
@@ -73,13 +75,16 @@ of its market still says where that level is. That is what makes this change mos
 
 - **Cross margin.** All the vault's Phoenix collateral backs every position. A loss on one market
   reduces the margin of every grid, and a liquidation is of the account, not of a grid. Budgets
-  (below) keep the grids from being started beyond the collateral; they are the bot's bookkeeping,
+  (below) keep the grids from being started beyond the account's equity; they are the bot's bookkeeping,
   not a wall on Phoenix.
 - **Compute.** One place order costs about 300k compute units through the vault program, so four per
   transaction. Starting three 20-level grids at once is 15 transactions; they are sent four at a time
   per grid.
 - **Phoenix's risk engine may cancel orders** of every market at once when the account's margin is
-  low. Each grid's book check re-places its own; the account guard (below) is what notices the cause.
+  low. A grid whose orders are all gone while its position did not move halts at its next book check
+  (re-placing them would only be cancelled again); its halt alert says that Phoenix cancels below the
+  cancel margin when the guard found margin low just before. The account guard's `margin-low` alert
+  (below) is the warning ahead of it.
 - **One signer.** Every grid's transactions are signed by the same delegate key. Solana has no
   per-account nonce, so they are sent in parallel without ordering between them.
 
@@ -154,31 +159,39 @@ flowchart LR
 
 - **GridManager** owns the runners. It creates one at Start, loads them at startup, and is what the
   API talks to. It also holds the account-level checks: budgets at Start, and the account guard.
-- **GridRunner** is today's `Engine` for one grid id: the queue, the pending counter orders, the stop
-  prices, the P&L. Its dependencies are built for its market, so nothing in it asks "which grid?".
+- **GridRunner** (in the code, one `Engine` per grid) is today's `Engine` for one grid id: the queue,
+  the pending counter orders, the stop prices, the P&L. Its dependencies are built for its market, so
+  nothing in it asks "which grid?".
 - **MarketFeed** is everything per market: it receives the stream's fills and trades for that market
   and hands them to the market's runner; it runs the market's book checks (timer, reconnect, a failed
   order, an unexplained position) and reads the book once per check.
 - **Account reader** does the settled trader read. One read returns every market's position and the
   collateral, so a check of three markets in the same second is one read, not three. It caches by
   slot: a read at slot S serves any request for "S or later".
-- **Fill stream** is one gRPC subscription with one named transaction filter per market. Yellowstone
-  tags every update with the filters it matched, which is how a transaction is routed to its market.
-  Adding or dropping a market rewrites the subscription on the open connection (the same call the
-  ping already makes), with no reconnect.
+- **Fill stream** is one gRPC subscription with one named transaction filter per market. A transaction
+  is routed by the Phoenix orderbooks among its account keys: its fills and trades are delivered to a
+  market only when it touches exactly one known orderbook and that market is followed. One that touches
+  several is not applied from the stream; each followed market among them gets a book check about 2 s
+  later (counted as `grpc:ambiguous`). Adding or dropping a market rewrites the subscription on the open
+  connection, with no reconnect; a new market's filter takes effect a moment later, so its feed checks the
+  book 2 s after it is added.
 - **Sender** is unchanged.
 - **Store** is the only code that talks to Postgres.
 
 ### One fill, end to end
 
-1. The stream delivers a transaction tagged with the market's filter. The feed decodes the vault's
-   maker fills from it (as today) and passes each to the market's runner.
+1. The stream delivers a transaction that touches this market's orderbook and no other. The feed decodes
+   the vault's maker fills from it (as today) and passes each to the market's runner.
 2. The runner applies the fill to its in-memory grid (pure: `applyFill`).
-3. One database transaction: insert the fill (its chain identity is unique per grid, so a repeat
-   fails here and the fill is dropped), swap the two `grid_order` rows, update the `grid` row, insert
-   the `order_tx` row for the counter order as `sent`, insert the event.
-4. The counter order is sent on the fast path and the runner takes its next fill.
-5. When the send settles, `order_tx` and `grid.tx_slot` are updated.
+3. One database transaction: update the `grid` row, swap the two `grid_order` rows, insert the fill. A
+   repeat of a fill is refused before this, in memory, by the grid's applied seqs (the newest 1,000 stream
+   fills' chain identities, rebuilt from the `fill` rows at startup); the unique `(grid_id, seq)` index
+   makes a second insert do nothing.
+4. The counter order is signed, its `order_tx` row is inserted as `sent` (if that insert fails, nothing is
+   sent), and it is sent on the fast path. The runner takes its next fill. The event is written through a
+   queue off the hot path.
+5. When the send settles, `order_tx` is updated (through the same queue); the grid's `tx_slot` moves with
+   its next save.
 
 Step 3 before step 4 is the rule that keeps a restart safe (data model, rule 2). If the commit fails,
 the fill is not applied and nothing is sent: the runner reloads its grid from the database and asks
@@ -195,14 +208,30 @@ for a book check, which finds the fill from the position.
 A grid is started with an **investment**, as the page already asks for. Today it only sizes the
 orders; from now on it is stored as the grid's `margin_budget_usd`.
 
-- **At Start**, the margin check (`startRisk`) runs against the budget instead of the whole
-  collateral, and the sum of the budgets of the live grids plus the new one must not exceed the
-  collateral. So each grid is checked as if it had only its own share, which is the conservative
-  reading of a shared account.
-- **The account guard** runs with every account read. If the account's equity falls below the sum of
-  the live grids' maintenance requirements times a safety factor, it raises an alert naming the
-  account, not a grid. It does not stop anything by itself: which grid to stop is the operator's
-  call, and each grid's own stop prices are the automatic control.
+All of it is `src/margin.ts`, one pure module the bot and the page both import.
+
+- **Budget left** is what a grid would be worth if its budget were its own account: budget − fees +
+  funding + the fills' quote + inventory × price (the budget plus the grid's total P&L).
+- **Set aside** (`allocatedUsd`) is the budget left of every starting, running and halted grid.
+- **Equity** is the collateral plus Phoenix's own unrealised P&L of the positions on the grids' markets
+  (each position's virtual quote + its lots at the grid's price), from the settled account read.
+- **Free** is equity − set aside. A grid's own trading moves its budget left and the equity by the same
+  amount, so free does not move with it.
+- **At Start** (`startCheck`), before anything on the market is touched: the market's margin rules must be
+  known; the worst side must fit Phoenix's top leverage tier; the budget must fit free (to the cent); the
+  budget must cover the margin the grid needs (each side's worst case at the higher of the price and that
+  side's average order price ÷ max leverage); the grid's budget liquidation prices (each side with every
+  order filled, budget left = that position's maintenance margin at the market's maintenance fraction)
+  must lie outside its range; and a stop price must lie inside them. While every grid stays inside its own
+  budget liquidation prices and free ≥ 0, the account is above maintenance, so Phoenix's real liquidation is
+  at or beyond those prices.
+- **The account guard** runs after every good account read, after each book check, and when a trade moves
+  a grid's P&L by more than 1 % of its budget; it waits while any grid's book check or resume is in flight
+  (up to 60 s). It raises alerts that clear by themselves: `over-allocated` (free below −1 cent),
+  `margin-low` (equity below 1.25 × the estimated cancel margin, three quarters of the initial margin
+  Phoenix reserves for the grids) and `grid-over-budget` (a grid's budget left below its inventory's
+  maintenance margin, which is exactly its budget liquidation price). It does not stop anything by itself:
+  which grid to stop is the operator's call, and each grid's own stop prices are the automatic control.
 - A halt for "position changed outside the grid" stays per market. A liquidation shows up that way on
   every market it touched.
 
@@ -210,10 +239,12 @@ orders; from now on it is stored as the grid's `margin_budget_usd`.
 
 | Route | Does |
 |---|---|
-| `GET /api/state` and `GET /api/events` | the account, its live grids (each with its P&L and view), alerts, stream status |
-| `GET /api/grids?status=…` | grids, newest first, including stopped ones |
-| `POST /api/grids` | start one (the body is today's Start body plus `investment`) |
-| `GET /api/grids/:id` | one grid with its levels |
+| `GET /api/state` | the account's totals, its starting, running and halted grids (each with its P&L, margin, view and newest 100 fills), alerts, stream status |
+| `GET /api/events` | the same state as server-sent events, pushed whole on every change |
+| `GET /api/grids?status=live` | the starting, running and halted grids |
+| `GET /api/grids?status=all&before=…` | every grid, newest first, 100 a page, as summaries |
+| `POST /api/grids` | start one (the body is today's Start body plus `investment`, the budget) |
+| `GET /api/grids/:id` | one grid in full |
 | `GET /api/grids/:id/fills?before=…` | its fills, paged |
 | `GET /api/grids/:id/events?before=…` | its log, paged |
 | `GET /api/grids/:id/pnl` | its P&L snapshots, for the chart |
@@ -232,12 +263,13 @@ only if the list grows large enough to matter, which is the product's concern, n
 - The **grid panel** is unchanged in content. It shows the selected market's grid if it has one, and
   the setup form if it doesn't.
 - The **market picker** marks the markets that have a grid.
-- The **header** adds the account's totals: collateral, the sum of budgets, and total P&L.
+- The **header** adds the account's totals: collateral, set aside, free and total P&L; clicking them opens
+  the Account view, the bot's figures beside Phoenix's.
 - A **history** view lists stopped grids with their final P&L.
 
 ```
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│ SOL-PERP 72.14  +1.2%   collateral $1,240 · budgeted $700 · P&L +$18.40      │
+│ SOL-PERP 72.14  +1.2%  collateral $1,240 · set aside $700 · free $558 · P&L  │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ [SOL running +$12.10] [BTC running +$7.85] [NVDA halted −$1.55]   History ›  │
 ├───────────────────────────────────────────────┬──────────────────────────────┤
@@ -254,8 +286,8 @@ only if the list grows large enough to matter, which is the product's concern, n
 
 ### Configuration
 
-`.env` gains `DATABASE_URL`. `config.json` loses `dataDir` (kept only for the import) and gains
-`maxGrids` (default 5), a cap so a mistake can't start twenty.
+`.env` gains `DATABASE_URL`. `config.json` keeps `dataDir` only for the import and gains `maxGrids`
+(default 5, at most 20): the most grids that may be starting, running or halted at once.
 
 ## Order of work
 
@@ -280,18 +312,88 @@ Each phase ends with the service running and tested.
 
 ## To verify before building on it
 
-- **Stream routing.** That a transaction touching two orderbooks (rare) is tagged with both filters
-  and that each maker fill in it can be assigned to its market. If the fill event does not say which
-  market it belongs to, a transaction matching two filters is not applied from the stream at all: the
-  two markets get an early book check instead, which is always correct.
-- **Rewriting the subscription in place** adds a market without dropping updates for the others.
-- **Commit time** of the fill transaction against a local Postgres under the default settings.
+- **Stream routing.** Settled: the fill events do not say which market they belong to, so a transaction
+  touching two orderbooks is not applied from the stream at all; its markets get an early book check.
+  Still to measure on the live account: how often that happens (`grpc:ambiguous` on the RPC page).
+- **Rewriting the subscription in place** adds a market without dropping updates for the others. Built on
+  it; a new filter takes effect a moment later, and an early book check covers that moment.
+- **Commit time** of the fill transaction against a local Postgres: 2.3–2.8 ms at the median, 4.6–5.8 ms
+  at p99 (`scripts/bench-save.ts`), with `synchronous_commit = off`.
+- **Phoenix's margin rules.** `scripts/check-margin.ts` compares the bot's figures with Phoenix's own on
+  the live account: after the cutover with one grid, again with two, and after any change on Phoenix.
 
 ## Calls made here that are yours to overturn
 
 - One grid per market. Lifting it is the product's job, not this one's.
-- The investment becomes a stored budget and Start is refused beyond the collateral. Today nothing
+- The investment becomes a stored budget and Start is refused beyond what is free of the
+  account's equity. Before this, nothing
   stops two grids from each assuming the whole account.
 - The account guard alerts and does not stop anything.
 - `pg` with SQL files, no ORM.
 - The old `/api/start` and `/api/stop` routes are removed.
+
+## What changed while building
+
+Decisions taken during the build (the ledger in `.superpowers/sdd/2026-11-30-multi-grid/progress.md`) that
+depart from this document or settle what it left open. The body above is corrected to match.
+
+- **Equity is Phoenix's own bookkeeping, and free = equity − set aside.** The plan had set aside = budget +
+  matched profit − fees + funding, and free = collateral − set aside, which assumed realised P&L lands in the
+  collateral. Instead equity = collateral + each grid market's virtual quote + lots × price (from the settled
+  account read), set aside = the grids' budgets left, free = equity − set aside. A grid's trading moves both
+  by the same amount, so free does not move with it. Start's funds check uses the same equity. To be
+  confirmed on the live account by `scripts/check-margin.ts`.
+- **A halted grid keeps its budget set aside until it is stopped** (the design treated halted grids as not
+  held back). Its position is still in the equity, so releasing its budget would have let a new grid take
+  money the halted grid's position still needs.
+- **A grid with no live price** (before its first trade or check, a halted grid after a restart, a failed
+  resume) is valued at its own empty level's price on both sides, so free is exact and the other figures
+  approximate until a price arrives.
+- **Stopped and halted grids have no resting orders in the margin maths**: their orders were cancelled.
+- **Start checks the margin the grid needs at the higher of the price and each side's average order price**
+  (`requiredMarginUsd`), and the page shows the same figure ("Margin needed"): what is shown is what is
+  enforced. A budget fits free to the cent (`FUNDS_TOLERANCE_USD`), on the page as at Start.
+- **The account guard's thresholds**: `margin-low` at equity below 1.25 × the estimated cancel margin;
+  `over-allocated` at free below −1 cent; `grid-over-budget` compares budget left with the inventory's
+  maintenance at the market's own maintenance fraction, so it turns on exactly at the budget liquidation
+  price. The guard also runs after each book check, and waits while any grid's book check or resume is in
+  flight (counted per grid, at most 60 s each) so it never compares a read with a grid that has not applied
+  it yet.
+- **Fills are applied from the stream only when a transaction touches exactly one known Phoenix
+  orderbook** and that market is followed. Yellowstone's filter tags were not used for routing; the account
+  keys decide. A transaction touching several gets each followed market an early book check and is counted
+  as `grpc:ambiguous`. If cranks often touch several books, those fills are countered about 2 s late; the
+  rate is to be checked after the cutover.
+- **A halted grid's market stays on the stream**, for its price only (no feed, no book checks), so its P&L,
+  budget left and liquidation prices stay current.
+- **Nothing is sent while the lock is not held.** On losing the vault's lock the process tries to take it
+  back every 2 s for 30 s (stopping at once if another process holds it), sends nothing meanwhile, and exits
+  (code 1, orders left on the book) if it cannot.
+- **`synchronous_commit = off`** on the store's connections. A commit is still atomic and survives a crash
+  of the bot; an operating-system or Postgres crash can lose the last fraction of a second of commits, which
+  leaves the database behind the chain, the case the book check already corrects. Measured commit time of a
+  fill: 2.3–2.8 ms median, 4.6–5.8 ms p99.
+- **Start is refused over a halted grid** on the same market ("clear the halted grid first"), so no halted
+  row is left behind a newer grid.
+- **Stop prices**: a failed stop-price attempt is not repeated for 30 s; meanwhile the grid's book checks do
+  nothing (a check would halt on the empty book or place orders beyond the stop). The stop is remembered as
+  owed, and after the 30 s a book check or a trade beyond the stop tries it again. A failed close after a
+  stop price is tried up to three more times, 2 s apart, unless it may still land.
+- **A start whose row is left `starting` with no engine** (its reply was lost) is halted and then stopped
+  through an engine of its own, so the market is free; one that cannot be stopped stays as a halted grid.
+- **Two rows stored live for one market at startup**: the starting or running one with the highest id (else
+  the newest) is kept and the others are closed in the store without touching the chain, with a `duplicate-grid` alert.
+- **A grid that cannot be loaded at startup** is listed with a `resume-failed` alert; Stop retries the load,
+  and Close position cancels its orders and closes the position through an engine.
+- **The account is read whether or not a grid runs**: at startup and every `bookCheckSeconds`. The page
+  blocks Create on funds only while its figure is no older than two `bookCheckSeconds`; the bot checks again
+  at Start either way.
+- **The state push carries each grid's newest 100 fills and no applied seqs**; history list rows are
+  summaries (`GET /api/grids/:id` has the rest). Each push entry may carry a note (`resuming`,
+  `resume-failed`, `view-error`); an entry whose stored state cannot be shown is listed with its config and
+  status only.
+- **Funding** is read from Phoenix's funding history at most once a minute for the whole account, stored as
+  one row per market and hour, and summed per grid since its start.
+- **The import can be undone for a second cutover**: `npm run import-json -- --reset` counts, and
+  `-- --reset --yes-delete` deletes, the vault's records (see `docs/cutover.md`). An imported grid with no
+  budget gets twice its initial margin at the mark, rounded up to a dollar.

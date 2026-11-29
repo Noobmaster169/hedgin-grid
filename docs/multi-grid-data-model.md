@@ -16,7 +16,8 @@ Design: [superpowers/specs/2026-11-30-multi-grid-design.md](superpowers/specs/20
    book check finds it missing and places it. The opposite order (send, then record) could place an
    order twice, which is the one failure the grid must never have.
 3. **One writer.** Exactly one bot process trades an account. It takes a Postgres advisory lock on
-   the account at startup and exits if it can't.
+   the account at startup and exits if it can't. Nothing is sent to the chain while the lock is not held;
+   a process that loses it and cannot take it back within 30 s exits.
 4. **Integers for what the chain counts in integers.** Prices are ticks and sizes are base lots
    (`bigint`), as Phoenix stores them. USD amounts derived from them are `numeric(24,8)`.
 5. **History is kept.** Fills, sent transactions, events and funding are append-only. Nothing is
@@ -72,7 +73,7 @@ erDiagram
         numeric usd_per_order
         numeric stop_below_usd "null = none"
         numeric stop_above_usd "null = none"
-        numeric margin_budget_usd "this grid's share of the collateral"
+        numeric margin_budget_usd "its budget, set aside while live or halted"
         bigint tick_size "frozen at start"
         int base_lots_decimals "frozen at start"
         numeric maker_fee "frozen at start"
@@ -146,7 +147,7 @@ erDiagram
     GRID_EVENT {
         bigint id PK
         bigint grid_id FK
-        text kind "start, fill, check, halt, stop, error"
+        text kind "start, fill, check, halt, stop, close, error"
         text message
         timestamptz at
     }
@@ -193,8 +194,9 @@ erDiagram
 
 ### `account`
 
-A vault the bot trades and the key it signs with. Today there is one row; the table exists so the
-schema does not have to change when there are several (and so that every other row says whose it is).
+A vault the bot trades and the key it signs with. There is one row per vault the bot has traded (a
+process trades the one in `.env`); the table exists so the schema does not have to change when there
+are several (and so that every other row says whose it is).
 
 | Column | Meaning |
 |---|---|
@@ -203,7 +205,7 @@ schema does not have to change when there are several (and so that every other r
 | `signer` | the delegate's **public** key. The private key stays in the environment and is never stored |
 | `label` | a name for the page |
 
-- **Written** once at startup: the row for `VAULT_ADDRESS` is created if missing.
+- **Written** at startup: the row for `VAULT_ADDRESS` is created if missing (its trader and signer kept current).
 - **Read** at startup, and by every query that scopes to an account.
 - The process holds `pg_advisory_lock(account.id)` for as long as it runs (rule 3).
 
@@ -232,15 +234,18 @@ Start on the same market is a new row. This is today's `GridState` minus its thr
 | Where it is | `e`, `status`, `trader_id`, `base_position_lots` | `e` moves with every full fill |
 | Money | `round_trips`, `spread_usd`, `cash_usd`, `fees_usd`, `funding_usd`, `closed` | the P&L inputs; total = spread − fees + funding + floating |
 | Why it ended | `halt_kind`, `halt_reason`, `stopped_by`, `stopped_at` | |
-| Sync marks | `checked_slot`, `tx_slot`, `fill_slot`, `last_look_at` | today these live in memory and are lost on restart. `fill_slot` is the slot of the last stream fill applied (0 before any) |
+| Sync marks | `checked_slot`, `tx_slot`, `fill_slot`, `last_look_at` | before the multi-grid version these lived in memory and were lost on restart. `fill_slot` is the slot of the last stream fill applied (0 before any) |
 
 - **One live grid per account and market**: a unique index on `(account_id, symbol)` where `status`
   is `starting` or `running`. Phoenix nets positions per market and the vault can only cancel all of a
   market's orders at once, so two grids on one market cannot be told apart.
 - **Written** by the grid's runner inside the same transaction as the rows that explain the change (a
   fill and its counter order, a book check's corrections, a stop).
-- **Read** at startup (every `starting`/`running`/`halted` grid is loaded), by the page (list and
-  detail), and by Start's margin check (the sum of `margin_budget_usd` over the account's live grids).
+- A halted grid is not in that index, but the bot refuses a Start on a market whose grid is halted
+  ("clear the halted grid first"), so a market never has a halted row behind a newer grid.
+- **Read** at startup (every `starting`/`running`/`halted` grid is loaded), by the page (the history list
+  reads the `grid` rows alone, as summaries; the detail reads everything). Start's margin check does not
+  read the table: it uses the grids in memory (see [The margin figures](#the-margin-figures)).
 
 `status` moves like this:
 
@@ -276,9 +281,12 @@ Today's `resting` map.
 Every fill of every grid, for good. Today's `fills` (capped at 500) and `appliedSeqs` (capped at
 1,000) in one table.
 
-- `seq` is the fill's identity on chain: transaction signature and event index. The unique index on
-  `(grid_id, seq)` is what stops a fill being applied twice: inserting a duplicate fails, and the
-  runner drops the fill. Fills found by a check have no chain identity and get a generated `seq`.
+- `seq` is the fill's identity on chain: transaction signature and event index. A fill is refused
+  twice in memory, before anything is written, by the grid's applied seqs: the `seq`s of its newest 1,000
+  stream fills, rebuilt from these rows at startup. The unique index on `(grid_id, seq)` makes a second
+  insert of the same fill do nothing. Fills found by a check have no chain identity and get a generated
+  `seq` (`book:<time>:<level>`).
+- `slot` and `position_after_lots` are in the schema but not written yet (null).
 - `via` says how the bot learned of it: `stream` (the fill stream), `book` (a book check found the
   level filled), `stop` (it landed as the grid stopped), `close` (the market order that closed the
   position).
@@ -315,15 +323,19 @@ derived table: everything in it can be recomputed from `grid`, `fill` and a pric
 
 - **Why it exists.** A P&L curve over time needs the price at each moment, which the bot does not
   otherwise keep.
-- **Written** at the end of each book check. **Read** by the page's P&L chart.
+- **Written** after each book check and when a grid stops, through a queue off the grid's path. **Read**
+  by the page's P&L chart (`GET /api/grids/:id/pnl`, the newest 1,000).
 
 ### `alert`
 
-What the page shows in red until someone dismisses it: a failed or unconfirmed close, fills missed
-while the stream was live, a stop price reached. Today these live in memory and are lost on restart.
+What the page shows in red until someone dismisses it. `kind` is one of `stop-triggered`,
+`close-failed`, `close-unconfirmed`, `missed-while-live` and `duplicate-grid`. Before the multi-grid
+version these lived in memory and were lost on restart.
 
-- Conditions that clear by themselves (a halted grid, a stream down for two minutes) are still worked
-  out from the current state and are not rows.
+- Conditions that clear by themselves are worked out from the current state and are not rows: `halt`,
+  `resume-failed`, `stream-down` (down for two minutes while a grid runs) and the account guard's
+  `over-allocated`, `margin-low` and `grid-over-budget`.
+- An alert the store could not take is still shown until it is dismissed or the process restarts.
 - **Written** when the event happens; `dismissed_at` set by the page. **Read** on every state push
   (`dismissed_at is null`).
 
@@ -332,11 +344,13 @@ while the stream was live, a stop price reached. Today these live in memory and 
 Phoenix's funding events for the account, one per market per hour, copied from its funding history.
 
 - Keyed by `(account_id, symbol, at)`, so re-reading the same page of history changes nothing.
-- A grid's `funding_usd` is the sum of this table for its market between `started_at` and
-  `stopped_at`. Funding is paid on the whole position of a market, so with one grid per market it is
-  the grid's.
-- **Written** at each book check (only pages newer than the latest row are fetched). **Read** to
-  refresh `grid.funding_usd`.
+- A grid's `funding_usd` is the sum of this table for its market since `started_at`. Funding is paid on
+  the whole position of a market, so with one grid per market it is the grid's, including the funding of a
+  position held on that market before the grid started.
+- **Written** when a grid's book check asks for its funding, at most once a minute for the whole account:
+  Phoenix's history from an hour before the newest stored row (from the oldest grid's start when there is
+  none), for the markets in `market`; a row already stored is left as it is. **Read** to refresh
+  `grid.funding_usd`.
 
 ### `rpc_usage`
 
@@ -352,7 +366,10 @@ gRPC message type) or `purpose` (book-check, place-order, …); `symbol` attribu
 ### A fill and its counter order
 
 One database transaction, then one chain transaction. The commit is on the hot path, so the database
-must be on the same host or network; it is a single small transaction.
+must be on the same host or network; it is a single small transaction (2.3–2.8 ms at the median on a local
+Postgres, with `synchronous_commit = off`: a commit survives a crash of the bot, and an operating-system or
+Postgres crash can lose the last fraction of a second, which the next book check corrects from the chain).
+If the `order_tx` insert fails, nothing is sent.
 
 ```mermaid
 sequenceDiagram
@@ -361,17 +378,18 @@ sequenceDiagram
     participant DB as Postgres
     participant C as Phoenix
     S->>R: fill (signature, event, side, price, lots, position after)
+    Note over R: a seq among its applied seqs is dropped here
     R->>DB: BEGIN
-    R->>DB: INSERT fill (unique seq)
-    Note right of DB: a duplicate seq fails here and the fill is dropped
-    R->>DB: DELETE grid_order (filled level), INSERT grid_order (counter level)
     R->>DB: UPDATE grid (e, cash, fees, round trips, spread)
-    R->>DB: INSERT order_tx (place, status sent), INSERT grid_event
+    R->>DB: DELETE grid_order (filled level), INSERT grid_order (counter level)
+    R->>DB: INSERT fill (unique seq)
     R->>DB: COMMIT
+    R->>DB: INSERT order_tx (place, status sent), after signing
     R->>C: send the counter order (fast path, no RPC call first)
     Note over R: the runner takes the next fill at once
+    R-->>DB: INSERT grid_event (queued)
     C-->>R: confirmed or failed
-    R->>DB: UPDATE order_tx (status, slot), UPDATE grid.tx_slot
+    R-->>DB: UPDATE order_tx (status, slot) (queued)
 ```
 
 ### A book check
@@ -388,30 +406,55 @@ sequenceDiagram
     F->>C: read the account's settled trader once
     F->>R: this grid's orders, its market's position
     R->>R: reconcile (the position is the truth)
-    R->>DB: BEGIN, INSERT fill (via book) for missed levels
-    R->>DB: rewrite grid_order, UPDATE grid, INSERT pnl_snapshot, COMMIT
+    R->>DB: BEGIN, UPDATE grid, rewrite grid_order, INSERT fill (via book) for missed levels, COMMIT
     R->>C: place the missing orders, four per transaction
+    R-->>DB: INSERT pnl_snapshot (queued)
 ```
 
 The trader read is per account, not per grid: one read holds every market's position.
 
 ### Startup
 
-1. Take the account's advisory lock; exit if another process holds it.
-2. Refresh `market`.
+1. Connect, migrate, ensure the `account` row, take its advisory lock; exit (code 2) if another process
+   holds it.
+2. Refresh `market`, and read the account once (the collateral and every position).
 3. Look up every `order_tx` still `sent` or `unknown` and settle it.
-4. Load every grid whose status is `starting`, `running` or `halted`. A `starting` grid is halted and
-   its orders cancelled (the process died mid-Start).
-5. Subscribe the stream to the orderbooks of the running grids, and run a book check on each.
+4. Load every grid whose status is `starting`, `running` or `halted`. Of two live rows on one market, the
+   starting or running one with the highest id is kept and the others are stored as stopped without
+   touching the chain (a `duplicate-grid` alert). A `starting` grid is halted and its orders cancelled (the
+   process died mid-Start). Each running grid runs a book check; a grid that cannot be loaded is listed with
+   a `resume-failed` alert.
+5. Subscribe the stream to the orderbooks of the starting and running grids, and of the halted ones for
+   their price only.
 
 ### Start and Stop
 
-- **Start** inserts the `grid` row as `starting` (the unique index refuses a second live grid on the
-  market), inserts its `grid_order` rows and the `order_tx` rows for the placements, commits, then
-  sends. When the placements confirm and the trader id is known, the row becomes `running`.
+- **Start** is checked first, against the grids in memory and a fresh account read (nothing is written
+  for a refused Start). It cancels anything left on the market, inserts the `grid` row as `starting` (the
+  unique index refuses a second live grid on the market) with its `grid_order` rows, commits, then sends
+  the placements, each transaction's `order_tx` row inserted just before it goes out. When the placements
+  confirm and the trader id is known, the row becomes `running`.
 - **Stop** waits for sends on their way, cancels all, reads the position once to book fills that
   landed in that moment (`via = 'stop'`), deletes the `grid_order` rows, sets `stopped`, and closes
   the position if asked (`via = 'close'`).
+
+## The margin figures
+
+None of the margin figures is stored; `src/margin.ts` works them out from the rows above, the grids in
+memory and the newest account read (collateral and each market's position with its virtual quote, read
+from the chain, never from the database).
+
+- A grid's **budget left** = `margin_budget_usd` − `fees_usd` + `funding_usd` + `cash_usd` + its inventory
+  (worked out from `e`, `e0` and `size_lots`, less `base_position_lots`; 0 once `closed`) × the grid's
+  price.
+- **Set aside** = Σ budget left over the account's `starting`, `running` and `halted` grids. A halted
+  grid keeps its budget set aside until it is stopped.
+- **Equity** = the collateral + Σ over the grids' markets of the position's virtual quote + its lots ×
+  price (Phoenix's own unrealised P&L). A market with no grid is not counted.
+- **Free** = equity − set aside. Start refuses a budget more than free (to the cent).
+- The **initial margin Phoenix reserves** for a grid uses `max_leverage` and its `grid_order` rows; the
+  **budget liquidation prices** use `maintenance_fraction`. Both are the grid's frozen copies, not
+  `market`'s. A halted or stopped grid has no `grid_order` rows, so only its inventory counts.
 
 ## Indexes and sizes
 
@@ -437,13 +480,16 @@ A one-off import, run once with the bot stopped (its orders stay on the book):
 |---|---|
 | `grid.json` (the grid) | one `grid` row |
 | `grid.json` → `resting` | `grid_order` rows |
-| `grid.json` → `fills` | `fill` rows (`seq` from `sig` where there is one) |
-| `grid.json` → `appliedSeqs` | nothing: they exist only to refuse duplicates, and a duplicate from before the move is refused by `checked_slot` after the first book check |
+| `grid.json` → `fills` | `fill` rows: a stream fill whose signature matches exactly one of the file's `appliedSeqs` gets that as its `seq` (its chain identity, so a replay of it is refused); any other a generated one |
+| `grid.json` → `appliedSeqs` | no rows of their own: they supply the imported fills' `seq`s above, and at startup the grid's applied seqs are rebuilt from its stream `fill` rows |
 | `rpc-usage.jsonl` | `rpc_usage` rows |
-| alerts and log lines in memory | not moved: they are lost on any restart today |
+| alerts and log lines in memory | not moved: the previous version lost them on any restart |
 
 An imported grid's `cash_usd` and `fees_usd` are carried over as totals: they cannot be re-derived from
-its imported `fill` rows, because the file keeps only its last 500 fills.
+its imported `fill` rows, because the file keeps only its last 500 fills. A grid with no margin budget gets
+twice the initial margin Phoenix reserves for it at the mark, rounded up to a dollar.
 
-The bot then starts against the database, loads the grid as `running`, and its first book check
-confirms the import against the chain.
+The bot then starts against the database, loads the grid with the status it was imported with, and its
+first book check confirms the import against the chain. `import-json --reset` (a dry count) and
+`--reset --yes-delete` delete the account's rows again for a cutover after a rollback; see
+[cutover.md](cutover.md).
