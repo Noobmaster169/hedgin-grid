@@ -1,7 +1,8 @@
 import type { Alerts } from "./alerts.js";
+import type { TxStatus } from "./chain/send.js";
 import type { Engine } from "./engine.js";
 import type { GridState } from "./grid.js";
-import type { Store, StoredGrid } from "./store/store.js";
+import type { OrderTxRow, Store, StoredGrid } from "./store/store.js";
 
 /** What the manager lends the repairs: its store, its grids and its log and alert paths. */
 export interface RepairHost {
@@ -68,4 +69,66 @@ export async function closeExtras(h: RepairHost, rows: StoredGrid[]): Promise<St
     }
   }
   return rows.filter((r) => keep.get(r.state.config.symbol) === r);
+}
+
+/** A transaction not found this long after it was sent can no longer land: its blockhash has expired. */
+const TX_LIFE_MS = 150_000;
+
+/** By grid id, what the startup lookup found: its highest confirmed slot, and whether a transaction is still unknown. */
+export type Found = Map<number, { txSlot: number; unknown: boolean }>;
+
+/**
+ * At startup, before any grid resumes: every transaction still `sent` or `unknown` is looked up once.
+ * Confirmed or failed, it is settled so; not found (or not yet confirmed), it can no longer land once its
+ * blockhash expired (150 s after it was sent) and is settled failed, else it is left `unknown`. A lookup
+ * that throws changes no row, and every grid with an open row counts as having an unknown one. Each row
+ * counts only for its own grid. Never rejects.
+ */
+export async function settleOpenTxs(store: Store, accountId: number, status: (sigs: string[]) => Promise<(TxStatus | null)[]>, log: (line: string) => void): Promise<Found> {
+  const found: Found = new Map();
+  const of = (gridId: number) => {
+    const f = found.get(gridId) ?? { txSlot: 0, unknown: false };
+    found.set(gridId, f);
+    return f;
+  };
+  let rows: OrderTxRow[];
+  try {
+    rows = await store.openOrderTxs(accountId);
+  } catch (e) {
+    log(`could not read the transactions left open: ${msg(e)}`);
+    return found;
+  }
+  if (!rows.length) return found;
+  const n = `${rows.length} transaction${rows.length > 1 ? "s" : ""} left open`;
+  let statuses: (TxStatus | null)[];
+  try {
+    statuses = await status(rows.map((r) => r.signature));
+  } catch (e) {
+    log(`could not look up the ${n} (they stay as they are): ${msg(e)}`);
+    for (const r of rows) of(r.gridId).unknown = true;
+    return found;
+  }
+  const now = Date.now();
+  for (const [i, r] of rows.entries()) {
+    const s = statuses[i] ?? null;
+    let settle: { status: "confirmed" | "failed" | "unknown"; slot?: number; error?: string } | null;
+    if (s?.state === "confirmed") {
+      settle = { status: "confirmed", slot: s.slot };
+      of(r.gridId).txSlot = Math.max(of(r.gridId).txSlot, s.slot);
+    } else if (s?.state === "failed") settle = { status: "failed", error: s.error };
+    else if (now - r.sentAt > TX_LIFE_MS) settle = { status: "failed", error: "expired before landing (found at startup)" };
+    else {
+      of(r.gridId).unknown = true;
+      settle = r.status === "sent" ? { status: "unknown" } : null;
+    }
+    if (!settle) continue;
+    try {
+      await store.orderTxSettled(r.signature, { ...settle, at: now });
+    } catch (e) {
+      log(`could not store the outcome of transaction ${r.signature}: ${msg(e)}`);
+    }
+  }
+  const unknown = [...found.values()].filter((f) => f.unknown).length;
+  log(`looked up the ${n}${unknown ? `; ${unknown} grid${unknown > 1 ? "s" : ""} with one still unknown check${unknown > 1 ? "" : "s"} in 2 s` : ""}`);
+  return found;
 }

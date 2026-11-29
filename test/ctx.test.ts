@@ -3,7 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair, SystemProgram } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
-import { NOT_HOLDING_LOCK, createCtx, placeResult, purposeOf } from "../src/ctx.js";
+import type { SendCtx, TxOutcome } from "../src/chain/send.js";
+import { NOT_HOLDING_LOCK, type TxLog, createCtx, placeResult, purposeOf, recordedSend } from "../src/ctx.js";
 
 describe("purposeOf", () => {
   it("a cancel transaction is metered as cancel, every other send as place-order", () => {
@@ -27,12 +28,12 @@ describe("createCtx send", () => {
     let may = false;
     const ctx = createCtx(join(dir, "config.json"), join(dir, ".env"), { add: async () => undefined, since: async () => [] }, () => may);
     const ixs = [SystemProgram.transfer({ fromPubkey: signer.publicKey, toPubkey: signer.publicKey, lamports: 1 })];
-    const out = await ctx.send({ label: "place", ixs });
+    const out = await ctx.send({ label: "place", ixs }, null);
     expect(out).toEqual({ kind: "failed", error: "not sending: this process does not hold the lock on the vault" });
     expect(ctx.meter.report("1h").totals.calls).toBe(0);
     // with the lock held it does reach the RPC (which is not there: the call fails, but it is made)
     may = true;
-    await ctx.send({ label: "place", ixs }).catch(() => undefined);
+    await ctx.send({ label: "place", ixs }, null).catch(() => undefined);
     expect(ctx.meter.report("1h").totals.calls).toBeGreaterThan(0);
   });
 });
@@ -50,5 +51,68 @@ describe("placeResult", () => {
     expect(placeResult({ kind: "failed", signature: "s", error: "timeout", mayLand: true })).toEqual({ ok: false, error: "timeout" });
     expect(placeResult({ kind: "confirmed", signature: "s", slot: 9 })).toEqual({ ok: true, signature: "s", slot: 9 });
     expect(placeResult({ kind: "dryRun", logs: [], unitsConsumed: 1 })).toEqual({ ok: false, error: "dry run", landed: "no" });
+  });
+});
+
+describe("recordedSend", () => {
+  const tag = { gridId: 4, kind: "place" as const, levels: [3, 4] };
+  const info = { signature: "s1", computeUnits: 250_000, microLamports: 2_001, fast: true };
+  /** A send that signs, records through the hook, then "sends" (into `wire`) and ends with `out`. */
+  const sender = (out: TxOutcome, wire: string[]) => async (onSigned?: SendCtx["onSigned"]) => {
+    if (out.kind === "failed" && !out.signature) return out;
+    await onSigned?.(info);
+    wire.push("s1");
+    return out;
+  };
+  const log = () => {
+    const l = { rows: [] as unknown[], settles: [] as unknown[], fail: false };
+    const txs: TxLog = {
+      sent: async (row) => {
+        if (l.fail) throw new Error("database down");
+        l.rows.push(row);
+      },
+      settled: (sig, r) => void l.settles.push([sig, r.status, r.slot, r.error]),
+    };
+    return { l, txs };
+  };
+
+  it("writes the row before sending, with the units and price used, and settles a confirmed send with its slot", async () => {
+    const { l, txs } = log();
+    const wire: string[] = [];
+    const out = await recordedSend(sender({ kind: "confirmed", signature: "s1", slot: 77 }, wire), tag, txs, () => 1_000);
+    expect(out).toEqual({ kind: "confirmed", signature: "s1", slot: 77 });
+    expect(l.rows).toEqual([{ gridId: 4, kind: "place", signature: "s1", levels: [3, 4], fast: true, computeUnits: 250_000, microLamports: 2_001, sentAt: 1_000 }]);
+    expect(l.settles).toEqual([["s1", "confirmed", 77, undefined]]);
+  });
+
+  it("a row that cannot be written sends nothing and is a failure that certainly did not land", async () => {
+    const { l, txs } = log();
+    l.fail = true;
+    const wire: string[] = [];
+    const out = await recordedSend(sender({ kind: "confirmed", signature: "s1", slot: 77 }, wire), tag, txs, () => 1_000);
+    expect(wire).toEqual([]);
+    expect(out).toEqual({ kind: "failed", error: "not sent: could not record the transaction: database down" });
+    expect(placeResult(out)).toEqual({ ok: false, error: "not sent: could not record the transaction: database down", landed: "no" });
+    expect(l.settles).toEqual([]);
+  });
+
+  it("failed is stored as failed; may-land and blockhash-expired as unknown; a failed simulation and an untagged send not at all", async () => {
+    const cases: [TxOutcome, unknown[]][] = [
+      [{ kind: "failed", signature: "s1", error: "custom program error" }, [["s1", "failed", undefined, "custom program error"]]],
+      [{ kind: "failed", signature: "s1", error: "timeout", mayLand: true }, [["s1", "unknown", undefined, "timeout"]]],
+      [{ kind: "failed", signature: "s1", error: "blockhash expired before the transaction landed" }, [["s1", "unknown", undefined, "blockhash expired before the transaction landed"]]],
+      [{ kind: "failed", error: "simulation failed" }, []],
+    ];
+    for (const [out, settles] of cases) {
+      const { l, txs } = log();
+      await recordedSend(sender(out, []), tag, txs, () => 1_000);
+      expect(l.settles).toEqual(settles);
+      expect(l.rows).toHaveLength(settles.length);
+    }
+    const { l, txs } = log();
+    const wire: string[] = [];
+    await recordedSend(sender({ kind: "confirmed", signature: "s1", slot: 77 }, wire), null, txs, () => 1_000);
+    expect(wire).toEqual(["s1"]);
+    expect([l.rows, l.settles]).toEqual([[], []]);
   });
 });

@@ -8,7 +8,7 @@ import type { PerpMarket } from "./phoenix/types.js";
 import { fetchFundingSince, fetchPhoenixMarkets } from "./phoenix/api.js";
 import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
-import { createCtx, placeResult } from "./ctx.js";
+import { type TxTag, createCtx, placeResult, txLogOf } from "./ctx.js";
 import { type ChainDeps, GridManager } from "./manager.js";
 import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
 import { Alerts } from "./alerts.js";
@@ -19,6 +19,7 @@ import { WriteQueue } from "./store/writeQueue.js";
 import { LiveHub } from "./live.js";
 import { createServer } from "./server.js";
 import { type FillStream, extractOurTakerFills, startFillStream } from "./stream.js";
+import { signatureStatuses } from "./chain/send.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const WEB = join(ROOT, "web", "dist");
@@ -45,7 +46,10 @@ async function main() {
   const usage: UsageSink = { add: async (rows) => store().addUsage(rows), since: async (ms) => store().usageSince(ms) };
   // nothing goes to the chain unless this process holds the vault's lock (and is not shutting down)
   let maySend = (): boolean => false;
-  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"), usage, () => maySend());
+  /** Log lines, RPC usage and transaction outcomes: written in order, off the engine's path; a failure is only logged. */
+  const writes = new WriteQueue((msg) => console.error(stamp(msg)));
+  // every send made for a grid is recorded in `order_tx` (nothing is sent before the store is open: maySend)
+  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"), usage, () => maySend(), txLogOf(store, writes));
   const { meter, conn, config } = ctx;
   const trader = phoenixTraderAddress(ctx.vault);
   const vault = ctx.vault.toBase58();
@@ -62,8 +66,6 @@ async function main() {
   const { accountId } = opened;
   let stopping = false;
   maySend = () => !stopping && opened.held();
-  /** Log lines and RPC usage: written in order, off the engine's path; a failure is only logged. */
-  const writes = new WriteQueue((msg) => console.error(stamp(msg)));
   await meter.load();
   // the market list is Phoenix's API (not Triton, not the live loop): read at startup, refreshed hourly
   let markets = await fetchPhoenixMarkets();
@@ -105,24 +107,30 @@ async function main() {
   const account = new AccountReader((minSlot) => meter.withPurpose("position", () => readAccount(conn, trader, ex, ctx.signer.publicKey, minSlot)));
 
   /** What reaches the chain for one market's grid; Ctx.send is called only here (place, cancel all, close). */
-  const engineDeps = (symbol: string, _gridId: () => number, marketOf: () => PerpMarket): ChainDeps => {
+  const engineDeps = (symbol: string, gridId: () => number | null, marketOf: () => PerpMarket): ChainDeps => {
     const own = (s: string) => {
       if (s !== symbol) throw new Error(`the ${symbol} grid's deps were asked about ${s}`);
       return marketOf();
     };
     const book = () => new PublicKey(marketOf().marketPubkey);
+    // a send before the grid has a row (Start's cancel-all, before its first save; a close with no grid)
+    // has no grid to be recorded against: it is sent unrecorded (`order_tx.grid_id` refers to a grid row)
+    const tag = (kind: TxTag["kind"], levels: number[] = []): TxTag | null => {
+      const id = gridId();
+      return id === null ? null : { gridId: id, kind, levels };
+    };
     return {
       now: Date.now,
       market: async (s) => own(s),
       // every call is counted against its market (a send's own purpose comes from its label)
       mark: (s) => meter.withPurpose("startup", () => readMark(conn, ex, own(s)), symbol),
-      place: (actions, opts) => meter.withPurpose("place-order", async () => placeResult(await ctx.send(await placeLimitTx(await ctx.ix(), ex, marketOf(), actions, opts))), symbol),
+      place: (actions, opts) => meter.withPurpose("place-order", async () => placeResult(await ctx.send(await placeLimitTx(await ctx.ix(), ex, marketOf(), actions, opts), tag("place", actions.map((a) => a.level)))), symbol),
       resolveTraderId: (s, sig) => meter.withPurpose("startup", () => (own(s), resolveTraderId(conn, sig, trader, book())), symbol),
       cancelAll: (s) =>
         meter.withPurpose(
           "cancel",
           async () => {
-            const out = await ctx.send(await cancelAllTx(await ctx.ix(), ex, own(s)));
+            const out = await ctx.send(await cancelAllTx(await ctx.ix(), ex, own(s)), tag("cancel"));
             if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
             return out.slot;
           },
@@ -134,7 +142,7 @@ async function main() {
           async () => {
             const m = own(s);
             const top = await readTop(conn, book());
-            const out = await ctx.send(await marketCloseTx(await ctx.ix(), ex, m, side, lots, top));
+            const out = await ctx.send(await marketCloseTx(await ctx.ix(), ex, m, side, lots, top), tag("close"));
             if (out.kind === "confirmed") return { ok: true as const, signature: out.signature, slot: out.slot };
             return out.kind === "failed" ? { ok: false as const, error: out.error, mayLand: out.mayLand === true } : { ok: false as const, error: "simulated only (dry run): nothing was sent" };
           },
@@ -190,6 +198,8 @@ async function main() {
   });
   const grids = new GridManager({ store: store(), accountId, markets: () => markets, maxGrids: config.maxGrids, engineDeps, stream, account, hub, bookCheckMs: config.bookCheckSeconds * 1000, alerts, writes });
   manager = grids;
+  // transactions a previous process sent and never saw settle: looked up before any grid's first check
+  await grids.settleOpenTxs((sigs) => meter.withPurpose("startup", () => signatureStatuses(conn, sigs)));
   await grids.resumeAll();
   /** Stopped first on shutdown. */
   const timers: NodeJS.Timeout[] = [];

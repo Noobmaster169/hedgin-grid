@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { GridConfig, PlaceAction } from "../src/grid.js";
 import type { GridManager } from "../src/manager.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
+import type { OrderTxRow } from "../src/store/store.js";
 import { CFG, T } from "./fakeExchange.js";
 import { buildGrid, type GridState } from "../src/grid.js";
 import { BTC, SOL, flush, setup } from "./fakeChain.js";
@@ -311,7 +312,7 @@ describe("GridManager", () => {
     await mgr.start(cfg("SOL"));
     expect(await mgr.closePosition("SOL")).toEqual({ status: 409, error: "stop the grid first: it is running on this market" });
     chain.move("BTC", 30);
-    expect(await mgr.closePosition("BTC")).toEqual({ lots: 30, side: "sell", signature: "closeBTC" });
+    expect(await mgr.closePosition("BTC")).toEqual({ lots: 30, side: "sell", signature: expect.stringMatching(/^closeBTC/) });
     expect(chain.markets.BTC!.position).toBe(0);
     expect(await mgr.closePosition("ETH")).toEqual({ status: 400, error: "unknown market ETH" });
     mgr.close();
@@ -454,5 +455,172 @@ describe("GridManager", () => {
     const events = await store.events(r.id, { limit: 50 });
     expect(events.find((e) => e.kind === "error")?.message).toMatch(/SOL: the trades list failed: hub down/);
     mgr.close();
+  });
+});
+
+/** Every order_tx write of a store, in order, into `order` (shared with the chain's `wire:` entries). */
+function recording(store: MemoryStore, order: string[]) {
+  const rows: OrderTxRow[] = [];
+  const sent = store.orderTxSent.bind(store);
+  const settled = store.orderTxSettled.bind(store);
+  store.orderTxSent = async (row) => {
+    const id = await sent(row);
+    order.push(`row:${row.signature}`);
+    rows.push({ ...row, id, status: "sent", slot: null, error: null, settledAt: null });
+    return id;
+  };
+  store.orderTxSettled = async (sig, r) => {
+    await settled(sig, r);
+    order.push(`settled:${sig}`);
+    const row = rows.find((x) => x.signature === sig);
+    if (row) Object.assign(row, { status: r.status, slot: r.slot ?? null, error: r.error ?? null, settledAt: r.at });
+  };
+  return rows;
+}
+
+describe("sent transactions", () => {
+  it("a place is recorded as sent, with its levels, before it is sent, and as confirmed with its slot after", async () => {
+    const store = new MemoryStore();
+    const order: string[] = [];
+    const rows = recording(store, order);
+    const { chain, mgr } = await setup({ store });
+    chain.order = order;
+    const { id } = (await mgr.start(cfg("SOL"))) as { id: number };
+    await flush();
+    // Start's 20 orders, as many to a transaction as fit; the cancel-all before the grid had a row is not recorded
+    expect(chain.markets.SOL!.cancels).toBe(1);
+    expect(rows.map((r) => r.kind)).toEqual(rows.map(() => "place"));
+    expect(rows.flatMap((r) => r.levels).sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]);
+    rows.length = 0;
+    order.length = 0;
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    expect(rows).toEqual([
+      { id: expect.any(Number), gridId: id, kind: "place", signature: expect.any(String), status: "confirmed", levels: [10], fast: true, computeUnits: 200_000, microLamports: 1_000, slot: chain.slot(), error: null, sentAt: expect.any(Number), settledAt: expect.any(Number) },
+    ]);
+    const sig = rows[0]!.signature;
+    expect(order).toEqual([`row:${sig}`, `wire:${sig}`, `settled:${sig}`]);
+    mgr.close();
+  });
+
+  it("a failed place is recorded with its error; one whose status could not be read as unknown; a failed simulation not at all", async () => {
+    const store = new MemoryStore();
+    const rows = recording(store, []);
+    const { chain, mgr } = await setup({ store });
+    await mgr.start(cfg("SOL"));
+    await flush();
+    rows.length = 0;
+    chain.result = (_s, kind) => (kind === "place" ? { error: "custom program error: 0x1771" } : "ok");
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    expect(rows.map((r) => [r.kind, r.levels, r.status, r.error])).toEqual([["place", [10], "failed", "custom program error: 0x1771"]]);
+    rows.length = 0;
+    chain.result = (_s, kind) => (kind === "place" ? { error: "could not read the transaction's status before the timeout", mayLand: true } : "ok");
+    mgr.routeFill("SOL", chain.fill("SOL", T(98), "s2:0"));
+    await flush();
+    expect(rows.map((r) => [r.levels, r.status, r.error])).toEqual([[[9], "unknown", "could not read the transaction's status before the timeout"]]);
+    rows.length = 0;
+    const wired = chain.wire.length;
+    chain.result = (_s, kind) => (kind === "place" ? "sim" : "ok");
+    mgr.routeFill("SOL", chain.fill("SOL", T(97), "s3:0"));
+    await flush();
+    expect(chain.markets.SOL!.logs.join("\n")).toMatch(/simulation failed/);
+    expect(rows).toEqual([]);
+    expect(chain.wire).toHaveLength(wired);
+    mgr.close();
+  });
+
+  it("a place whose row cannot be written sends nothing, and SOL's failing record never stops BTC's place", async () => {
+    const store = new MemoryStore();
+    const { chain, mgr } = await setup({ store });
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    await mgr.start(cfg("BTC"));
+    await flush();
+    const sent = store.orderTxSent.bind(store);
+    store.orderTxSent = async (row) => {
+      if (row.gridId === sol.id) throw new Error("database down");
+      return sent(row);
+    };
+    const wired = chain.wire.length;
+    chain.markets.SOL!.placed = [];
+    chain.markets.BTC!.placed = [];
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    mgr.routeFill("BTC", chain.fill("BTC", T(99), "b1:0"));
+    await flush();
+    expect(chain.markets.SOL!.placed).toEqual([]);
+    expect(chain.markets.SOL!.logs.join("\n")).toMatch(/place sell 0\.49 @ [\d.]+ failed: not sent: could not record the transaction: database down/);
+    expect(placesOf(chain.markets.BTC!.placed)).toEqual(["sell@10"]);
+    expect(chain.wire.slice(wired).every((s) => s.includes("BTC"))).toBe(true);
+    mgr.close();
+  });
+});
+
+describe("transactions left open at startup", () => {
+  /** SOL and BTC running, then the process gone; `open` rows written for SOL's grid as a dying process would have. */
+  async function stopped() {
+    const first = await setup();
+    const sol = (await first.mgr.start(cfg("SOL"))) as { id: number };
+    const btc = (await first.mgr.start(cfg("BTC"))) as { id: number };
+    await flush();
+    first.mgr.close();
+    const { chain, store } = first;
+    const leave = (signature: string, ageMs: number) => store.orderTxSent({ gridId: sol.id, kind: "place", signature, levels: [10], fast: true, computeUnits: 1, microLamports: 1, sentAt: Date.now() - ageMs });
+    return { chain, store, sol, btc, leave, accountId: first.accountId };
+  }
+
+  it("at startup a transaction left as 'sent' is looked up: confirmed raises the grid's tx slot before the first check", async () => {
+    const { chain, store, leave, accountId } = await stopped();
+    await leave("landed", 5_000);
+    const second = await setup({ chain, store });
+    const asked: string[][] = [];
+    const slot = chain.slot() + 500;
+    await second.mgr.settleOpenTxs(async (sigs) => (asked.push(sigs), sigs.map(() => ({ state: "confirmed", slot }))));
+    expect(asked).toEqual([["landed"]]);
+    expect(await store.openOrderTxs(accountId)).toEqual([]);
+    chain.markets.SOL!.minSlots = [];
+    chain.markets.BTC!.minSlots = [];
+    await second.mgr.resumeAll();
+    // SOL's first check reads no older than its transaction; BTC's is not raised by SOL's
+    expect(chain.markets.SOL!.minSlots[0]).toBe(slot);
+    expect(chain.markets.BTC!.minSlots[0]).toBeLessThan(slot);
+    second.mgr.close();
+  });
+
+  it("not found and older than its blockhash's life: settled failed; a lookup failure settles nothing", async () => {
+    const { chain, store, leave, accountId } = await stopped();
+    await leave("old", 200_000);
+    const second = await setup({ chain, store });
+    await second.mgr.settleOpenTxs(async () => {
+      throw new Error("rpc down");
+    });
+    expect((await store.openOrderTxs(accountId)).map((r) => [r.signature, r.status])).toEqual([["old", "sent"]]);
+    const settled: unknown[] = [];
+    const orig = store.orderTxSettled.bind(store);
+    store.orderTxSettled = async (sig, r) => void (settled.push([sig, r.status, r.error]), await orig(sig, r));
+    await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => null));
+    expect(settled).toEqual([["old", "failed", "expired before landing (found at startup)"]]);
+    expect(await store.openOrderTxs(accountId)).toEqual([]);
+    await second.mgr.resumeAll();
+    expect(second.mgr.live().map((g) => g.state.status)).toEqual(["running", "running"]);
+    second.mgr.close();
+  });
+
+  it("not found and young: stays unknown, and its grid's first check waits 2 s while the other grid's does not", async () => {
+    const { chain, store, leave, accountId } = await stopped();
+    await leave("young", 10_000);
+    const second = await setup({ chain, store });
+    await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => ({ state: "pending" })));
+    expect((await store.openOrderTxs(accountId)).map((r) => [r.signature, r.status])).toEqual([["young", "unknown"]]);
+    const reads = { SOL: chain.markets.SOL!.bookReads, BTC: chain.markets.BTC!.bookReads };
+    const resumed = second.mgr.resumeAll();
+    await flush();
+    expect(chain.markets.SOL!.bookReads).toBe(reads.SOL);
+    expect(chain.markets.BTC!.bookReads).toBe(reads.BTC + 1);
+    expect(second.timers.live().map((t) => t.ms)).toEqual([2_000]);
+    second.timers.fire(2_000);
+    await resumed;
+    expect(chain.markets.SOL!.bookReads).toBe(reads.SOL + 1);
+    expect(second.mgr.live().map((g) => g.state.status)).toEqual(["running", "running"]);
+    second.mgr.close();
   });
 });

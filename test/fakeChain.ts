@@ -1,4 +1,6 @@
 import { AccountReader } from "../src/account.js";
+import type { TxOutcome } from "../src/chain/send.js";
+import { type TxLog, type TxTag, placeResult, recordedSend, txLogOf } from "../src/ctx.js";
 import type { OurOrder, PlaceAction } from "../src/grid.js";
 import { LiveHub } from "../src/live.js";
 import { type ChainDeps, GridManager } from "../src/manager.js";
@@ -23,15 +25,27 @@ export const flush = async () => {
 /** One fake chain: a shared slot clock and one account, a book and a position per market. */
 export function fakeChain() {
   let slot = 100;
-  const m = (mk: PerpMarket) => ({ market: mk, book: [] as OurOrder[], position: 0, placed: [] as PlaceAction[], cancels: 0, bookReads: 0, logs: [] as string[] });
+  const m = (mk: PerpMarket) => ({ market: mk, book: [] as OurOrder[], position: 0, placed: [] as PlaceAction[], cancels: 0, bookReads: 0, minSlots: [] as number[], logs: [] as string[] });
   const c = {
     markets: { SOL: m(SOL), BTC: m(BTC) } as Record<string, ReturnType<typeof m>>,
+    /** Part of every signature this chain makes. */
+    id: Math.random().toString(36).slice(2, 8),
     collateral: 3000,
     /** The account reader's clock (ms). */
     now: 0,
     accountReads: 0,
     /** Chain calls that throw, by market (failure isolation). */
     broken: new Set<string>(),
+    /**
+     * How a send ends: "ok" lands it; "sim" fails its simulation (never signed nor sent); an error sends it
+     * and it does not land (`mayLand`: its status could not be read).
+     */
+    result: (_symbol: string, _kind: TxTag["kind"]): "ok" | "sim" | { error: string; mayLand?: boolean } => "ok",
+    /** Every signature as its bytes go out, in order; `order` gets `wire:<sig>` too (a test may share it). */
+    wire: [] as string[],
+    order: [] as string[],
+    /** Sends so far, by market and kind: their signatures' numbers. */
+    sends: {} as Record<string, number>,
     slot: () => slot,
     /** A taker fills our order on `symbol` at `priceTicks` in full; returns the stream fill. */
     fill(symbol: string, priceTicks: number, seq: string): StreamFill {
@@ -52,10 +66,37 @@ export function fakeChain() {
       c.accountReads++;
       return { slot, collateralUsd: c.collateral, positions: new Map(Object.values(c.markets).map((x) => [x.market.assetId, x.position])) };
     },
-    /** `marketOf`: the manager's resolver, called on every chain call as main's deps do. */
-    deps(symbol: string, resolve?: () => PerpMarket): ChainDeps {
+    /**
+     * `marketOf`: the manager's resolver, called on every chain call as main's deps do. Every send goes
+     * through `recordedSend` as main's does, tagged with `gridId()` (none before the grid has a row).
+     */
+    deps(symbol: string, resolve?: () => PerpMarket, gridId: () => number | null = () => null, txs: TxLog | null = null): ChainDeps {
       const x = c.markets[symbol]!;
       const marketOf = resolve ?? (() => x.market);
+      /** One transaction: signed, recorded, sent; `land` is what it does on the chain when it lands. */
+      const send = (kind: TxTag["kind"], levels: number[], fast: boolean, land: () => void): Promise<TxOutcome> => {
+        const id = gridId();
+        return recordedSend(
+          async (onSigned) => {
+            const r = c.result(symbol, kind);
+            if (r === "sim") return { kind: "failed", error: "simulation failed (custom 6001)" };
+            const key = `${kind}${symbol}`;
+            const n = (c.sends[key] = (c.sends[key] ?? 0) + 1);
+            // unique across chains: tests on one database share the order_tx table
+            const signature = `${kind === "place" ? "sig" : kind}${symbol}${n}.${c.id}`;
+            await onSigned?.({ signature, computeUnits: 200_000, microLamports: 1_000, fast });
+            c.wire.push(signature);
+            c.order.push(`wire:${signature}`);
+            if (r !== "ok") return { kind: "failed", signature, ...r };
+            land();
+            slot += 1;
+            return { kind: "confirmed", signature, slot };
+          },
+          id === null ? null : { gridId: id, kind, levels },
+          txs,
+          Date.now,
+        );
+      };
       const own = (s: string) => {
         if (s !== symbol) throw new Error(`${symbol}'s deps called for ${s}`);
         if (marketOf().symbol !== symbol) throw new Error(`${symbol}'s deps resolved ${marketOf().symbol}`);
@@ -65,31 +106,34 @@ export function fakeChain() {
         now: () => 1_700_000_000_000,
         market: async (s) => (own(s), x.market),
         mark: async () => 100.3,
-        place: async (actions) => {
+        place: async (actions, opts) => {
           own(symbol);
-          for (const a of actions) {
-            x.placed.push(a);
-            x.book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots });
-          }
-          slot += 1;
-          return { ok: true, signature: `sig${symbol}${x.placed.length}`, slot };
+          const out = await send("place", actions.map((a) => a.level), opts?.fast === true, () => {
+            for (const a of actions) {
+              x.placed.push(a);
+              x.book.push({ side: a.side, priceTicks: a.priceTicks, remainingLots: a.lots });
+            }
+          });
+          return placeResult(out);
         },
         resolveTraderId: async () => 7,
         cancelAll: async (s) => {
           own(s);
-          x.cancels++;
-          x.book = [];
-          slot += 1;
-          return slot;
+          const out = await send("cancel", [], false, () => {
+            x.cancels++;
+            x.book = [];
+          });
+          if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
+          return out.slot;
         },
         closeMarket: async (s, side, lots) => {
           own(s);
-          x.position += side === "buy" ? lots : -lots;
-          slot += 1;
-          return { ok: true, signature: `close${symbol}`, slot };
+          const out = await send("close", [], false, () => void (x.position += side === "buy" ? lots : -lots));
+          if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
+          return { ok: false, error: out.kind === "failed" ? out.error : "dry run", mayLand: out.kind === "failed" && out.mayLand === true };
         },
         takerFill: async () => null,
-        readBook: async (s) => (own(s), x.bookReads++, { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
+        readBook: async (s, _id, minSlot) => (own(s), x.bookReads++, x.minSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
         sleep: async () => undefined,
       };
     },
@@ -130,18 +174,19 @@ export async function setup(o: { chain?: ReturnType<typeof fakeChain>; store?: S
   const hub = new LiveHub({ snapshot: () => ({}), now: () => 0 });
   const alerts: string[] = [];
   const account = new AccountReader(chain.readAccount, () => chain.now);
+  const writes = o.writes ?? { push: (_what: string, write: () => Promise<void>) => void write().catch(() => undefined) };
   const mgr = new GridManager({
     store,
     accountId,
     markets: o.markets ?? (() => [SOL, BTC]),
     maxGrids: o.maxGrids ?? 5,
-    engineDeps: (symbol, _id, market) => chain.deps(symbol, market),
+    engineDeps: (symbol, id, market) => chain.deps(symbol, market, id, txLogOf(() => store, writes)),
     stream,
     account,
     hub,
     bookCheckMs: 300_000,
     alerts: { raise: async (kind, message) => void alerts.push(`${kind}: ${message}`) },
-    writes: o.writes ?? { push: (_what, write) => void write().catch(() => undefined) },
+    writes,
     setTimer: timers.setTimer,
     print: (line) => {
       for (const x of Object.values(chain.markets)) if (line.includes(` ${x.market.symbol} `)) x.logs.push(line);

@@ -52,9 +52,10 @@ export interface SendCtx {
   hot?: HotPath;
   /**
    * Awaited once the transaction is signed and before its first send: the caller records the signature
-   * (the store's `order_txs`). A throw from it sends nothing and rejects the send.
+   * (the store's `order_tx`), with the compute units and unit price it was built with, and whether it went
+   * without simulating (`fast`). A throw from it sends nothing and rejects the send.
    */
-  onSigned?: (signature: string) => Promise<void>;
+  onSigned?: (info: { signature: string; computeUnits: number; microLamports: number; fast: boolean }) => Promise<void>;
 }
 
 const FEE_TTL_MS = 60_000;
@@ -185,11 +186,12 @@ export async function sendTx(ctx: SendCtx, req: TxRequest): Promise<TxOutcome> {
   }
 
   const { blockhash, lastValidBlockHeight } = hot?.blockhash() ?? (await io.latestBlockhash());
-  const tx = compile(payer, blockhash, units, microLamports + (hot?.nextNonce() ?? 0), req);
+  const price = microLamports + (hot?.nextNonce() ?? 0);
+  const tx = compile(payer, blockhash, units, price, req);
   tx.sign([signer]);
   const signature = bs58.encode(tx.signatures[0]!);
   const raw = tx.serialize();
-  await ctx.onSigned?.(signature);
+  await ctx.onSigned?.({ signature, computeUnits: units, microLamports: price, fast: knownUnits !== null });
   const resend = async () => {
     try {
       await io.send(raw);
@@ -231,6 +233,27 @@ export async function sendTx(ctx: SendCtx, req: TxRequest): Promise<TxOutcome> {
   }
 }
 
+/** What one `getSignatureStatuses` call takes at most. */
+const STATUSES_PER_CALL = 100;
+
+/** A signature status as the RPC returns it: null when the node knows nothing of it. */
+function statusOf(s: { slot: number; err: unknown; confirmationStatus?: string | null } | null): TxStatus | null {
+  if (!s) return null;
+  if (s.err) return { state: "failed", error: JSON.stringify(s.err) };
+  return s.confirmationStatus === "confirmed" || s.confirmationStatus === "finalized" ? { state: "confirmed", slot: s.slot } : { state: "pending" };
+}
+
+/** Many signatures' statuses, history searched: one call per 100. Null for a signature the node does not know. */
+export async function signatureStatuses(conn: Pick<Connection, "getSignatureStatuses">, sigs: string[]): Promise<(TxStatus | null)[]> {
+  const out: (TxStatus | null)[] = [];
+  for (let i = 0; i < sigs.length; i += STATUSES_PER_CALL) {
+    const chunk = sigs.slice(i, i + STATUSES_PER_CALL);
+    const r = await conn.getSignatureStatuses(chunk, { searchTransactionHistory: true });
+    out.push(...chunk.map((_, j) => statusOf(r.value[j] ?? null)));
+  }
+  return out;
+}
+
 const MIN_MICRO_LAMPORTS = 1_000;
 const PRIORITY_CAP: Record<"low" | "medium" | "high", [number, number]> = { low: [0.5, 5_000], medium: [0.75, 20_000], high: [0.9, 100_000] };
 
@@ -260,9 +283,7 @@ export function connectionIo(conn: Connection, level: "low" | "medium" | "high" 
     send: (raw) => conn.sendRawTransaction(raw, { skipPreflight: true, maxRetries: 0 }),
     status: async (signature) => {
       const s = (await conn.getSignatureStatuses([signature], { searchTransactionHistory: true })).value[0];
-      if (!s) return { state: "pending" };
-      if (s.err) return { state: "failed", error: JSON.stringify(s.err) };
-      return s.confirmationStatus === "confirmed" || s.confirmationStatus === "finalized" ? { state: "confirmed", slot: s.slot } : { state: "pending" };
+      return statusOf(s ?? null) ?? { state: "pending" };
     },
     blockHeight: () => conn.getBlockHeight("confirmed"),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),

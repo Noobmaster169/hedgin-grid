@@ -1,10 +1,11 @@
 import type { AccountReader } from "./account.js";
 import type { Alerts } from "./alerts.js";
 import { type CloseResult, Engine, type EngineDeps, type EngineView, type LogKind } from "./engine.js";
+import type { TxStatus } from "./chain/send.js";
 import { MarketFeed, type SetTimer } from "./feed.js";
 import type { GridConfig, GridPnl, GridState } from "./grid.js";
 import type { LiveHub } from "./live.js";
-import { type RepairHost, clearOrphan, closeExtras } from "./repair.js";
+import { type Found, type RepairHost, clearOrphan, closeExtras, settleOpenTxs } from "./repair.js";
 import { type GridMargin, allocatedUsd, gridMargin } from "./margin.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import { LiveGridExists, type Store, type StoredGrid } from "./store/store.js";
@@ -35,6 +36,12 @@ interface Grid {
 
 const OCCUPYING: readonly (GridState["status"] | undefined)[] = ["starting", "running", "halted"];
 const FOLLOWED: readonly (GridState["status"] | undefined)[] = ["starting", "running"];
+/** How long a grid with a transaction still unknown at startup waits before its first check. */
+const UNKNOWN_TX_WAIT_MS = 2_000;
+const realTimer: SetTimer = (fn, ms) => {
+  const t = setTimeout(fn, ms);
+  return () => clearTimeout(t);
+};
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
@@ -51,6 +58,8 @@ export class GridManager {
   private streamStatus: StreamStatus = "connecting";
   private resuming = false;
   private closed = false;
+  /** By grid id, what `settleOpenTxs` found: its highest confirmed slot, and whether a transaction is still unknown. */
+  private found: Found = new Map();
 
   constructor(
     private readonly o: {
@@ -59,7 +68,8 @@ export class GridManager {
       markets(): PerpMarket[];
       maxGrids: number;
       /** `market()`: the market as the current list has it, else as the grid was created with; throws only when neither knows it. */
-      engineDeps(symbol: string, gridId: () => number, market: () => PerpMarket): ChainDeps;
+      /** `gridId()`: the grid's row id, null until its first save created it (its sends are then not recorded). */
+      engineDeps(symbol: string, gridId: () => number | null, market: () => PerpMarket): ChainDeps;
       stream: FillStream;
       account: AccountReader;
       hub: LiveHub;
@@ -101,7 +111,7 @@ export class GridManager {
       if (s !== g.symbol) throw new Error(`the ${g.symbol} grid asked about ${s}`);
     };
     return {
-      ...this.o.engineDeps(g.symbol, () => g.id ?? 0, () => this.marketOf(g)),
+      ...this.o.engineDeps(g.symbol, () => g.id, () => this.marketOf(g)),
       save: async (s, sync) => {
         if (g.id !== null) return store.saveGrid(g.id, s, sync);
         try {
@@ -111,7 +121,8 @@ export class GridManager {
           throw e;
         }
       },
-      load: async () => (g.stored ? { state: g.stored.state, sync: g.stored.sync } : null),
+      // a transaction of this grid found confirmed at startup: its first check reads no older than it
+      load: async () => (g.stored ? { state: g.stored.state, sync: { ...g.stored.sync, txSlot: Math.max(g.stored.sync.txSlot, this.found.get(g.stored.id)?.txSlot ?? 0) } } : null),
       // every position read of every grid is the account's one shared read
       readPosition: async (s, minSlot) => {
         mine(s);
@@ -237,12 +248,25 @@ export class GridManager {
     try {
       const gs = rows.map((r) => this.create(r.state.config.symbol, r));
       this.grids.push(...gs);
-      // each resume never rejects; their checks share the account read
-      await Promise.all(gs.map((g) => g.engine.resume()));
+      // each resume never rejects; their checks share the account read. A grid with a transaction still
+      // unknown waits a moment first: by then it has landed (its check reads at the current slot) or the
+      // next periodic check finds it
+      await Promise.all(
+        gs.map(async (g) => {
+          if (g.id !== null && this.found.get(g.id)?.unknown) await new Promise<void>((r) => (this.o.setTimer ?? realTimer)(r, UNKNOWN_TX_WAIT_MS));
+          await g.engine.resume();
+        }),
+      );
     } finally {
       this.resuming = false;
+      this.found.clear();
     }
     this.sync();
+  }
+
+  /** At startup, before `resumeAll`: the transactions left open are looked up and settled (see `repair.ts`). */
+  async settleOpenTxs(status: (sigs: string[]) => Promise<(TxStatus | null)[]>): Promise<void> {
+    this.found = await settleOpenTxs(this.o.store, this.o.accountId, status, (m) => this.print(`${new Date().toISOString()} [startup] ${m}`));
   }
 
   start(cfg: GridConfig): Promise<{ ok: true; id: number } | { error: string }> {

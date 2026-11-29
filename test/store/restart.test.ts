@@ -118,6 +118,43 @@ describe.skipIf(!URL)("the service on Postgres", () => {
     }
   });
 
+  it("every send of a grid is an order_tx row on Postgres, and the next process settles what was left open", async () => {
+    const o = await open("vault-txs");
+    const a = await setup({ store: o.store, accountId: o.accountId });
+    const { chain } = a;
+    const sol = (await a.mgr.start(cfg("SOL"))) as { id: number };
+    a.mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await until(() => chain.markets.SOL!.placed.length === 21);
+    const rows = async () =>
+      (await admin.pool.query(`select kind, status, levels, fast, slot from ${schema}.order_tx where grid_id = $1 order by id`, [sol.id])).rows as { kind: string; status: string; levels: number[]; fast: boolean; slot: string | number | null }[];
+    // the outcomes are queued writes: wait for the last one
+    let got = await rows();
+    for (let i = 0; i < 200 && (got.length === 0 || got.some((r) => r.status !== "confirmed")); i++) {
+      await sleep(10);
+      got = await rows();
+    }
+    expect(got.every((r) => r.kind === "place" && r.status === "confirmed" && r.slot !== null)).toBe(true);
+    expect(got.flatMap((r) => r.levels)).toHaveLength(21);
+    expect(got.at(-1)).toMatchObject({ levels: [10], fast: true });
+    a.mgr.close();
+    // the process died with one transaction sent and never settled
+    await o.store.orderTxSent({ gridId: sol.id, kind: "place", signature: `left-${schema}`, levels: [10], fast: true, computeUnits: 1, microLamports: 1, sentAt: Date.now() - 1_000 });
+    const db2 = openDb(url);
+    try {
+      const b = await setup({ chain, store: new PgStore(db2), accountId: o.accountId });
+      await b.mgr.settleOpenTxs(async (sigs) => sigs.map(() => ({ state: "confirmed", slot: 4_242 })));
+      expect(await b.store.openOrderTxs(o.accountId)).toEqual([]);
+      const left = (await admin.pool.query(`select status, slot from ${schema}.order_tx where signature = $1`, [`left-${schema}`])).rows[0];
+      expect([left.status, Number(left.slot)]).toEqual(["confirmed", 4_242]);
+      chain.markets.SOL!.minSlots = [];
+      await b.mgr.resumeAll();
+      expect(chain.markets.SOL!.minSlots[0]).toBe(4_242);
+      b.mgr.close();
+    } finally {
+      await db2.close();
+    }
+  });
+
   it("the database going away mid-run sends nothing and does not crash; when it returns a check recovers", async () => {
     let o = await open("vault-outage");
     // the process opens the database again when it is back: the manager's store follows it
@@ -134,10 +171,12 @@ describe.skipIf(!URL)("the service on Postgres", () => {
 
     // 1. the connection a fill's save takes is killed under it
     type Client = { query: (q: string) => Promise<{ rows: { pid: number }[] }> };
-    const pool = o.db.pool as unknown as { connect: () => Promise<Client> };
+    const pool = o.db.pool as unknown as { connect: (cb?: unknown) => Promise<Client> };
     const connect = pool.connect.bind(pool);
     let armed = true;
-    pool.connect = async () => {
+    pool.connect = async (cb?: unknown) => {
+      // `pool.query` (a send's order_tx row) connects with a callback: passed through as it is
+      if (cb) return connect(cb);
       const c = await connect();
       if (armed) {
         armed = false;
