@@ -24,6 +24,8 @@ export interface Estimate {
   liqInsideRange: boolean;
   /** What Phoenix would reserve for the grid at the price: worst side × price ÷ max leverage. */
   initialMarginUsd: number;
+  /** The margin the grid must be able to post (the bot's Start check): worst side at the higher of the price and its average order price ÷ max leverage. */
+  requiredMarginUsd: number;
   /** Worst case each side, in base units: every buy filled (long), every sell filled (short). */
   maxLongBase: number;
   maxShortBase: number;
@@ -60,6 +62,8 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
   const g = buildGrid({ symbol: "", lower: L, upper: U, levels: N, usdPerOrder, marginBudgetUsd: C }, market, P, 0);
   if ("error" in g) return { error: /below one base lot/.test(g.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : g.error };
   const m = gridMargin(g, Math.round(P / usdPerTick(market)), C);
+  // the bot refuses these at Start (its budget check): refuse them here too, with the same number
+  if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${maxLeverage}x. Raise the investment, or lower the leverage or the number of grids.` };
   const base = (lots: number) => lots / 10 ** d;
   const q = base(g.sizeLots);
   const spacing = (U - L) / N;
@@ -79,6 +83,7 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
     liqUp: m.liqUp,
     liqInsideRange: (m.liqDown !== null && m.liqDown > L) || (m.liqUp !== null && m.liqUp < U),
     initialMarginUsd: m.initialMarginUsd,
+    requiredMarginUsd: m.requiredMarginUsd,
     maxLongBase: base(m.longLots),
     maxShortBase: base(m.shortLots),
     leverageUsed: m.leverage,

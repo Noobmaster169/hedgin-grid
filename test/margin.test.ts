@@ -31,6 +31,12 @@ describe("gridMargin", () => {
 
   it("initial margin is Phoenix's: worst-side quantity at the price, over max leverage", () => expect(m.initialMarginUsd).toBeCloseTo((49.8 * 100.3) / 25, 6)); // 199.80
 
+  it("required margin is the worst side at the higher of the price and its average order price, over max leverage", () => {
+    // sells average 105.5, above the 100.3 mark: 49.8 × 105.5 ÷ 25 = 210.156; buys: 49.8 × 100.3 ÷ 25 = 199.80
+    expect(m.requiredMarginUsd).toBeCloseTo((49.8 * 105.5) / 25, 9);
+    expect(gridMargin(g, T(108), 2000).requiredMarginUsd).toBeCloseTo((49.8 * 108) / 25, 9); // the price above the average
+  });
+
   it("budget liquidation prices of a fresh grid", () => {
     expect(m.liqDown).toBeCloseTo((4.98 * 945 - 2000) / (49.8 * 0.98), 6); // 55.45
     expect(m.liqUp).toBeCloseTo((2000 + 4.98 * 1055) / (49.8 * 1.02), 6); // 142.80
@@ -110,10 +116,12 @@ describe("startCheck", () => {
 
   it("refuses when the worst side's initial margin exceeds the budget", () => {
     // the sells: 49.8 SOL at their 105.5 average (above the 100.3 mark) ÷ 25 = $210.16
-    const r = startCheck(grid({ marginBudgetUsd: 150 }), T(100.3), a);
+    const r = startCheck(grid({ marginBudgetUsd: 205 }), T(100.3), a);
     expect(r).toEqual({ error: expect.stringMatching(/initial margin/) });
     expect((r as { error: string }).error).toContain("$210.16");
-    expect((r as { error: string }).error).toContain("$150.00");
+    expect((r as { error: string }).error).toContain("$205.00");
+    expect((r as { error: string }).error).toContain("25x");
+    // 211 clears the margin check; its liquidation price (92.11) is then inside the range, a different refusal
     expect(startCheck(grid({ marginBudgetUsd: 211 }), T(100.3), a)).not.toEqual({ error: expect.stringMatching(/initial margin/) });
   });
 

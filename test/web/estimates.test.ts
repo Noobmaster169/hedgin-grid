@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { buildGrid, usdPerTick } from "../../src/grid.js";
-import { gridMargin } from "../../src/margin.js";
+import { gridMargin, startCheck } from "../../src/margin.js";
 import { estimate } from "../../web/src/lib/estimates.js";
 
 // 69–72, 12 grids ($0.25 apart), $100 at 5x on SOL at 70.65; maker 1 bp, maintenance 2 %
@@ -71,5 +71,43 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     expect(g.sizeLots).toBe(58);
     expect(est.maxLongBase).toBeCloseTo(7 * 0.58, 9);
     expect(est.initialMarginUsd).toBeCloseTo((7 * 0.58 * 70.65) / 25, 9);
+    expect(est.requiredMarginUsd).toBeCloseTo(m.requiredMarginUsd, 9);
+  });
+
+  // The margin and size rules for the same grid as test/margin.test.ts: 90–110, 20 levels, 498 lots, mark 100.3, 25x
+  const T = (usd: number) => Math.round(usd * 100);
+  const MARGIN_IN = { ...IN, lower: 90, upper: 110, levels: 20, mark: 100.3, makerFee: 0, maxLeverage: 25, maintenanceFraction: 0.02 };
+  const model = (i: typeof MARGIN_IN) => {
+    const market = { tickSize: 100, baseLotsDecimals: 2, makerFee: 0, maxLeverage: 25, maintenanceFraction: 0.02 };
+    const g = buildGrid({ symbol: "SOL", lower: i.lower, upper: i.upper, levels: i.levels, usdPerOrder: (i.investment * i.leverage) / i.levels, marginBudgetUsd: i.investment }, market, i.mark, 0);
+    if ("error" in g) throw new Error(g.error);
+    return { g, m: gridMargin(g, Math.round(i.mark / usdPerTick(market)), i.investment) };
+  };
+
+  it("required margin is gridMargin's: the brief's grid needs $210.16 at 25x", () => {
+    // $400 × 25 ÷ 20 = $500 an order: the same 498-lot grid. (It cannot be made with a $205 investment: that
+    // would take 49x, above the market's 25x, so the leverage check refuses it first.)
+    const i = { ...MARGIN_IN, investment: 400, leverage: 25 };
+    const est = ok(i);
+    const { g, m } = model(i);
+    expect(g.sizeLots).toBe(498);
+    expect(est.requiredMarginUsd).toBeCloseTo(m.requiredMarginUsd, 9);
+    expect(est.requiredMarginUsd).toBeCloseTo((49.8 * 105.5) / 25, 9);
+    expect(estimate({ ...i, investment: 205, leverage: (400 * 25) / 205 })).toEqual({ error: expect.stringMatching(/Leverage/) });
+  });
+
+  it("refuses an investment below the margin the grid needs, as Start would, naming it", () => {
+    // the price at the bottom of 100–120: all 20 sells (avg 110.5) rest above it; $400 × 25 ÷ 20 = $500 → 498 lots
+    // 99.6 × 110.5 ÷ 25 = $440.23 > $400
+    const tight = { ...MARGIN_IN, lower: 100, upper: 120, investment: 400, leverage: 25 };
+    expect(model(tight).m.requiredMarginUsd).toBeCloseTo((99.6 * 110.5) / 25, 9);
+    // and Start refuses the same grid, with the same number
+    expect(startCheck(model(tight).g, T(100.3), { collateralUsd: 1e6, allocatedUsd: 0 })).toEqual({ error: expect.stringContaining("needs $440.23 of initial margin at 25x") });
+    expect(estimate(tight)).toEqual({ error: "Investment is below the margin this grid needs: $440.23 at 25x. Raise the investment, or lower the leverage or the number of grids." });
+    // $450 at 22x: 493 lots, 98.6 × 110.5 ÷ 25 = $435.81 ≤ $450
+    const fits = { ...tight, investment: 450, leverage: 22 };
+    const est = ok(fits);
+    expect(est.requiredMarginUsd).toBeCloseTo(model(fits).m.requiredMarginUsd, 9);
+    expect(est.requiredMarginUsd).toBeLessThanOrEqual(450);
   });
 });

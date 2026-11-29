@@ -25,6 +25,12 @@ export interface GridMargin {
   shortLots: number;
   /** What Phoenix reserves for this grid now: max(longLots, shortLots) in base × price ÷ max leverage. NaN when the market's max leverage is unknown. */
   initialMarginUsd: number;
+  /**
+   * The margin the grid must be able to post: each side's worst-case lots at the higher of the price and that
+   * side's average order price (initial margin grows as the price runs through the side), over max leverage;
+   * the larger side. What Start's budget check compares with the budget. NaN when max leverage is unknown.
+   */
+  requiredMarginUsd: number;
   /** budget − fees + funding + cash + inventory × price: the grid as if its budget were its own account. */
   budgetLeftUsd: number;
   /** Price at which, with every buy (sell) filled, budget left equals that position's maintenance margin. Null = none (or the market's maintenance is unknown). */
@@ -69,10 +75,14 @@ export function gridMargin(g: GridState, priceTicks: number, budgetUsd: number):
     if (shortLots > 0) liqUp = (R + sellsUsd) / (base(shortLots) * (1 + m));
   }
   const worstUsd = notionalUsd(mk, priceTicks, worstLots);
+  // a side's lots at the higher of the price and its average order price (Σ ticks × lots ÷ Σ lots)
+  const atWorst = (lots: number, side: { lots: number; tickLots: number }) => notionalUsd(mk, side.lots > 0 ? Math.max(priceTicks, side.tickLots / side.lots) : priceTicks, lots);
+  const requiredUsd = Math.max(atWorst(longLots, s.buy), atWorst(shortLots, s.sell));
   return {
     longLots,
     shortLots,
     initialMarginUsd: maxLeverage ? worstUsd / maxLeverage : Number.NaN,
+    requiredMarginUsd: maxLeverage ? requiredUsd / maxLeverage : Number.NaN,
     budgetLeftUsd: R + notionalUsd(mk, priceTicks, p),
     liqDown,
     liqUp,
@@ -107,17 +117,8 @@ export function startCheck(g: GridState, priceTicks: number, a: { collateralUsd:
     return { error: `the budget ${money(budget)} is more than the vault has free: the vault has ${money(a.collateralUsd)} on Phoenix, ${money(a.allocatedUsd)} is set aside for the running grids, ${money(free)} is free. Lower the budget or add margin.` };
   }
   // (4) Phoenix's initial margin for the worst side, at the higher of the mark and that side's average order price
-  const s = sides(g);
-  const sideIm = (lots: number, side: { lots: number; tickLots: number }) => {
-    const atTicks = side.lots > 0 ? Math.max(priceTicks, side.tickLots / side.lots) : priceTicks;
-    return { usd: notionalUsd(g.market, atTicks, lots) / maxLeverage, atTicks };
-  };
-  const long = { name: "long (every buy filled)", lots: margin.longLots, ...sideIm(margin.longLots, s.buy) };
-  const short = { name: "short (every sell filled)", lots: margin.shortLots, ...sideIm(margin.shortLots, s.sell) };
-  const worst = short.usd > long.usd ? short : long;
-  if (worst.usd > budget) {
-    const at = notionalUsd(g.market, worst.atTicks, 10 ** baseLotsDecimals);
-    return { error: `this grid's worst side, ${base(worst.lots)} ${sym} ${worst.name} at ${money(at)}, needs ${money(worst.usd)} of initial margin at ${maxLeverage}x, more than its budget of ${money(budget)}. ${fix}` };
+  if (margin.requiredMarginUsd > budget) {
+    return { error: `this grid needs ${money(margin.requiredMarginUsd)} of initial margin at ${maxLeverage}x (its larger side, up to ${base(worstLots)} ${sym}, at the higher of the mark and that side's average order price), more than its budget of ${money(budget)}. ${fix}` };
   }
   // (5) the budget must carry each side to the end of the range
   const { lower, upper, stopBelow, stopAbove } = g.config;
