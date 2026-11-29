@@ -1,20 +1,23 @@
 import { useState } from "react";
 import { closePlan } from "../../../../src/closePlan.js";
 import type { TraderView } from "../../hooks/useTraderView";
-import { type ShownState, type CloseResult, api } from "../../lib/api";
+import { type CloseResult, type LiveGrid, api } from "../../lib/api";
 import { Dialog } from "../Dialog";
 import { CloseChoice, closeOutcome } from "./CloseChoice";
 
-/** Stop (or clear a halted grid) with the CEX choice. `halted` changes the wording, and closes the whole position after an outside change. */
-export function StopModal({ open, onClose, state, mark, onDone, traderView, halted = false }: { open: boolean; onClose(): void; state: ShownState; mark: number | undefined; onDone(): void; traderView: TraderView | null; halted?: boolean }) {
-  const g = state.grid!;
+/**
+ * Stop (or clear a halted grid) with the CEX choice. `halted` changes the wording, and closes the whole position
+ * after an outside change. For a grid the bot could not load (`failed`), Stop first loads it again.
+ */
+export function StopModal({ open, onClose, grid, mark, onDone, traderView, halted = false, failed = false }: { open: boolean; onClose(): void; grid: LiveGrid; mark: number | undefined; onDone(): void; traderView: TraderView | null; halted?: boolean; failed?: boolean }) {
+  const g = grid.grid;
   const [close, setClose] = useState(true);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ closed?: CloseResult; error?: string } | null>(null);
   const whole = g.haltKind === "position";
   // a halted grid stops its book checks, so its last read can be old: prefer Phoenix's live view then
   const live = traderView ? Math.round((traderView.position?.size ?? 0) * 10 ** g.market.baseLotsDecimals) : null;
-  const pos = halted && live !== null ? live : (state.view.positionLots ?? live);
+  const pos = halted && live !== null ? live : (grid.view.positionLots ?? live);
   const plan = pos === null ? null : closePlan(pos, whole ? null : g.basePositionLots);
   const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed, g.market, g.config.symbol);
   const finish = () => {
@@ -25,7 +28,7 @@ export function StopModal({ open, onClose, state, mark, onDone, traderView, halt
   const go = async () => {
     setBusy(true);
     try {
-      const r = await api.stop(state.id!, close);
+      const r = await api.stop(grid.id, close);
       onDone();
       if (r.closed) setResult({ closed: r.closed });
       else if (close) setResult({ error: "The grid was already stopped, so nothing was closed." });
@@ -37,13 +40,14 @@ export function StopModal({ open, onClose, state, mark, onDone, traderView, halt
     }
   };
   return (
-    <Dialog open={open} onClose={finish} title={halted ? "Clear the halted grid" : "Stop grid"}>
+    <Dialog open={open} onClose={finish} title={halted ? "Clear the halted grid" : failed ? "Load the grid again and stop it" : "Stop grid"}>
       {halted && (
         <p className="mb-3 rounded-xl border border-danger/40 bg-danger-soft p-3 text-[12px] text-danger">
           <span className="font-semibold">Halted: </span>
           {g.haltReason}
         </p>
       )}
+      {failed && <p className="mb-3 text-[12px] text-muted">The bot reads grid #{grid.id} from the database again. If it loads, it is stopped as usual; if not, nothing is changed and Close position on the panel is the way out.</p>}
       <p className="mb-3 text-[12px] text-muted">Every order on {g.config.symbol} is cancelled first. Then:</p>
       {!result ? (
         <>

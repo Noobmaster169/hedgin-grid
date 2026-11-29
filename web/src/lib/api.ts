@@ -64,27 +64,6 @@ export interface GridRow { id: number; grid: GridSummaryJson; stoppedAt: number 
 export interface GridDetail { id: number; grid: GridStateJson; stoppedAt: number | null; pnl: GridPnl | null; margin?: GridMargin | null; view?: GridView; log?: LogLine[] }
 export interface EventRow { id: number; gridId: number; kind: string; message: string; at: number }
 export interface PnlSnapshot { at: number; markTicks: number; pnl: GridPnl }
-/**
- * Until the page is rewritten for grids: the first grid of the push in the single-grid shape the current
- * components read (`grid: null` while there is none).
- */
-export interface ShownState {
-  id: number | null;
-  grid: GridStateJson | null;
-  fills: LogLine[];
-  view: GridView;
-  pnl: GridPnl | null;
-  vault: string;
-  trader: string;
-  live: LiveState;
-  alerts: Alert[];
-  simulated?: boolean;
-}
-export const shownGrid = (s: BotState): LiveGrid | null => s.grids[0] ?? null;
-export function shownState(s: BotState): ShownState {
-  const g = shownGrid(s);
-  return { id: g?.id ?? null, grid: g?.grid ?? null, fills: g?.log ?? [], view: g?.view ?? { midTicks: null, positionLots: null, collateralUsd: s.account.collateralUsd, at: null }, pnl: g?.pnl ?? null, vault: s.account.vault, trader: s.account.trader, live: s.live, alerts: s.alerts, simulated: s.simulated };
-}
 export interface Market { symbol: string; tickSize: number; baseLotsDecimals: number; makerFee: number; takerFee: number; maxLeverage: number; name?: string; logoUri?: string | null; assetClass?: string; maintenanceFraction?: number }
 export type CloseResult = { lots: number; side: Side; signature: string } | { nothing: string } | { error: string; mayLand?: boolean };
 export interface UsageRow { key: string; calls: number; bytes: number; costUsd: number }

@@ -1,6 +1,7 @@
 import { type ReactNode, useState } from "react";
 import type { TraderView } from "../hooks/useTraderView";
-import { type ShownState, lotsToBase, tickUsd } from "../lib/api";
+import { type LiveGrid, lotsToBase, tickUsd } from "../lib/api";
+import { PHOENIX_LIQ_LABEL } from "../lib/wording";
 import type { FillRow } from "../lib/fills";
 import { amount, price, time, usd } from "../lib/format";
 
@@ -11,8 +12,9 @@ type Tab = "positions" | "orders" | "fills";
  * Position size comes from the bot's on-chain read while a grid runs on this market (the truth), else from
  * Phoenix; entry, P&L and liquidation always come from Phoenix's trader view.
  */
-export function BottomPanel({ state, symbol, view, mark, decimals, fills, fillsError, onPosition, onFills }: {
-  state: ShownState | null;
+export function BottomPanel({ grid, symbol, view, mark, decimals, fills, fillsError, onPosition, onFills }: {
+  /** The selected market's live or halted grid. */
+  grid: LiveGrid | null;
   symbol: string;
   view: TraderView | null;
   mark: number | undefined;
@@ -25,9 +27,9 @@ export function BottomPanel({ state, symbol, view, mark, decimals, fills, fillsE
   onFills(): void;
 }) {
   const [tab, setTab] = useState<Tab>("positions");
-  const g = state?.grid && state.grid.config.symbol === symbol ? state.grid : null;
+  const g = grid && grid.grid.config.symbol === symbol ? grid.grid : null;
   const live = g && g.status !== "stopped";
-  const botLots = live ? state!.view.positionLots : null;
+  const botLots = live ? grid!.view.positionLots : null;
   const size = botLots !== null && g ? lotsToBase(botLots, g.market) : (view?.position?.size ?? null);
   const p = view?.position ?? null;
   const t = g ? tickUsd(g.market) : 0;
@@ -49,7 +51,7 @@ export function BottomPanel({ state, symbol, view, mark, decimals, fills, fillsE
       <div className="min-h-0 flex-1 overflow-auto px-4">
         {tab === "positions" &&
           (hasPos ? (
-            <Table head={["Symbol", "Size", "Entry Price", "Mark Price", "Liq. Price", "Unrealized PnL", "Funding", ""]}>
+            <Table head={["Symbol", "Size", "Entry Price", "Mark Price", PHOENIX_LIQ_LABEL, "Unrealized PnL", "Funding", ""]}>
               <tr className="border-t border-border">
                 <td className="py-2.5">
                   <span className={`mr-2 inline-block h-4 w-1 align-middle ${size! > 0 ? "bg-up" : "bg-down"}`} />

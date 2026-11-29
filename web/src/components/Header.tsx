@@ -1,17 +1,10 @@
 import { useEffect, useState } from "react";
 import { change24h, type MarketStats } from "../hooks/useMarketStats";
 import { useRecentVolume } from "../hooks/useRecentVolume";
-import type { GridStateJson, Market } from "../lib/api";
+import type { BotState, Market } from "../lib/api";
 import { pct, price, usd } from "../lib/format";
 import { fundingCountdown, fundingOver, openInterestUsd } from "../lib/perps";
 import { TokenLogo } from "./TokenLogo";
-
-const STATUS = {
-  idle: { label: "idle", dot: "bg-white/30", text: "text-muted" },
-  starting: { label: "starting", dot: "bg-up", text: "text-up" },
-  running: { label: "running", dot: "bg-up", text: "text-up" },
-  halted: { label: "halted", dot: "bg-danger", text: "text-danger" },
-} as const;
 
 /** Market bar as on hedgin's perps screen: logo and symbol, mark with 24h change, then the market's details. */
 const STREAM = {
@@ -20,12 +13,14 @@ const STREAM = {
   offline: { label: "Fill stream down, retrying", dot: "bg-danger" },
 } as const;
 
-export function Header({ symbol, market, stats, decimals, grid, rpcProjected, botMid, stream, push, onPickMarket, onHalt, onRpc }: {
+export function Header({ symbol, market, stats, decimals, account, totalPnlUsd, rpcProjected, botMid, stream, push, onPickMarket, onAccount, onRpc }: {
   symbol: string;
   market: Market | undefined;
   stats: MarketStats | undefined;
   decimals: number;
-  grid: GridStateJson | null;
+  /** The bot's account totals (null before the first state) and its grids' total P&L. */
+  account: BotState["account"] | null;
+  totalPnlUsd: number | null;
   rpcProjected: number | null;
   /** The bot's book mid from its last check; null unless a grid runs on this market. */
   botMid: number | null;
@@ -33,12 +28,10 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, bo
   /** How the page gets the bot's state: pushed, or polled while the push is down. */
   push: "live" | "polling";
   onPickMarket(): void;
-  onHalt(): void;
+  onAccount(): void;
   onRpc(): void;
 }) {
-  const status = grid?.status === "starting" ? STATUS.starting : grid?.status === "running" ? STATUS.running : grid?.status === "halted" ? STATUS.halted : STATUS.idle;
   const ch = change24h(stats);
-  const locked = grid?.status === "running" || grid?.status === "starting";
   const tone = ch === null ? "" : ch >= 0 ? "text-up" : "text-down";
   const fTone = stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : "";
   const diff = stats && ch !== null ? stats.mark - stats.prevDayMark : null;
@@ -48,16 +41,15 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, bo
       <button
         type="button"
         onClick={onPickMarket}
-        disabled={locked}
-        title={locked ? "The market is fixed while a grid runs" : "Change market"}
-        className="flex shrink-0 items-center gap-2.5 rounded-lg py-1 pr-2 text-left hover:bg-secondary disabled:cursor-default disabled:hover:bg-transparent"
+        title="Change market"
+        className="flex shrink-0 items-center gap-2.5 rounded-lg py-1 pr-2 text-left hover:bg-secondary"
       >
         <TokenLogo symbol={symbol} uri={market?.logoUri} size={30} />
         <span className="flex flex-col leading-tight">
           <span className="flex items-center gap-1.5 text-[16px] font-semibold">
             {symbol}-PERP
             {market && <span className="rounded bg-secondary px-1.5 py-px text-[10px] font-medium text-muted">{market.maxLeverage}x</span>}
-            {!locked && <span className="text-[11px] text-muted">▾</span>}
+            <span className="text-[11px] text-muted">▾</span>
           </span>
           <span className="text-[11px] text-muted">{market?.name ?? "Perpetual"}</span>
         </span>
@@ -102,9 +94,18 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, bo
             Updates: polling
           </span>
         )}
-        <button type="button" onClick={grid?.status === "halted" ? onHalt : undefined} className={`flex items-center gap-2 text-[12px] ${status.text} ${grid?.status === "halted" ? "cursor-pointer" : "cursor-default"}`}>
-          <span className={`size-2 rounded-full ${status.dot} ${grid?.status === "running" || grid?.status === "starting" ? "animate-pulse" : ""}`} />
-          Grid {status.label}
+        <button
+          type="button"
+          onClick={onAccount}
+          title="The account: the bot's figures beside Phoenix's"
+          className="flex items-center gap-4 rounded px-2 py-0.5 text-left hover:bg-secondary"
+        >
+          <AccountItem label="Collateral" className="hidden xl:flex">{usd(account?.collateralUsd)}</AccountItem>
+          <AccountItem label="Set aside" className="hidden xl:flex">{usd(account?.allocatedUsd)}</AccountItem>
+          <AccountItem label="Free">{usd(account?.freeUsd)}</AccountItem>
+          <AccountItem label="P&L">
+            <span className={totalPnlUsd === null ? "" : totalPnlUsd > 0 ? "text-up" : totalPnlUsd < 0 ? "text-down" : ""}>{totalPnlUsd === null ? "--" : `${totalPnlUsd > 0 ? "+" : ""}${usd(totalPnlUsd)}`}</span>
+          </AccountItem>
         </button>
         <button type="button" onClick={onRpc} className="flex flex-col items-end rounded px-2 py-0.5 leading-tight hover:bg-secondary" title="RPC usage">
           <span className="text-[11px] text-muted">RPC cost</span>
@@ -112,6 +113,15 @@ export function Header({ symbol, market, stats, decimals, grid, rpcProjected, bo
         </button>
       </div>
     </header>
+  );
+}
+
+function AccountItem({ label, className = "flex", children }: { label: string; className?: string; children: React.ReactNode }) {
+  return (
+    <span className={`${className} flex-col items-end leading-tight`}>
+      <span className="text-[11px] text-muted">{label}</span>
+      <span className="num whitespace-nowrap text-[12px]">{children}</span>
+    </span>
   );
 }
 

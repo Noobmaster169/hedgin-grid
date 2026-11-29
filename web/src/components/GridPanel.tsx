@@ -1,17 +1,25 @@
 import { type ReactNode, useState } from "react";
-import { type ShownState, type Market, api, lotsToBase, priceDecimals } from "../lib/api";
-import type { Estimate } from "../lib/estimates";
+import { type BotState, type CloseResult, type LiveGrid, type Market, api, lotsToBase, priceDecimals } from "../lib/api";
+import { type Estimate, fundsProblem } from "../lib/estimates";
 import { amount, pct, price, short, usd } from "../lib/format";
+import type { GridPhase } from "../lib/gridsView";
+import { LIQ_HINT, LIQ_LABEL, NEEDED_HINT, NEEDED_LABEL, RESERVED_HINT, RESERVED_LABEL, liqPair } from "../lib/wording";
 import { Dialog } from "./Dialog";
+import { closeOutcome } from "./modals/CloseChoice";
 
 /** What the user sets up, CEX-style; the bot is sent investment × leverage ÷ grids as its $ per order. */
 /** `stopBelow` / `stopAbove` are optional: NaN (an empty box) = no stop on that side. */
 export interface GridForm { lower: number; upper: number; levels: number; investment: number; leverage: number; stopBelow: number; stopAbove: number }
-export type ModalName = "setup" | "stop" | "halt" | "levels" | "fills" | "position" | "rpc";
+export type ModalName = "setup" | "stop" | "halt" | "levels" | "fills" | "position" | "rpc" | "history" | "account";
 
-/** The one side panel, laid out like a CEX futures-grid form: setup when idle, the bot card while running. */
-export function GridPanel({ state, symbol, market, mark, form, setForm, est, open, refresh, positionRow, available }: {
-  state: ShownState | null;
+/**
+ * The one side panel, laid out like a CEX futures-grid form: the selected market's grid if it has a live or
+ * halted one (`g`, shown as `phase`), else the setup form.
+ */
+export function GridPanel({ state, g, phase, symbol, market, mark, form, setForm, est, open, refresh }: {
+  state: BotState | null;
+  g: LiveGrid | null;
+  phase: GridPhase | null;
   symbol: string;
   market: Market | undefined;
   mark: number | undefined;
@@ -20,11 +28,7 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
   est: Estimate | { error: string } | null;
   open(m: ModalName): void;
   refresh(): void;
-  positionRow?: ReactNode;
-  /** The vault's free Phoenix collateral (USD), or null while unknown. */
-  available: number | null;
 }) {
-  const g = state?.grid;
   return (
     <div className="flex h-full flex-col">
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
@@ -33,28 +37,28 @@ export function GridPanel({ state, symbol, market, mark, form, setForm, est, ope
           Neutral
         </span>
       </div>
-      {g?.status === "running" || g?.status === "starting" ? (
-        <Running state={state!} mark={mark} open={open} />
+      {g && state && phase && phase !== "halted" && phase !== "failed" && phase !== "stopped" ? (
+        <Running g={g} phase={phase} mark={mark} open={open} />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
-          {g?.status === "halted" && (
+          {g && phase === "halted" && (
             <div className="rounded border border-danger/40 bg-danger-soft p-3 text-[12px]">
               <div className="font-semibold text-danger">Grid halted</div>
-              <p className="mt-1 text-danger/90">{g.haltReason?.split(/[.;(]/)[0]}</p>
+              <p className="mt-1 text-danger/90">{g.grid.haltReason?.split(/[.;(]/)[0]}</p>
               <button type="button" onClick={() => open("halt")} className="mt-2 font-medium text-foreground underline decoration-muted underline-offset-2 hover:decoration-foreground">
                 Details and clear ›
               </button>
             </div>
           )}
-          {g?.status !== "halted" && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} available={available} vault={state?.vault ?? ""} simulated={!!state?.simulated} stopsSupported={state?.pnl !== undefined} />}
-          {positionRow}
+          {g && state && phase === "failed" && <Failed g={g} message={state.alerts.find((a) => a.kind === "resume-failed" && a.gridId === g.id)?.message ?? null} open={open} refresh={refresh} />}
+          {!g && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} account={state?.account ?? null} simulated={!!state?.simulated} />}
         </div>
       )}
     </div>
   );
 }
 
-function Setup({ symbol, market, mark, form, setForm, est, open, refresh, available, vault, simulated, stopsSupported }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; available: number | null; vault: string; simulated: boolean; /** False for a bot older than stop prices: it would ignore them, so they are not offered. */ stopsSupported: boolean }) {
+function Setup({ symbol, market, mark, form, setForm, est, open, refresh, account, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; /** The bot's account totals (null before the first state). */ account: BotState["account"] | null; simulated: boolean }) {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -62,10 +66,11 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
   const maxLev = market?.maxLeverage ?? 1;
   const set = (k: keyof GridForm) => (e: React.ChangeEvent<HTMLInputElement>) => setForm({ ...form, [k]: e.target.value === "" ? Number.NaN : Number(e.target.value) });
   const e = est && !("error" in est) ? est : null;
-  // the vault's collateral backs the grid (cross margin): an investment beyond it can't be funded
-  const overBudget = available !== null && Number.isFinite(form.investment) && form.investment > available;
-  const stopBelow = stopsSupported && Number.isFinite(form.stopBelow) ? form.stopBelow : undefined;
-  const stopAbove = stopsSupported && Number.isFinite(form.stopAbove) ? form.stopAbove : undefined;
+  // what the running grids have not set aside is what a new grid may take (cross margin: one collateral for all)
+  const available = account?.freeUsd ?? null;
+  const funds = account ? fundsProblem(form.investment, account) : null;
+  const stopBelow = Number.isFinite(form.stopBelow) ? form.stopBelow : undefined;
+  const stopAbove = Number.isFinite(form.stopAbove) ? form.stopAbove : undefined;
   // the bot checks these again (and against the liquidation price) before it places anything
   const stopProblem =
     stopBelow !== undefined && !(stopBelow > 0 && stopBelow < form.lower)
@@ -73,11 +78,13 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
       : stopAbove !== undefined && !(stopAbove > form.upper)
         ? "The upper stop price must be above the price range."
         : e && stopBelow !== undefined && e.liqDown !== null && stopBelow <= e.liqDown
-          ? `The lower stop price is beyond the estimated liquidation price (${price(e.liqDown, d)}): the position would be liquidated first.`
+          ? `The lower stop price is at or beyond the ${LIQ_LABEL}, ${price(e.liqDown, d)}: the position would be liquidated first.`
           : e && stopAbove !== undefined && e.liqUp !== null && stopAbove >= e.liqUp
-            ? `The upper stop price is beyond the estimated liquidation price (${price(e.liqUp, d)}): the position would be liquidated first.`
+            ? `The upper stop price is at or beyond the ${LIQ_LABEL}, ${price(e.liqUp, d)}: the position would be liquidated first.`
             : null;
-  const problem = est && "error" in est ? est.error : overBudget ? `Investment is more than your available ${usd(available)}. Deposit margin to the vault first.` : stopProblem;
+  // the bot refuses a grid whose budget liquidation price is inside its range (src/margin.ts startCheck)
+  const liqProblem = e?.liqInsideRange ? `The ${LIQ_LABEL} falls inside your range: the bot would refuse this grid. Lower the leverage or narrow the range.` : null;
+  const problem = est && "error" in est ? est.error : (funds ?? stopProblem ?? liqProblem);
   const stops = stopBelow === undefined && stopAbove === undefined ? "None" : `${stopBelow === undefined ? "none" : price(stopBelow, d)} / ${stopAbove === undefined ? "none" : price(stopAbove, d)}`;
   const start = async () => {
     if (!e) return;
@@ -93,7 +100,9 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
       setBusy(false);
     }
   };
-  const liq = e ? `${e.liqDown === null ? "none" : price(e.liqDown, d)} / ${e.liqUp === null ? "none" : price(e.liqUp, d)}` : "--";
+  const liq = e ? liqPair(e.liqDown, e.liqUp, (v) => price(v, d)) : "--";
+  const maxPos = e ? `${amount(e.maxLongBase, mark)} / ${amount(e.maxShortBase, mark)} ${symbol}` : "--";
+  const maxPosUsd = e ? `≈ ${usd(e.maxLongUsd)} / ${usd(e.maxShortUsd)}` : undefined;
   const profit = e ? `${pct(e.pctPerTripMin, { signed: false })} – ${pct(e.pctPerTripMax, { signed: false })}` : "--";
   return (
     <>
@@ -110,11 +119,14 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
         <Input aria-label="Number of grids" value={form.levels} step={1} onChange={set("levels")} suffix="Arithmetic" />
       </section>
       <section>
-        <Label hint="The margin you put behind this grid, in USDC. It comes from the vault's Phoenix collateral (cross margin).">Investment</Label>
+        <Label hint="The margin budget you put behind this grid, in USDC. It is set aside from the vault's Phoenix collateral, which backs every grid (cross margin).">Investment</Label>
         <Input aria-label="Investment" value={form.investment} step={1} onChange={set("investment")} suffix="USDC" />
         <div className="mt-1.5 flex justify-between text-[12px]">
-          <span className="text-muted">Available</span>
-          <span className={`num ${overBudget ? "text-danger" : ""}`}>{usd(available)}</span>
+          <span className="relative flex items-center gap-1.5 text-muted">
+            Available
+            <Hint text="The vault's collateral on Phoenix that the running grids have not set aside: their budgets plus what they have made or paid so far. The bot reads it while a grid runs; with none running it shows -- and the bot checks it when you press Create." />
+          </span>
+          <span className={`num ${funds ? "text-danger" : ""}`}>{usd(available)}</span>
         </div>
       </section>
       <section>
@@ -139,7 +151,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
           <span>{maxLev}x</span>
         </div>
       </section>
-      {stopsSupported && <section>
+      <section>
         <Label hint="Optional. If the price trades at or beyond a stop price, the bot cancels the grid's orders and closes the grid's position at market, so a price that leaves the range for good cannot keep costing you. The lower stop must be below the range, the upper stop above it, and each must come before the liquidation price on its side.">
           Stop prices <span className="font-normal text-muted">(optional)</span>
         </Label>
@@ -148,12 +160,18 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
           <span className="text-faint">–</span>
           <Input aria-label="Upper stop price" placeholder="Above range" value={form.stopAbove} step={10 ** -d} onChange={set("stopAbove")} />
         </div>
-      </section>}
+      </section>
       <dl className="flex flex-col rounded border border-border px-3 py-2.5">
         <Row
           label="Qty/Order"
           hint={`The size of every single grid order, in ${symbol}. Investment × Leverage ÷ Number of Grids = ${e ? usd(e.usdPerOrder) : "$ per order"}, divided by the current price and rounded down to Phoenix's smallest step. Each buy and each sell is this size.`}
           value={e ? `${amount(e.sizeBase, mark)} ${symbol}` : "--"}
+        />
+        <Row
+          label="Max position (long / short)"
+          hint={`The most this grid can hold: every buy filled leaves it long the left amount, every sell filled short the right one. Their value is at the current price.`}
+          value={maxPos}
+          sub={maxPosUsd}
         />
         <Row label="Grid spacing" hint="The price gap between two neighbouring grid lines. A buy that fills is sold one spacing higher, and the other way round." value={e ? price(e.spacing, d) : "--"} />
         <Row
@@ -162,22 +180,18 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
           value={profit}
           tone={e && e.pctPerTripMin > 0 ? "text-up" : ""}
         />
-        <Row
-          label="Est. liq. price"
-          hint={`Worst case, if the price runs straight through the grid: falling through every buy leaves you long ${e ? `${e.buyOrders} orders` : "all the buys"} (left number); rising through every sell leaves you short ${e ? `${e.sellOrders} orders` : "all the sells"} (right number). Based on your investment and ${symbol}'s maintenance margin; ignores fees, funding and any other position. Red means it falls inside your range.`}
-          value={liq}
-          tone={e?.liqInsideRange ? "text-danger" : ""}
-        />
+        <Row label={NEEDED_LABEL} hint={NEEDED_HINT} value={e ? usd(e.requiredMarginUsd) : "--"} />
+        <Row label={RESERVED_LABEL} hint={RESERVED_HINT} value={e ? usd(e.initialMarginUsd) : "--"} />
+        <Row label={LIQ_LABEL} hint={LIQ_HINT} value={liq} tone={e?.liqInsideRange ? "text-danger" : ""} />
         <Row label="Margin mode" hint="Cross: all of the vault's Phoenix collateral backs every position, not only this grid." value="Cross" />
       </dl>
-      {e?.liqInsideRange && <p className="text-[12px] text-danger">A liquidation price falls inside your range. Lower the leverage, raise the investment or narrow the range.</p>}
       <button type="button" onClick={() => open("setup")} className="self-start text-[12px] text-muted underline decoration-faint underline-offset-2 hover:text-foreground">
         How these are worked out
       </button>
       <div className="mt-auto flex flex-col gap-2 pt-2">
         {problem && <p className="text-[12px] text-danger">{problem}</p>}
         {!est && <p className="text-[12px] text-muted">Waiting for the price…</p>}
-        <button type="button" onClick={() => (setErr(null), setConfirming(true))} disabled={!e || !mark || overBudget || !!stopProblem} className="rounded bg-up py-3 text-[14px] font-semibold text-white hover:bg-up-hover disabled:opacity-40">
+        <button type="button" onClick={() => (setErr(null), setConfirming(true))} disabled={!e || !mark || !!problem} className="rounded bg-up py-3 text-[14px] font-semibold text-white hover:bg-up-hover disabled:opacity-40">
           Create
         </button>
       </div>
@@ -192,12 +206,15 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, availa
             <Row label="Qty/Order" value={`${amount(e.sizeBase, mark)} ${symbol} (≈ ${usd(e.usdPerOrder)})`} />
             <Row label="Orders placed now" value={`${e.buyOrders} buys + ${e.sellOrders} sells, post-only`} />
             <Row label="Profit/grid" value={profit} tone="text-up" />
-            <Row label="Est. liq. price" value={liq} tone={e.liqInsideRange ? "text-danger" : ""} />
-            {stopsSupported && <Row label="Stop prices" value={stops} />}
+            <Row label={NEEDED_LABEL} value={usd(e.requiredMarginUsd)} />
+            <Row label={RESERVED_LABEL} value={usd(e.initialMarginUsd)} />
+            <Row label={LIQ_LABEL} value={liq} tone={e.liqInsideRange ? "text-danger" : ""} />
+            <Row label="Stop prices" value={stops} />
             <Row label="Mark price" value={price(mark, d)} />
-            <Row label="Vault" value={short(vault)} />
+            <Row label="Vault" value={short(account?.vault)} />
           </dl>
-          <p className="mt-3 text-[12px] text-muted">Buys rest below the price and sells above. Each fill places the opposite order one level away. Stopping cancels the orders and lets you close or keep the position.</p>
+          <p className="mt-3 text-[12px] text-muted">{LIQ_LABEL}: {LIQ_HINT}</p>
+          <p className="mt-2 text-[12px] text-muted">Buys rest below the price and sells above. Each fill places the opposite order one level away. Stopping cancels the orders and lets you close or keep the position.</p>
           {err && <p className="mt-3 text-[12px] text-danger">{err}</p>}
           <div className="mt-4 flex gap-2">
             <button type="button" onClick={() => setConfirming(false)} disabled={busy} className="flex-1 rounded bg-secondary py-2.5 font-medium hover:bg-secondary-hover disabled:opacity-40">
@@ -258,37 +275,51 @@ function Input({ value, step, onChange, decimals, suffix, placeholder, "aria-lab
   );
 }
 
-function Row({ label, value, tone = "", hint }: { label: string; value: string; tone?: string; hint?: string }) {
+/** One label and its value; `sub` is a muted second line under the value. */
+export function Row({ label, value, tone = "", hint, sub }: { label: string; value: string; tone?: string; hint?: string; sub?: string }) {
   return (
-    <div className="relative mt-2 flex items-center justify-between text-[12px] first:mt-0">
+    <div className="relative mt-2 flex items-start justify-between gap-3 text-[12px] first:mt-0">
       <dt className="flex items-center gap-1.5 text-muted">
         {label}
         {hint && <Hint text={hint} />}
       </dt>
-      <dd className={`num ${tone}`}>{value}</dd>
+      <dd className={`num shrink-0 text-right ${tone}`}>
+        {value}
+        {sub && <span className="block text-[11px] text-muted">{sub}</span>}
+      </dd>
     </div>
   );
 }
 
-function Running({ state, mark, open }: { state: ShownState; mark: number | undefined; open(m: ModalName): void }) {
-  const g = state.grid!;
+const PHASE_BADGE: Partial<Record<GridPhase, { text: string; cls: string }>> = {
+  starting: { text: "Starting…", cls: "bg-up-soft text-up" },
+  running: { text: "Running", cls: "bg-up-soft text-up" },
+  resuming: { text: "Resuming…", cls: "bg-warning/10 text-warning" },
+};
+
+/** A grid that runs, is still starting (no Stop until its orders are placed) or is resuming after a restart (no numbers yet). */
+function Running({ g: live, phase, mark, open }: { g: LiveGrid; phase: GridPhase; mark: number | undefined; open(m: ModalName): void }) {
+  const g = live.grid;
   const d = priceDecimals(g.market);
-  const pos = state.view.positionLots;
+  const pos = live.view.positionLots;
   const sym = g.config.symbol;
-  // bots older than P&L tracking send none: the matched spread is all there is to show
-  const pnl = state.pnl ?? null;
+  const pnl = live.pnl;
+  const m = live.margin;
   const tone = (v: number) => (v > 0 ? "text-up" : v < 0 ? "text-down" : "");
   const signed = (v: number) => `${v > 0 ? "+" : ""}${usd(v)}`;
   const { stopBelow, stopAbove } = g.config;
+  const badge = PHASE_BADGE[phase] ?? PHASE_BADGE.running!;
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto p-4">
       <div className="flex items-center justify-between">
         <span className="flex items-center gap-2 text-[14px] font-medium">
-          {sym}USD Perp <span className="rounded bg-up-soft px-1.5 py-0.5 text-[11px] text-up">Running</span>
+          {sym}USD Perp <span className={`rounded px-1.5 py-0.5 text-[11px] ${badge.cls}`}>{badge.text}</span>
         </span>
         <span className="text-[12px] text-muted">since {new Date(g.startedAt).toLocaleTimeString("en-GB", { hour12: false, hour: "2-digit", minute: "2-digit" })}</span>
       </div>
-      {pnl ? (
+      {phase === "resuming" ? (
+        <p className="rounded border border-border p-3 text-[12px] text-muted">Resuming… The bot is reloading this grid after a restart and checking its orders on Phoenix. Its numbers show once that is done.</p>
+      ) : pnl ? (
         <div>
           <div className="relative flex items-center gap-1.5 text-[12px] text-muted">
             Total P&L
@@ -304,9 +335,22 @@ function Running({ state, mark, open }: { state: ShownState; mark: number | unde
         </div>
       ) : (
         <div>
-          <div className="text-[12px] text-muted">Grid profit</div>
-          <div className={`num mt-1 text-[22px] font-semibold ${g.roundTrips ? "text-up" : ""}`}>{g.roundTrips ? `+${usd(g.spreadUsd)}` : usd(0)}</div>
+          <div className="text-[12px] text-muted">Total P&L</div>
+          <div className="num mt-1 text-[22px] font-semibold">--</div>
         </div>
+      )}
+      {phase !== "resuming" && (
+        <dl className="flex flex-col">
+          <Row label="Margin budget" hint="The investment this grid was started with: the part of the vault's collateral set aside for it." value={usd(g.config.marginBudgetUsd)} />
+          <Row
+            label="Budget left"
+            hint="What this grid would be worth if its budget were its own account: the budget, plus its grid profit and the value of its open inventory at the latest price, minus fees, plus or minus funding. Red when it is used up."
+            value={m ? usd(m.budgetLeftUsd) : "--"}
+            tone={m && m.budgetLeftUsd <= 0 ? "text-danger" : ""}
+          />
+          <Row label={RESERVED_LABEL} hint={RESERVED_HINT} value={m ? usd(m.initialMarginUsd) : "--"} />
+          <Row label={LIQ_LABEL} hint={LIQ_HINT} value={m ? liqPair(m.liqDown, m.liqUp, (v) => price(v, d)) : "--"} />
+        </dl>
       )}
       <dl className="flex flex-col">
         <Row label="Price Range" value={`${price(g.config.lower, d)} – ${price(g.config.upper, d)}`} />
@@ -317,7 +361,7 @@ function Running({ state, mark, open }: { state: ShownState; mark: number | unde
         <Row
           label="Stop prices"
           hint="A trade at or beyond one of these stops the grid and closes its position at market. Set when the grid is created."
-          value={stopBelow === undefined && stopAbove === undefined ? "None" : `${stopBelow === undefined ? "none" : price(stopBelow, d)} / ${stopAbove === undefined ? "none" : price(stopAbove, d)}`}
+          value={stopBelow == null && stopAbove == null ? "None" : `${stopBelow == null ? "none" : price(stopBelow, d)} / ${stopAbove == null ? "none" : price(stopAbove, d)}`}
         />
       </dl>
       <button type="button" onClick={() => open("position")} className="flex items-center justify-between rounded border border-border px-3 py-2.5 text-left text-[12px] hover:bg-raised">
@@ -330,10 +374,63 @@ function Running({ state, mark, open }: { state: ShownState; mark: number | unde
         <button type="button" onClick={() => open("levels")} className="rounded bg-secondary py-2.5 font-medium hover:bg-secondary-hover">
           Grid levels
         </button>
-        <button type="button" onClick={() => open("stop")} className="rounded bg-danger py-3 text-[14px] font-semibold text-white hover:brightness-110">
-          Stop
-        </button>
+        {phase === "running" && (
+          <button type="button" onClick={() => open("stop")} className="rounded bg-danger py-3 text-[14px] font-semibold text-white hover:brightness-110">
+            Stop
+          </button>
+        )}
+        {phase === "starting" && <p className="text-center text-[12px] text-muted">Placing the grid's orders… Stop is available once it runs.</p>}
       </div>
+    </div>
+  );
+}
+
+/** A grid the bot could not load after a restart: its orders are not managed. Stop retries the load; Close position cancels and closes through the bot. */
+function Failed({ g, message, open, refresh }: { g: LiveGrid; message: string | null; open(m: ModalName): void; refresh(): void }) {
+  const sym = g.grid.config.symbol;
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<{ closed?: CloseResult; error?: string } | null>(null);
+  const close = async () => {
+    setBusy(true);
+    try {
+      setResult({ closed: await api.closePosition(sym) });
+      refresh();
+    } catch (x) {
+      setResult({ error: x instanceof Error ? x.message : String(x) });
+    } finally {
+      setBusy(false);
+      setConfirming(false);
+    }
+  };
+  const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed, g.grid.market, sym);
+  return (
+    <div className="rounded border border-danger/40 bg-danger-soft p-3 text-[12px]">
+      <div className="font-semibold text-danger">Grid #{g.id} could not be loaded</div>
+      <p className="mt-1 text-danger/90">{message ?? `Grid #${g.id} on ${sym} could not be loaded at startup, so its orders are not being managed.`}</p>
+      {outcome && <p className={`mt-2 rounded border p-2 ${outcome.bad ? "border-danger/40 text-danger" : "border-border text-foreground"}`}>{outcome.text}</p>}
+      {confirming ? (
+        <div className="mt-3">
+          <p className="mb-2 text-foreground">Cancel every order on {sym} and close the whole {sym} position at market? Reduce-only, at most 0.5 % through the book.</p>
+          <div className="flex gap-2">
+            <button type="button" onClick={() => setConfirming(false)} disabled={busy} className="flex-1 rounded bg-secondary py-2 hover:bg-secondary-hover disabled:opacity-40">
+              Cancel
+            </button>
+            <button type="button" onClick={close} disabled={busy} className="flex-1 rounded bg-danger py-2 font-semibold text-white disabled:opacity-60">
+              {busy ? "Closing…" : "Close position"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="mt-3 flex gap-2">
+          <button type="button" onClick={() => open("stop")} className="flex-1 rounded bg-secondary py-2 font-medium hover:bg-secondary-hover" title="Load the grid again, then stop it">
+            Stop (retry)
+          </button>
+          <button type="button" onClick={() => (setResult(null), setConfirming(true))} className="flex-1 rounded border border-danger/60 py-2 font-semibold text-danger hover:bg-danger/10">
+            Close position
+          </button>
+        </div>
+      )}
     </div>
   );
 }

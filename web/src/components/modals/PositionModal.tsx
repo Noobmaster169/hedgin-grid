@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { TraderView } from "../../hooks/useTraderView";
 import { type CloseResult, api } from "../../lib/api";
 import { amount, price, usd } from "../../lib/format";
+import { PHOENIX_LIQ_LABEL } from "../../lib/wording";
 import { Dialog } from "../Dialog";
 import { closeOutcome } from "./CloseChoice";
 
@@ -36,7 +37,7 @@ export function PositionModal({ open, onClose, symbol, view, gridRunning, decima
         ["Entry", price(p.entry, decimals)],
         ["Mark", price(mark, decimals)],
         ["Unrealised P&L", usd(p.pnl), p.pnl >= 0 ? "text-up" : "text-down"],
-        ["Liquidation", p.liq === null ? "none" : price(p.liq, decimals), "text-warning"],
+        [PHOENIX_LIQ_LABEL, p.liq === null ? "none" : price(p.liq, decimals), "text-warning"],
         ["Funding paid / received", usd(p.funding)],
       ]
     : [];

@@ -7,7 +7,8 @@ import { Dialog } from "./Dialog";
 import { TokenLogo } from "./TokenLogo";
 
 /** Phoenix's markets by category (All, Crypto, Equities, …), searchable, with live price and 24h change. */
-export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: boolean; onClose(): void; markets: Market[]; stats: Map<string, MarketStats>; onPick(symbol: string): void }) {
+/** `withGrid`: markets that have a live or halted grid, and its status, marked in the list. */
+export function MarketPicker({ open, onClose, markets, stats, onPick, withGrid }: { open: boolean; onClose(): void; markets: Market[]; stats: Map<string, MarketStats>; onPick(symbol: string): void; withGrid: Map<string, string> }) {
   const [q, setQ] = useState("");
   const [cat, setCat] = useState<Category>("all");
   const [at, setAt] = useState(0);
@@ -92,7 +93,14 @@ export function MarketPicker({ open, onClose, markets, stats, onPick }: { open: 
                   <span className="flex min-w-0 items-center gap-2.5">
                     <TokenLogo symbol={m.symbol} uri={m.logoUri} size={22} />
                     <span className="flex min-w-0 flex-col leading-tight">
-                      <span className="font-medium">{m.symbol}-PERP</span>
+                      <span className="flex items-center gap-1.5 font-medium">
+                        {m.symbol}-PERP
+                        {withGrid.has(m.symbol) && (
+                          <span className={`rounded px-1 py-px text-[10px] font-medium ${withGrid.get(m.symbol) === "halted" || withGrid.get(m.symbol) === "failed" ? "bg-danger-soft text-danger" : "bg-up-soft text-up"}`} title={`A grid is ${withGrid.get(m.symbol)} on this market`}>
+                            grid
+                          </span>
+                        )}
+                      </span>
                       {m.name && <span className="truncate text-[11px] text-muted">{m.name}</span>}
                     </span>
                   </span>
