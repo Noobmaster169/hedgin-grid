@@ -29,11 +29,36 @@ function setParsers(): void {
 
 export function openDb(url: string): Db {
   setParsers();
-  const pool = new pg.Pool({ connectionString: url });
+  // a database that does not answer fails the call instead of hanging it: a connect within 10 s, a query
+  // within 30 s; keep-alive notices a connection whose network went away
+  const pool = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 10_000, query_timeout: 30_000, keepAlive: true });
   // an idle client that loses its connection must not take the process down; the next query reports it.
-  // A checked-out client needs its own listener (see lockAccount)
+  // A checked-out client needs its own listener (see `checkOut`)
   pool.on("error", () => {});
   return { pool, close: () => pool.end() };
+}
+
+/**
+ * A client out of the pool with an 'error' listener for as long as it is out: a connection lost meanwhile
+ * fails the query in flight (or the next one) instead of being an uncaught 'error'. `release(broken)`
+ * destroys a client that failed or whose connection was lost; a destroyed client keeps its listener, since
+ * it may still emit.
+ */
+async function checkOut(db: Db): Promise<{ c: pg.PoolClient; release(broken?: boolean): void }> {
+  const c = await db.pool.connect();
+  let lost = false;
+  const onError = () => {
+    lost = true;
+  };
+  c.on("error", onError);
+  return {
+    c,
+    release: (broken = false) => {
+      if (broken || lost) return c.release(true);
+      c.off("error", onError);
+      c.release();
+    },
+  };
 }
 
 /** `migrations/` beside this module: `src/store/migrations` under tsx, `dist/store/migrations` after the build copies it. */
@@ -52,7 +77,8 @@ export async function migrate(db: Db, schema?: string): Promise<string[]> {
   const dir = migrationsDir();
   if (!existsSync(dir)) throw new Error(`no migrations at ${dir}`);
   const files = readdirSync(dir).filter((f) => f.endsWith(".sql")).sort();
-  const c = await db.pool.connect();
+  const out = await checkOut(db);
+  const c = out.c;
   const applied: string[] = [];
   // a failed rollback or unlock leaves the connection in doubt: it is destroyed (dropping its session lock)
   // instead of going back to the pool, and never replaces the migration's own error
@@ -96,14 +122,15 @@ export async function migrate(db: Db, schema?: string): Promise<string[]> {
         broken = true;
       });
     }
-    c.release(broken);
+    out.release(broken);
   }
   return applied;
 }
 
 /** Runs `fn` in a transaction on one client: commits what it returns, or rolls back and rethrows. */
 export async function withTx<T>(db: Db, fn: (c: pg.PoolClient) => Promise<T>): Promise<T> {
-  const c = await db.pool.connect();
+  const held = await checkOut(db);
+  const c = held.c;
   let out: T;
   try {
     await c.query("begin");
@@ -115,10 +142,10 @@ export async function withTx<T>(db: Db, fn: (c: pg.PoolClient) => Promise<T>): P
     await c.query("rollback").catch(() => {
       broken = true;
     });
-    c.release(broken);
+    held.release(broken);
     throw e;
   }
-  c.release();
+  held.release();
   return out;
 }
 
@@ -137,17 +164,18 @@ export interface AccountLock {
  * as long as the process runs (a session lock lives with its connection). Null when another session has it.
  */
 export async function lockAccount(db: Db, accountId: number): Promise<AccountLock | null> {
-  const c = await db.pool.connect();
+  const out = await checkOut(db);
+  const c = out.c;
   let got = false;
   try {
     const { rows } = await c.query<{ ok: boolean }>("select pg_try_advisory_lock($1) as ok", [accountId]);
     got = rows[0]?.ok === true;
   } catch (e) {
-    c.release(true);
+    out.release(true);
     throw e;
   }
   if (!got) {
-    c.release();
+    out.release();
     return null;
   }
   // a checked-out client has no pool listener: without one, a dropped connection is an uncaught 'error'
@@ -170,18 +198,78 @@ export async function lockAccount(db: Db, accountId: number): Promise<AccountLoc
       released = true;
       if (lostError) {
         // the listeners stay: a dead client may still emit, and it is destroyed, never pooled
-        c.release(true);
+        out.release(true);
         return;
       }
       try {
         await c.query("select pg_advisory_unlock($1)", [accountId]);
         c.off("end", onEnd);
         c.off("error", onError);
-        c.release();
+        out.release();
       } catch {
         // the connection failed during the unlock: destroying it drops the session lock all the same
-        c.release(true);
+        out.release(true);
       }
+    },
+  };
+}
+
+export interface HoldOptions {
+  /** Called once when the lock is lost and could not be taken again: the process must stop trading. */
+  onGone(e: Error): void;
+  log(msg: string): void;
+  sleep?(ms: number): Promise<void>;
+  /** Attempts to take the lock again, `everyMs` apart (default 15 × 2 s: 30 s). */
+  tries?: number;
+  everyMs?: number;
+}
+
+/**
+ * The account's lock for as long as the process runs. When its connection is lost, it is taken again
+ * every 2 s for up to 30 s (and the new one watched the same way); if that fails, `onGone`. Null when
+ * another process holds the lock at the start.
+ */
+export async function holdAccountLock(db: Db, accountId: number, opts: HoldOptions): Promise<{ release(): Promise<void> } | null> {
+  const first = await lockAccount(db, accountId);
+  if (!first) return null;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const tries = opts.tries ?? 15;
+  const everyMs = opts.everyMs ?? 2_000;
+  let current: AccountLock | null = first;
+  let released = false;
+  const watch = (lock: AccountLock) => {
+    void lock.lost.then(async (e) => {
+      if (released || current !== lock) return;
+      current = null;
+      await lock.release();
+      opts.log(`lost the lock on account ${accountId} (${e.message}); taking it again`);
+      let last: Error = e;
+      for (let i = 0; i < tries; i++) {
+        await sleep(everyMs);
+        if (released) return;
+        try {
+          const again = await lockAccount(db, accountId);
+          if (again && released) return void (await again.release());
+          if (again) {
+            current = again;
+            opts.log(`took the lock on account ${accountId} again`);
+            return watch(again);
+          }
+          last = new Error(`another process holds account ${accountId}'s lock`);
+        } catch (err) {
+          last = err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      if (!released) opts.onGone(last);
+    });
+  };
+  watch(first);
+  return {
+    release: async () => {
+      released = true;
+      const lock = current;
+      current = null;
+      await lock?.release();
     },
   };
 }

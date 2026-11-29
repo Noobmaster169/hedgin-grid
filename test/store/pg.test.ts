@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { type Db, lockAccount, migrate, migrationsDir, openDb, withTx } from "../../src/store/pg.js";
+import { type Db, holdAccountLock, lockAccount, migrate, migrationsDir, openDb, withTx } from "../../src/store/pg.js";
 
 const URL = process.env.TEST_DATABASE_URL;
 
@@ -145,5 +145,117 @@ describe.skipIf(!URL)("Postgres store", () => {
     ).rejects.toThrow("boom");
     const { rowCount } = await db.pool.query("select 1 from account where vault = 'vault-rollback'");
     expect(rowCount).toBe(0);
+  });
+
+  const kill = (pid: number) => admin.pool.query("select pg_terminate_backend($1)", [pid]);
+  const lockHolders = async (key: number): Promise<number[]> =>
+    (
+      await admin.pool.query(
+        "select pid from pg_locks where locktype = 'advisory' and objsubid = 1 and granted and ((classid::bigint << 32) | objid::bigint) = $1",
+        [key],
+      )
+    ).rows.map((r) => r.pid);
+
+  it("a transaction whose connection is killed rejects, and the process does not crash", async () => {
+    const own = openDb(inSchema);
+    try {
+      await expect(
+        withTx(own, async (c) => {
+          const pid = (await c.query("select pg_backend_pid() as pid")).rows[0].pid;
+          await kill(pid);
+          // the socket closes while the client is checked out and idle: an 'error' with no listener would be uncaught
+          await new Promise((r) => setTimeout(r, 100));
+          await c.query("select 1");
+        }),
+      ).rejects.toThrow();
+      // the pool hands out a fresh connection afterwards
+      expect((await own.pool.query("select 1 as one")).rows).toEqual([{ one: 1 }]);
+    } finally {
+      await own.close();
+    }
+  });
+
+  it("a migration whose connection is killed rejects, and the process does not crash", async () => {
+    const own = openDb(inSchema);
+    const blocker = await admin.pool.connect();
+    try {
+      // holds the migrate lock, so migrate waits on it with its client checked out
+      await blocker.query("select pg_advisory_lock(0, hashtext('perps-grid:migrate'))");
+      const run = migrate(own);
+      let pid: number | undefined;
+      for (let i = 0; i < 50 && pid === undefined; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        pid = (await admin.pool.query("select pid from pg_stat_activity where wait_event_type = 'Lock' and query like '%perps-grid:migrate%' limit 1")).rows[0]?.pid;
+      }
+      expect(pid).toBeDefined();
+      await kill(pid!);
+      await expect(run).rejects.toThrow();
+    } finally {
+      await blocker.query("select pg_advisory_unlock(0, hashtext('perps-grid:migrate'))");
+      blocker.release();
+      await own.close();
+    }
+  });
+
+  it("holdAccountLock takes the lock again when its connection is killed", async () => {
+    const gone: Error[] = [];
+    const logs: string[] = [];
+    const held = await holdAccountLock(db, lockKey, { onGone: (e) => gone.push(e), log: (m) => logs.push(m), sleep: () => new Promise((r) => setTimeout(r, 20)), tries: 10 });
+    expect(held).not.toBeNull();
+    try {
+      const [first] = await lockHolders(lockKey);
+      await kill(first!);
+      let now: number[] = [];
+      for (let i = 0; i < 100 && !(now.length === 1 && now[0] !== first); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        now = await lockHolders(lockKey);
+      }
+      expect(now).toHaveLength(1);
+      expect(now[0]).not.toBe(first);
+      expect(gone).toEqual([]);
+      expect(logs.join("\n")).toMatch(/lost the lock/);
+      // the new handle is watched too
+      await kill(now[0]!);
+      let again: number[] = [];
+      for (let i = 0; i < 100 && !(again.length === 1 && again[0] !== now[0]); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+        again = await lockHolders(lockKey);
+      }
+      expect(again).toHaveLength(1);
+      expect(gone).toEqual([]);
+    } finally {
+      await held!.release();
+    }
+    expect(await lockHolders(lockKey)).toEqual([]);
+  });
+
+  it("holdAccountLock gives up when another process took the lock meanwhile", async () => {
+    const other = openDb(inSchema);
+    let gone: Error | null = null;
+    let tries = 0;
+    const held = await holdAccountLock(db, lockKey, { onGone: (e) => (gone = e), log: () => undefined, sleep: async () => void tries++, tries: 3 });
+    try {
+      const [first] = await lockHolders(lockKey);
+      // the other process waits for the lock and gets it the moment our connection dies
+      const theirs = other.pool.query("select pg_advisory_lock($1)", [lockKey]);
+      await new Promise((r) => setTimeout(r, 50));
+      await kill(first!);
+      await theirs;
+      for (let i = 0; i < 100 && !gone; i++) await new Promise((r) => setTimeout(r, 20));
+      expect(gone).toBeInstanceOf(Error);
+      expect(tries).toBe(3);
+    } finally {
+      await held!.release();
+      await other.close();
+    }
+  });
+
+  it("holdAccountLock returns null when another process holds the lock", async () => {
+    const theirs = await lockAccount(db, lockKey);
+    try {
+      expect(await holdAccountLock(db, lockKey, { onGone: () => undefined, log: () => undefined })).toBeNull();
+    } finally {
+      await theirs!.release();
+    }
   });
 });
