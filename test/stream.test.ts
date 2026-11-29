@@ -118,7 +118,7 @@ describe("startFillStream", () => {
     const fakeStream = { on: () => fakeStream, write: () => true, end: () => ended.push("end"), destroy: () => ended.push("destroy"), cancel: () => ended.push("cancel") };
     const client = { connect: async () => undefined, subscribe: () => new Promise((r) => (release = () => r(fakeStream))) };
     const { startFillStream } = await import("../src/stream.js");
-    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: "o", meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: () => {}, onConnect: () => {}, log: () => {}, clientFactory: () => client as never });
+    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: "o", meter: new Meter({ sink: { add: async () => undefined, since: async () => [] }, pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: () => {}, onConnect: () => {}, log: () => {}, clientFactory: () => client as never });
     await new Promise((r) => setTimeout(r, 10));
     s.close();
     release();
@@ -138,7 +138,7 @@ describe("startFillStream", () => {
     const blockTimes: [number, number][] = [];
     const blocks: [string, number][] = [];
     let connects = 0;
-    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: OUR, onBlockTime: (slot, ms) => blockTimes.push([slot, ms]), onBlock: (hash, height) => blocks.push([hash, height]), meter: new Meter({ file: "/dev/null", pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: (f) => fills.push(f), onTrades: (t) => trades.push(...t), onStatus: (st) => statuses.push(st), onConnect: () => void connects++, log: () => {}, clientFactory: () => client as never });
+    const s = startFillStream({ url: "x", token: "t", orderbook: "b", ourTrader: OUR, onBlockTime: (slot, ms) => blockTimes.push([slot, ms]), onBlock: (hash, height) => blocks.push([hash, height]), meter: new Meter({ sink: { add: async () => undefined, since: async () => [] }, pricing: { perMillionCalls: 10, perGb: 0.08 } }), onFill: (f) => fills.push(f), onTrades: (t) => trades.push(...t), onStatus: (st) => statuses.push(st), onConnect: () => void connects++, log: () => {}, clientFactory: () => client as never });
     await new Promise((r) => setTimeout(r, 10));
     const tx = BTC_CRANK_TX;
     const { SubscribeUpdate } = await import("@triton-one/yellowstone-grpc");

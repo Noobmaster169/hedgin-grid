@@ -5,7 +5,6 @@
 //   npx tsx scripts/dev-server.ts [port=8799]
 import { existsSync, readFileSync } from "node:fs";
 import { createServer as httpServer } from "node:http";
-import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { Engine } from "../src/engine.js";
 import type { GridState, OurOrder } from "../src/grid.js";
@@ -13,7 +12,8 @@ import { Alerts } from "../src/alerts.js";
 import { LiveHub } from "../src/live.js";
 import { Meter } from "../src/meter.js";
 import { createServer } from "../src/server.js";
-import { LIVE_STATUSES, type Store } from "../src/store/store.js";
+import type { Store } from "../src/store/store.js";
+import { engineStore } from "../src/store/engineStore.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
 
 const port = Number(process.argv[2] ?? 8799);
@@ -27,17 +27,17 @@ const tickUsd = sol.tickSize / 10 ** (6 - sol.baseLotsDecimals);
 const market = { ...sol, active: true, maxLeverage: Math.max(1, ...(sol.leverageTiers ?? []).map((t) => t.maxLeverage)), maintenanceFraction: 0.02 } as never;
 console.log(`SOL mark ${mark0}, tick $${tickUsd}, ${sol.baseLotsDecimals} lot decimals`);
 
-const meter = new Meter({ file: join(tmpdir(), "perps-grid-dev-rpc-usage.jsonl"), pricing: { perMillionCalls: 10, perGb: 0.08 } });
 let book: OurOrder[] = [];
 let position = 0;
 let slot = 1;
-// the grid is kept in the in-memory store, as the real service keeps it in Postgres
+// the grid, alerts and RPC usage are kept in the in-memory store, as the real service keeps them in Postgres
 const store: Store = new MemoryStore();
 await store.upsertMarkets([market], Date.now());
 const accountId = await store.ensureAccount({ vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", signer: "dev" });
+const meter = new Meter({ sink: { add: (rows) => store.addUsage(rows), since: (ms) => store.usageSince(ms) }, pricing: { perMillionCalls: 10, perGb: 0.08 } });
+setInterval(() => void meter.flush().catch((e) => console.error("could not write RPC usage:", e)), 60_000);
 /** The stored grid the engine is saving to: a new one for each Start. */
-let gridId: number | null = null;
-let gridStartedAt: number | null = null;
+const grids = engineStore(store, accountId);
 let n = 0;
 let lastClose: { side: "buy" | "sell"; lots: number; quoteUsd: number; feeUsd: number } | null = null;
 let px = Math.round(mark0 / tickUsd);
@@ -58,28 +58,21 @@ const engine = new Engine({
   takerFill: async () => (meter.record("getTransaction", 1, 3_000, "close"), lastClose),
   readBook: async () => (meter.record("getAccountInfo", 1, 1_580_288, "book-check"), { orders: book.map((o) => ({ ...o })), midTicks: px, slot }),
   readPosition: async () => (meter.record("simulateTransaction", 1, 9_000, "position"), { positionLots: position, collateralUsd: 1240.5, slot }),
-  save: async (s: GridState, sync) => {
-    if (gridId === null || gridStartedAt !== s.startedAt) {
-      gridId = await store.createGrid(accountId, s, sync);
-      gridStartedAt = s.startedAt;
-    } else await store.saveGrid(gridId, s, sync);
-  },
-  load: async () => {
-    const g = (await store.loadGrids(accountId, [...LIVE_STATUSES])).at(-1);
-    if (!g) return null;
-    gridId = g.id;
-    gridStartedAt = g.state.startedAt;
-    return { state: g.state, sync: g.sync };
-  },
+  save: (s: GridState, sync) => grids.save(s, sync),
+  load: () => grids.load(),
   log: (l) => console.log(`[${l.kind}] ${l.msg}`),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
   requestCheck: () => void setTimeout(() => void engine.check(), 2_000),
-  alert: (kind, message) => (alerts.raise(kind, message, Date.now()), hub.changed()),
-  missedFills: (n) => (alerts.raise("missed-while-live", `The book check found ${n} fill(s) the fill stream did not report (simulation).`, Date.now()), hub.changed()),
+  alert: (kind, message) => void alerts.raise(kind, message, Date.now(), grids.gridId() ?? undefined).then(() => hub.changed()),
+  missedFills: (n) => void alerts.raise("missed-while-live", `The book check found ${n} fill(s) the fill stream did not report (simulation).`, Date.now(), grids.gridId() ?? undefined).then(() => hub.changed()),
   changed: () => hub.changed(),
 });
-const alerts = new Alerts();
-const snapshot = (): object => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true, live: hub.live(), alerts: alerts.list({ grid: engine.state().grid, stream: hub.live().stream, streamSince: hub.live().streamSince, now: Date.now() }) });
+const alerts = new Alerts(store, accountId, (m) => console.error(m));
+const shownGrids = () => {
+  const g = engine.state().grid;
+  return g ? [{ id: grids.gridId() ?? 0, symbol: g.config.symbol, status: g.status, haltReason: g.haltReason }] : [];
+};
+const snapshot = (): object => ({ ...engine.state(), vault: "DevVau1t1111111111111111111111111111111111", trader: "dev", bookCheckSeconds: 20, simulated: true, live: hub.live(), alerts: alerts.list({ grids: shownGrids(), stream: hub.live().stream, streamSince: hub.live().streamSince, now: Date.now() }) });
 const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
 hub.setRpcProjected(meter.report("24h").projected30dUsd);
 setInterval(() => {
@@ -111,8 +104,8 @@ const TYPES: Record<string, string> = { ".html": "text/html; charset=utf-8", ".j
 const inner = createServer({
   state: async () => snapshot(),
   subscribe: (push) => hub.subscribe(push),
-  dismissAlert: (id) => {
-    const ok = alerts.dismiss(id);
+  dismissAlert: async (id) => {
+    const ok = await alerts.dismiss(id);
     if (ok) hub.changed();
     return ok;
   },

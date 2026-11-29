@@ -67,7 +67,12 @@ npm install && npm run build
 VAULT_ADDRESS=<vault>
 DELEGATE_PRIVATE_KEY=<base58 key or JSON byte array>   # or DELEGATE_KEYPAIR_PATH=<file>
 RPC_URL=https://<name>.mainnet.rpcpool.com/<token>    # your Triton link, exactly as the dashboard gives it
+DATABASE_URL=postgres://<user>:<password>@127.0.0.1:5432/<db>   # where the grid, alerts and RPC usage are kept
 ```
+
+The database is migrated at startup. Only one process may trade a vault: a second one exits (code 2) with
+`another perps-grid process is trading vault <vault>`, and a process that loses its lock on the vault and
+cannot take it back within 30 s exits (code 1), leaving its orders on the book.
 
 The gRPC stream (Dragon's Mouth) is worked out from that link: the same host on port 443, with the
 link's token sent as the `x-token` header. Set `GRPC_URL` / `GRPC_TOKEN` only to override it, for
@@ -83,7 +88,7 @@ example to use Riptide (`https://riptide.rpcpool.com:443`). Your Triton account 
 | `ordersPerTx` | `4` | orders placed per transaction at Start and after a book check (1–4; an order is about 300k compute units) |
 | `priorityFee` | `"high"` | priority fee level for transactions |
 | `pricing` | `{ "perMillionCalls": 10, "perGb": 0.08 }` | the rates the RPC page uses to estimate cost |
-| `dataDir` | `"./data"` | where `grid.json` and the RPC usage history are written |
+| `dataDir` | `"./data"` | where the old `grid.json` and RPC usage files were written (read only by the one-off import to Postgres) |
 
 The vault must already have Phoenix collateral, and its delegate needs the Phoenix permission. The bot
 checks both the delegation (it exists, has the Phoenix permission, has not expired) and the vault's Phoenix
@@ -121,7 +126,9 @@ RPC cost), the chart, one grid panel and a one-line fills strip. Everything else
 - **Deep links:** `#rpc`, `#fills`, `#levels`, `#position`, `#setup` and `#market` open those modals.
 
 Charts, prices and the position view come from Phoenix's public API in your browser, so they cost no Triton.
-The grid's state is saved to `data/grid.json` after every change, and a restarted process picks the grid up.
+The grid's state is committed to Postgres before every order that depends on it is sent, and a restarted
+process picks the grid up. Alerts stay until dismissed, across restarts; the grid's log lines and the RPC
+usage are kept there too.
 
 **UI work:** `npm run dev:web` runs Vite with hot reload and proxies `/api` to the bot (`BOT_URL`, default
 `http://127.0.0.1:8788`). `npx tsx scripts/dev-server.ts` serves the built terminal on port 8799 over a fake

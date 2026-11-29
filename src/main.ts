@@ -9,9 +9,13 @@ import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
 import { createCtx } from "./ctx.js";
 import { Engine, type EngineDeps } from "./engine.js";
-import { readGridFile, writeGridFile } from "./gridFile.js";
 import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
-import { Alerts } from "./alerts.js";
+import { Alerts, type EventKind } from "./alerts.js";
+import type { UsageSink } from "./meter.js";
+import { engineStore } from "./store/engineStore.js";
+import { AccountLocked, openStore } from "./store/open.js";
+import type { Store } from "./store/store.js";
+import { WriteQueue } from "./store/writeQueue.js";
 import { CheckScheduler, LiveHub } from "./live.js";
 import { createServer } from "./server.js";
 import { type FillStream, extractOurTakerFills, startFillStream } from "./stream.js";
@@ -27,14 +31,40 @@ const TYPES: Record<string, string> = {
   ".svg": "image/svg+xml",
 };
 
+const stamp = (msg: string) => `${new Date().toISOString()} ${msg}`;
+/** How long shutdown waits for the last writes before it exits anyway. */
+const SHUTDOWN_MS = 5_000;
+
 async function main() {
-  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"));
+  // the meter writes to the store once it is open (nothing is written before `meter.load`)
+  let db: Store | null = null;
+  const store = (): Store => {
+    if (!db) throw new Error("the store is not open yet");
+    return db;
+  };
+  const usage: UsageSink = { add: async (rows) => store().addUsage(rows), since: async (ms) => store().usageSince(ms) };
+  const ctx = createCtx(join(ROOT, "config.json"), join(ROOT, ".env"), usage);
   const { meter, conn, config } = ctx;
-  meter.load();
-  const gridFile = join(config.dataDir, "grid.json");
   const trader = phoenixTraderAddress(ctx.vault);
+  const vault = ctx.vault.toBase58();
+  // migrate, the account's row and its lock: refused (exit 2) when another process trades this vault
+  const opened = await openStore(config.databaseUrl, { vault, trader: trader.toBase58(), signer: ctx.signer.publicKey.toBase58() }, {
+    log: (msg) => console.error(stamp(msg)),
+    onLockGone: (e) => {
+      // its orders stay on the book: the next process to hold the lock picks the grid up
+      console.error(stamp(`lost the lock on vault ${vault}: exiting so two processes never trade it (${e.message})`));
+      process.exit(1);
+    },
+  });
+  db = opened.store;
+  const { accountId } = opened;
+  /** Log lines and RPC usage: written in order, off the engine's path; a failure is only logged. */
+  const writes = new WriteQueue((msg) => console.error(stamp(msg)));
+  await meter.load();
   // the market list is a one-off read of Phoenix's API at startup (not Triton, not the live loop)
   const markets = await fetchPhoenixMarkets();
+  // a grid row refers to its market's row
+  await store().upsertMarkets(markets, Date.now());
   const ex = await ctx.exchange();
   await ctx.ix();
   const marketOf = (symbol: string): PerpMarket => {
@@ -47,11 +77,17 @@ async function main() {
   let engine: Engine;
   let stream: FillStream | null = null;
   const symbol = () => engine.state().grid?.config.symbol ?? "";
+  /** The engine's saves and load on the store: it knows which grid row the one grid is. */
+  const grids = engineStore(store(), accountId);
   /** Shown in red under the page's header: a halt, a long stream outage, missed fills, a failed close. */
-  const alerts = new Alerts();
+  const alerts = new Alerts(store(), accountId, (msg) => console.error(stamp(msg)));
+  await alerts.load();
+  const raise = (kind: EventKind, message: string) => void alerts.raise(kind, message, Date.now(), grids.gridId() ?? undefined).then(() => hub.changed());
   const alertList = () => {
     const live = hub.live();
-    return alerts.list({ grid: engine.state().grid, stream: live.stream, streamSince: live.streamSince, now: Date.now() });
+    const g = engine.state().grid;
+    const shown = g ? [{ id: grids.gridId() ?? 0, symbol: g.config.symbol, status: g.status, haltReason: g.haltReason }] : [];
+    return alerts.list({ grids: shown, stream: live.stream, streamSince: live.streamSince, now: Date.now() });
   };
   const snapshot = (): object => ({ ...engine.state(), vault: ctx.vault.toBase58(), trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, live: hub.live(), alerts: alertList() });
   /** Every open page gets the full state pushed on each change (server-sent events, see /api/events). */
@@ -62,30 +98,46 @@ async function main() {
   const deps: EngineDeps = {
     now: Date.now,
     market: async (s) => marketOf(s),
-    mark: (s) => meter.withPurpose("startup", () => readMark(conn, ex, marketOf(s))),
-    place: async (actions, opts) => {
-      const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), actions, opts);
-      const out = await ctx.send(req);
-      if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
-      if (out.kind !== "failed") return { ok: false, error: "dry run", landed: "no" };
-      // certain only for a failed simulation (never sent) or an error the chain itself reported
-      const certain = !out.signature || (!out.mayLand && !/blockhash expired/.test(out.error));
-      return { ok: false, error: out.error, ...(certain ? { landed: "no" as const } : {}) };
-    },
-    resolveTraderId: (s, sig) => meter.withPurpose("startup", () => resolveTraderId(conn, sig, trader, book(s))),
-    cancelAll: async (s) => {
-      const out = await ctx.send(await cancelAllTx(await ctx.ix(), ex, marketOf(s)));
-      if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
-      return out.slot;
-    },
-    closeMarket: async (s, side, lots) => {
-      const top = await meter.withPurpose("close", () => readTop(conn, book(s)));
-      const out = await ctx.send(await marketCloseTx(await ctx.ix(), ex, marketOf(s), side, lots, top));
-      if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
-      return out.kind === "failed" ? { ok: false, error: out.error, mayLand: out.mayLand === true } : { ok: false, error: "simulated only (dry run): nothing was sent" };
-    },
+    // every call is counted against its market (a send's own purpose comes from its label)
+    mark: (s) => meter.withPurpose("startup", () => readMark(conn, ex, marketOf(s)), s),
+    place: (actions, opts) =>
+      meter.withPurpose(
+        "place-order",
+        async () => {
+          const req = await placeLimitTx(await ctx.ix(), ex, marketOf(symbol()), actions, opts);
+          const out = await ctx.send(req);
+          if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
+          if (out.kind !== "failed") return { ok: false, error: "dry run", landed: "no" };
+          // certain only for a failed simulation (never sent) or an error the chain itself reported
+          const certain = !out.signature || (!out.mayLand && !/blockhash expired/.test(out.error));
+          return { ok: false, error: out.error, ...(certain ? { landed: "no" as const } : {}) };
+        },
+        symbol(),
+      ),
+    resolveTraderId: (s, sig) => meter.withPurpose("startup", () => resolveTraderId(conn, sig, trader, book(s)), s),
+    cancelAll: (s) =>
+      meter.withPurpose(
+        "cancel",
+        async () => {
+          const out = await ctx.send(await cancelAllTx(await ctx.ix(), ex, marketOf(s)));
+          if (out.kind !== "confirmed") throw new Error(`cancel all failed: ${out.kind === "failed" ? out.error : out.kind}`);
+          return out.slot;
+        },
+        s,
+      ),
+    closeMarket: (s, side, lots) =>
+      meter.withPurpose(
+        "close",
+        async () => {
+          const top = await readTop(conn, book(s));
+          const out = await ctx.send(await marketCloseTx(await ctx.ix(), ex, marketOf(s), side, lots, top));
+          if (out.kind === "confirmed") return { ok: true as const, signature: out.signature, slot: out.slot };
+          return out.kind === "failed" ? { ok: false as const, error: out.error, mayLand: out.mayLand === true } : { ok: false as const, error: "simulated only (dry run): nothing was sent" };
+        },
+        s,
+      ),
     // one getTransaction per close (the stream is already off once the grid stops), retried while the node catches up
-    takerFill: (_s, sig) =>
+    takerFill: (s, sig) =>
       meter.withPurpose("close", async () => {
         for (let i = 0; i < 3; i++) {
           const raw = await readRawTx(conn, sig);
@@ -96,25 +148,26 @@ async function main() {
           await new Promise((r) => setTimeout(r, 1_000));
         }
         return null;
-      }),
-    readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
-    readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),
-    // the grid and the engine's sync marks in one file, replaced whole (the store takes over in the next step)
-    save: async (grid, sync) => writeGridFile(gridFile, grid, sync),
-    load: async () => readGridFile(gridFile),
-    log: (l) => console.log(`${new Date(l.t).toISOString()} [${l.kind}] ${l.msg}`),
+      }, s),
+    readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot), s),
+    readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot), s),
+    // one transaction per save: the grid row, its orders and its new fills
+    save: grids.save,
+    load: grids.load,
+    log: (l) => {
+      console.log(`${new Date(l.t).toISOString()} [${l.kind}] ${l.msg}`);
+      // a line from before the first grid has no grid to belong to: stdout only
+      const id = grids.gridId();
+      if (id !== null) writes.push("a log line", () => store().addEvent(id, l.kind, l.msg, l.t));
+    },
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     requestCheck: () => soon.request(),
-    alert: (kind, message) => {
-      alerts.raise(kind, message, Date.now());
-      hub.changed();
-    },
+    alert: (kind, message) => raise(kind, message),
     // missed during an outage is expected; missed while the stream was live means it can't read some fills
     missedFills: (n, since) => {
       const live = hub.live();
       if (live.stream !== "live" || live.streamSince > since) return;
-      alerts.raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to 5 min late).`, Date.now());
-      hub.changed();
+      raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to 5 min late).`);
     },
     // Phoenix's own funding history (its public API, not Triton): what the market's position paid or received
     funding: (s, since) => fetchFundingSince(ctx.vault.toBase58(), s, since).catch(() => null),
@@ -140,7 +193,7 @@ async function main() {
         token: config.grpcToken,
         orderbook: marketOf(g!.config.symbol).marketPubkey,
         ourTrader: trader.toBase58(),
-        meter,
+        meter: { record: (kind, calls, bytes, purpose) => meter.record(kind, calls, bytes, purpose, streamSymbol) },
         onFill: (f) => void engine.onFill(f).then(syncStream).catch((e) => console.error("fill handling failed:", e)),
         onTrades: (t) => {
           hub.addTrades(streamSymbol, t);
@@ -164,13 +217,8 @@ async function main() {
   await engine.resume();
   syncStream();
   setInterval(() => void engine.check().then(syncStream, (e) => console.error("book check failed:", e)), config.bookCheckSeconds * 1000);
-  const flush = (final = false) => {
-    try {
-      meter.flush(final);
-    } catch (e) {
-      console.error("could not write RPC usage:", e);
-    }
-  };
+  // finished minutes of RPC usage, once a minute (a failed write is retried the next minute)
+  const flush = (final = false) => writes.push("RPC usage", () => meter.flush(final));
   setInterval(() => flush(), 60_000);
   // a stream outage becomes an alert after 2 minutes: push when the list changes, with no change to trigger it
   let alertIds = "";
@@ -187,8 +235,8 @@ async function main() {
   const server = createServer({
     state: async () => snapshot(),
     subscribe: (push) => hub.subscribe(push),
-    dismissAlert: (id) => {
-      const ok = alerts.dismiss(id);
+    dismissAlert: async (id) => {
+      const ok = await alerts.dismiss(id);
       if (ok) hub.changed();
       return ok;
     },
@@ -217,15 +265,24 @@ async function main() {
   });
   server.listen(config.port, "127.0.0.1", () => console.log(`perps-grid on http://127.0.0.1:${config.port} (RPC usage: /#rpc)`));
 
+  // the last RPC usage and log lines, then the lock (the pool waits for its connection), then the pool.
+  // Orders stay on the book. A second signal, or a database that does not answer, exits at once
+  let stopping = false;
   const shutdown = () => {
+    if (stopping) process.exit(0);
+    stopping = true;
     flush(true);
-    process.exit(0);
+    const done = writes.idle().then(() => opened.close());
+    void Promise.race([done, new Promise((r) => setTimeout(r, SHUTDOWN_MS))])
+      .catch((e) => console.error(stamp(`shutdown: ${e instanceof Error ? e.message : String(e)}`)))
+      .finally(() => process.exit(0));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
 
 main().catch((e) => {
-  console.error(e instanceof ConfigError ? e.message : e);
-  process.exit(e instanceof ConfigError ? 2 : 1);
+  const refused = e instanceof ConfigError || e instanceof AccountLocked;
+  console.error(refused ? e.message : e);
+  process.exit(refused ? 2 : 1);
 });

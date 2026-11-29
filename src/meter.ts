@@ -1,6 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { dirname } from "node:path";
+import type { UsageRow as StoredUsageRow } from "./store/store.js";
 
 /** Why a call was made. Every Triton call carries one; untagged calls count as "other". */
 export type Purpose = "book-check" | "position" | "place-order" | "cancel" | "confirm" | "startup" | "page" | "stream" | "close" | "other";
@@ -21,7 +20,6 @@ export interface UsageReport {
 interface Count { calls: number; bytes: number }
 /** `billable` = calls of non-gRPC kinds, the ones Triton charges per call. */
 interface PurposeCount extends Count { billable: number }
-interface Bucket { minute: number; byKind: Record<string, Count>; byPurpose: Record<string, PurposeCount> }
 
 const MINUTE = 60_000;
 const FETCH_TIMEOUT_MS = 30_000;
@@ -52,21 +50,47 @@ export function parseRpcMethods(body: unknown): string[] {
 
 const bodyBytes = (body: unknown) => (typeof body === "string" ? Buffer.byteLength(body) : body instanceof Uint8Array ? body.byteLength : 0);
 
+/** A row of the store's `rpc_usage` table: one minute's counters for a market (`""`: none), by kind or purpose. */
+export type UsageRecord = StoredUsageRow;
+/** Where finished minutes go (the store's `addUsage` / `usageSince`): `add` adds the counters to what is stored. */
+export interface UsageSink {
+  add(rows: UsageRecord[]): Promise<void>;
+  since(ms: number): Promise<UsageRecord[]>;
+}
+
+/** One minute's counters of one market. */
+interface Cell { byKind: Record<string, Count>; byPurpose: Record<string, PurposeCount> }
+const LOAD_SPAN = 30 * DAY;
+const cellKey = (minute: number, symbol: string) => `${minute}|${symbol}`;
+
+function addInto(into: Cell, kind: string, purpose: string, calls: number, bytes: number) {
+  const k = (into.byKind[kind] ??= { calls: 0, bytes: 0 });
+  k.calls += calls;
+  k.bytes += bytes;
+  const q = (into.byPurpose[purpose] ??= { calls: 0, bytes: 0, billable: 0 });
+  q.calls += calls;
+  q.bytes += bytes;
+  if (isBilledPerCall(kind)) q.billable += calls;
+}
+
 /**
- * Counts every RPC call and byte by kind (JSON-RPC method or gRPC message type) and by purpose, in
- * one-minute buckets. Finished minutes are appended to a JSONL file, so history survives restarts.
+ * Counts every RPC call and byte by kind (JSON-RPC method or gRPC message type), by purpose and by market,
+ * in one-minute buckets. `record` only adds to memory; `flush` writes the counts of finished minutes to the
+ * sink (each count once), and `load` reads the last 30 days back at startup. Reports read memory only.
  */
 export class Meter {
   readonly fetch: typeof fetch;
-  private readonly file: string;
+  private readonly sink: UsageSink;
   private readonly pricing: Pricing;
   private readonly now: () => number;
-  private readonly purpose = new AsyncLocalStorage<Purpose>();
-  private readonly buckets = new Map<number, Bucket>();
-  private readonly flushed = new Set<number>();
+  private readonly tag = new AsyncLocalStorage<{ purpose: Purpose; symbol: string }>();
+  /** Everything known, for reports: by minute, then by market. */
+  private readonly buckets = new Map<number, Map<string, Cell>>();
+  /** Counts not yet written to the sink, by `cellKey`. */
+  private readonly unwritten = new Map<string, { minute: number; symbol: string; cell: Cell }>();
 
-  constructor(opts: { file: string; pricing: Pricing; now?: () => number; fetchImpl?: typeof fetch }) {
-    this.file = opts.file;
+  constructor(opts: { sink: UsageSink; pricing: Pricing; now?: () => number; fetchImpl?: typeof fetch }) {
+    this.sink = opts.sink;
     this.pricing = opts.pricing;
     this.now = opts.now ?? Date.now;
     const inner = opts.fetchImpl ?? globalThis.fetch;
@@ -97,82 +121,86 @@ export class Meter {
     }) as typeof fetch;
   }
 
-  /** Runs `fn` with every call inside it tagged `p`. */
-  withPurpose<T>(p: Purpose, fn: () => Promise<T>): Promise<T> {
-    return this.purpose.run(p, fn);
+  /** Runs `fn` with every call inside it tagged `p`, and with the market `symbol` (by default the enclosing one's). */
+  withPurpose<T>(p: Purpose, fn: () => Promise<T>, symbol?: string): Promise<T> {
+    return this.tag.run({ purpose: p, symbol: symbol ?? this.tag.getStore()?.symbol ?? "" }, fn);
   }
 
-  record(kind: string, calls: number, bytes: number, purpose?: Purpose): void {
-    const p = purpose ?? this.purpose.getStore() ?? "other";
+  /** Synchronous and cheap: called on every RPC call and every stream update. */
+  record(kind: string, calls: number, bytes: number, purpose?: Purpose, symbol?: string): void {
+    const t = this.tag.getStore();
+    const p = purpose ?? t?.purpose ?? "other";
+    const sym = symbol ?? t?.symbol ?? "";
     const minute = Math.floor(this.now() / MINUTE) * MINUTE;
+    addInto(this.cell(minute, sym), kind, p, calls, bytes);
+    const key = cellKey(minute, sym);
+    let u = this.unwritten.get(key);
+    if (!u) this.unwritten.set(key, (u = { minute, symbol: sym, cell: { byKind: {}, byPurpose: {} } }));
+    addInto(u.cell, kind, p, calls, bytes);
+  }
+
+  private cell(minute: number, symbol: string): Cell {
     let b = this.buckets.get(minute);
-    if (!b) this.buckets.set(minute, (b = { minute, byKind: {}, byPurpose: {} }));
-    const k = (b.byKind[kind] ??= { calls: 0, bytes: 0 });
-    k.calls += calls;
-    k.bytes += bytes;
-    const q = (b.byPurpose[p] ??= { calls: 0, bytes: 0, billable: 0 });
-    q.calls += calls;
-    q.bytes += bytes;
-    if (isBilledPerCall(kind)) q.billable += calls;
+    if (!b) this.buckets.set(minute, (b = new Map()));
+    let c = b.get(symbol);
+    if (!c) b.set(symbol, (c = { byKind: {}, byPurpose: {} }));
+    return c;
   }
 
-  /** Appends every finished, not yet written minute; `final` also writes the current one (on shutdown). */
-  flush(final = false): void {
+  /**
+   * Writes the counts of every finished minute not yet written; `final` also those of the current one (on
+   * shutdown). Rejects when the sink fails; those counts are then written by the next flush.
+   */
+  async flush(final = false): Promise<void> {
     const current = Math.floor(this.now() / MINUTE) * MINUTE;
-    const lines: string[] = [];
-    for (const b of [...this.buckets.values()].sort((x, y) => x.minute - y.minute)) {
-      if (this.flushed.has(b.minute) || (!final && b.minute >= current)) continue;
-      lines.push(JSON.stringify(b));
-      this.flushed.add(b.minute);
+    const taken = [...this.unwritten.entries()].filter(([, u]) => final || u.minute < current);
+    if (!taken.length) return;
+    for (const [key] of taken) this.unwritten.delete(key);
+    const rows: UsageRecord[] = [];
+    for (const [, u] of taken.sort((a, b) => a[1].minute - b[1].minute)) {
+      for (const [key, v] of Object.entries(u.cell.byKind)) rows.push({ minute: u.minute, symbol: u.symbol, dimension: "kind", key, calls: v.calls, bytes: v.bytes, billableCalls: isBilledPerCall(key) ? v.calls : 0 });
+      for (const [key, v] of Object.entries(u.cell.byPurpose)) rows.push({ minute: u.minute, symbol: u.symbol, dimension: "purpose", key, calls: v.calls, bytes: v.bytes, billableCalls: v.billable });
     }
-    if (!lines.length) return;
-    mkdirSync(dirname(this.file), { recursive: true });
-    appendFileSync(this.file, `${lines.join("\n")}\n`);
+    try {
+      await this.sink.add(rows);
+    } catch (e) {
+      // nothing of it was stored (one transaction): put the counts back for the next flush
+      for (const [key, u] of taken) {
+        const now = this.unwritten.get(key);
+        if (!now) this.unwritten.set(key, u);
+        else for (const r of rows.filter((x) => x.minute === u.minute && x.symbol === u.symbol)) mergeRow(now.cell, r);
+      }
+      throw e;
+    }
   }
 
-  /** Reads the file back into memory; unreadable lines are skipped. */
-  load(): void {
-    if (!existsSync(this.file)) return;
-    for (const line of readFileSync(this.file, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      let b: Bucket;
-      try {
-        b = JSON.parse(line) as Bucket;
-      } catch {
-        continue;
-      }
-      if (!Number.isFinite(b.minute)) continue;
-      const into = this.buckets.get(b.minute) ?? { minute: b.minute, byKind: {}, byPurpose: {} };
-      for (const [k, v] of Object.entries(b.byKind ?? {})) {
-        const c = (into.byKind[k] ??= { calls: 0, bytes: 0 });
-        c.calls += v.calls;
-        c.bytes += v.bytes;
-      }
-      for (const [k, v] of Object.entries(b.byPurpose ?? {})) {
-        const c = (into.byPurpose[k] ??= { calls: 0, bytes: 0, billable: 0 });
-        c.calls += v.calls;
-        c.bytes += v.bytes;
-        c.billable += v.billable ?? 0;
-      }
-      this.buckets.set(b.minute, into);
-      this.flushed.add(b.minute);
-    }
+  /** Reads the last 30 days back from the sink into memory (at startup, before anything is recorded). */
+  async load(): Promise<void> {
+    for (const r of await this.sink.since(this.now() - LOAD_SPAN)) mergeRow(this.cell(r.minute, r.symbol), r);
   }
 
   private costOf(billableCalls: number, bytes: number): number {
     return (billableCalls / 1e6) * this.pricing.perMillionCalls + (bytes / 1e9) * this.pricing.perGb;
   }
 
-  private costBetween(from: number, to: number): number {
+  private costBetween(from: number, to: number, symbol: string | undefined): number {
     let cost = 0;
-    for (const b of this.buckets.values()) {
-      if (b.minute < from || b.minute > to) continue;
-      for (const v of Object.values(b.byPurpose)) cost += this.costOf(v.billable, v.bytes);
+    for (const c of this.cells(symbol)) {
+      if (c.minute < from || c.minute > to) continue;
+      for (const v of Object.values(c.byPurpose)) cost += this.costOf(v.billable, v.bytes);
     }
     return cost;
   }
 
-  report(range: Range): UsageReport {
+  /** The cells of every minute, of one market only when `symbol` is given. */
+  private *cells(symbol: string | undefined): Generator<Cell & { minute: number }> {
+    for (const [minute, b] of this.buckets) {
+      for (const [sym, c] of b) if (symbol === undefined || sym === symbol) yield { minute, ...c };
+    }
+  }
+
+  /** Usage over `range`, of one market only when `symbol` is given (`""`: calls no market owns). */
+  report(range: Range, symbol?: string): UsageReport {
     const now = this.now();
     const { span, step } = RANGES[range];
     const from = now - span;
@@ -182,7 +210,7 @@ export class Meter {
     const series = new Map<number, Partial<Record<Purpose, number>>>();
     for (let t = first; t <= now; t += step) series.set(t, {});
     let since = Number.POSITIVE_INFINITY;
-    for (const b of this.buckets.values()) {
+    for (const b of this.cells(symbol)) {
       since = Math.min(since, b.minute);
       if (b.minute < from) continue;
       for (const [k, v] of Object.entries(b.byKind)) {
@@ -208,7 +236,7 @@ export class Meter {
     const totals = byKind.reduce((t, r) => ({ calls: t.calls + r.calls, bytes: t.bytes + r.bytes, costUsd: t.costUsd + r.costUsd }), { calls: 0, bytes: 0, costUsd: 0 });
     if (!Number.isFinite(since)) since = now;
     const elapsed = now - since;
-    const projected30dUsd = elapsed >= DAY ? this.costBetween(now - DAY, now) * 30 : elapsed > 0 ? this.costBetween(since, now) * ((30 * DAY) / elapsed) : 0;
+    const projected30dUsd = elapsed >= DAY ? this.costBetween(now - DAY, now, symbol) * 30 : elapsed > 0 ? this.costBetween(since, now, symbol) * ((30 * DAY) / elapsed) : 0;
     return {
       since,
       range,
@@ -218,5 +246,19 @@ export class Meter {
       series: [...series.entries()].map(([t, bytes]) => ({ t, bytes })),
       projected30dUsd,
     };
+  }
+}
+
+/** Adds a stored row's counters to a cell. */
+function mergeRow(into: Cell, r: UsageRecord) {
+  if (r.dimension === "kind") {
+    const c = (into.byKind[r.key] ??= { calls: 0, bytes: 0 });
+    c.calls += r.calls;
+    c.bytes += r.bytes;
+  } else {
+    const c = (into.byPurpose[r.key] ??= { calls: 0, bytes: 0, billable: 0 });
+    c.calls += r.calls;
+    c.bytes += r.bytes;
+    c.billable += r.billableCalls;
   }
 }

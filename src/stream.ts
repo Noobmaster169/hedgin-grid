@@ -186,7 +186,8 @@ export function startFillStream(opts: {
   token: string;
   orderbook: string;
   ourTrader: string;
-  meter: Meter;
+  /** Every update is counted (`record` only). */
+  meter: Pick<Meter, "record">;
   onFill: (f: StreamFill) => void;
   /** Every trade on the market (any trader), one call per transaction that has any. */
   onTrades?: (t: MarketTrade[]) => void;

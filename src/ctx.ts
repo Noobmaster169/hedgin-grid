@@ -1,5 +1,4 @@
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { Connection, Keypair, PublicKey } from "@solana/web3.js";
 import { type ChainIo, HotPath, type TxOutcome, type TxRequest, connectionIo, sendTx } from "./chain/send.js";
 import type { IxCtx } from "./vault/ix.js";
@@ -9,7 +8,7 @@ import { delegatePda, getProgram } from "./vault/program.js";
 import { accessProblem, readVaultAccess } from "./vault/read.js";
 import { loadPhoenixExchange } from "./phoenix/exchange.js";
 import { type Config, ConfigError, loadConfig } from "./config.js";
-import { Meter, type Purpose } from "./meter.js";
+import { Meter, type Purpose, type UsageSink } from "./meter.js";
 
 /** How a sent transaction is metered: cancels apart from order placements. */
 export const purposeOf = (label: string): Purpose => (label === "cancel" ? "cancel" : label === "close" ? "close" : "place-order");
@@ -45,10 +44,11 @@ function loadSigner(config: Config, env: Env): Keypair {
   throw new ConfigError("No signing key: set DELEGATE_PRIVATE_KEY in .env");
 }
 
-export function createCtx(configPath: string, envPath: string): Ctx {
+/** Builds everything without a network call; `usage` is where the meter writes finished minutes. */
+export function createCtx(configPath: string, envPath: string, usage: UsageSink): Ctx {
   const env = readEnvFile(envPath, process.env);
   const config = loadConfig(configPath, env);
-  const meter = new Meter({ file: join(config.dataDir, "rpc-usage.jsonl"), pricing: config.pricing });
+  const meter = new Meter({ sink: usage, pricing: config.pricing });
   // the only Connection: no websocket is ever opened (confirmations poll getSignatureStatuses)
   const conn = new Connection(config.rpcUrl, { commitment: "confirmed", fetch: meter.fetch });
   const signer = loadSigner(config, env);
