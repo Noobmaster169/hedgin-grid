@@ -112,8 +112,10 @@ it at the current mark, rounded up to a dollar, and prints that figure. The budg
 the book. It is set aside for the grid: new grids can only take what is free, the account's equity that no
 grid's budget holds (see the README's "Budgets and what the numbers mean"). The budget liquidation prices it
 prints are the page's `Est. liq. price (this grid's budget)`: where the grid would be liquidated if its budget
-were all it had. They are the bot's estimate; Phoenix's real liquidation is at or beyond them while the
-budgets fit the account.
+were all it had. They are the bot's estimate: while every grid stays inside its own estimated prices, the
+budgets fit the account and you hold no position outside your grids, Phoenix's real liquidation should be at
+or beyond them. That rests on the bot's reading of Phoenix's margin rules, which `scripts/check-margin.ts`
+compares with Phoenix's own figures; Phoenix's figures are the ones that count.
 After the start, `/api/state` shows the figure as `grid.config.marginBudgetUsd`.
 
 If the last line says `RPC usage import FAILED` (exit 1), the grid is imported and only the usage history
@@ -184,17 +186,17 @@ trading, records fills only in `grid.json`, and may stop or close the grid. The 
 grid as it was at the rollback (its level, orders, round trips and P&L), the RPC usage, and anything the
 new bot wrote. Before any later cutover, delete that copy, then import again. Steps 1 and 2 first (the old
 bot must be stopped), then step 3. This time step 3's check that `psql` prints `Did not find any relations.`
-does not apply: the tables exist from the first cutover, and that is expected. Then:
+does not apply: the tables exist from the first cutover, and that is expected.
+
+**Before the reset, every grid you started on the new bot must have been stopped (on its page, while the new
+bot ran).** The reset deletes their records, and their orders would stay on the book with no bot managing
+them: neither the old bot nor the re-imported grid knows of them. Then:
 
 ```
 npm run import-json -- --reset                 # prints what it would delete; deletes nothing
 npm run import-json -- --reset --yes-delete    # deletes it, in one transaction
 npm run import-json                            # step 4 again
 ```
-
-**Before the reset, every grid you started on the new bot must have been stopped (on its page, while the new
-bot ran).** The reset deletes their records, and their orders would stay on the book with no bot managing
-them: neither the old bot nor the re-imported grid knows of them.
 
 The reset refuses while anything answers on the page's port or while a bot holds the vault's lock. It
 deletes, for the vault's account, every grid with its orders, fills, order transactions, events and P&L

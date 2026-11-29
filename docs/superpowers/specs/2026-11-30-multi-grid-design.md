@@ -23,7 +23,7 @@ account, per-market feeds shared by every grid on a market, and state in a datab
 
 - Several grids running at once, one per market, in one vault. Start, stop, halt and close act on one
   grid and leave the others alone.
-- One fill stream covering every market that has a running grid.
+- One fill stream covering every market that has a running or halted grid.
 - State in Postgres instead of `grid.json` and `rpc-usage.jsonl`, with full history of fills,
   transactions sent, and events.
 - Each grid has a margin budget; Start refuses a grid whose budget is more than the account's equity the
@@ -223,8 +223,11 @@ All of it is `src/margin.ts`, one pure module the bot and the page both import.
   side's average order price ÷ max leverage); the grid's budget liquidation prices (each side with every
   order filled, budget left = that position's maintenance margin at the market's maintenance fraction)
   must lie outside its range; and a stop price must lie inside them. While every grid stays inside its own
-  budget liquidation prices and free ≥ 0, the account is above maintenance, so Phoenix's real liquidation is
-  at or beyond those prices.
+  budget liquidation prices, free ≥ 0 and no position is held outside the grids, the account should be
+  above maintenance, so Phoenix's real liquidation should be at or beyond those prices. This rests on the
+  bot's reading of Phoenix's margin rules (unrealised profit counted in full, maintenance from Phoenix's
+  published risk factors); `scripts/check-margin.ts` compares it with Phoenix's own figures, which are the
+  ones that count.
 - **The account guard** runs after every good account read, after each book check, and when a trade moves
   a grid's P&L by more than 1 % of its budget; it waits while any grid's book check or resume is in flight
   (up to 60 s). It raises alerts that clear by themselves: `over-allocated` (free below −1 cent),
@@ -364,6 +367,10 @@ depart from this document or settle what it left open. The body above is correct
   keys decide. A transaction touching several gets each followed market an early book check and is counted
   as `grpc:ambiguous`. If cranks often touch several books, those fills are countered about 2 s late; the
   rate is to be checked after the cutover.
+- **No `missed-while-live` for fills the stream left to the book check.** Fills a book check finds after
+  the stream skipped a transaction on that grid's market (one touching more than one orderbook) since the
+  grid's last look raise no `missed-while-live` alert; one `check` event says where they came from. The
+  window is one look: a skipped transaction before the grid's previous look quiets nothing.
 - **A halted grid's market stays on the stream**, for its price only (no feed, no book checks), so its P&L,
   budget left and liquidation prices stay current.
 - **Nothing is sent while the lock is not held.** On losing the vault's lock the process tries to take it

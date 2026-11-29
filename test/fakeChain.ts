@@ -62,6 +62,8 @@ export function fakeChain() {
     collateral: 3000,
     /** The account reader's clock (ms). */
     now: 0,
+    /** The engines' clock (ms): when a grid looked at its book, when the stream skipped a transaction. */
+    engineNow: 1_700_000_000_000,
     accountReads: 0,
     /** Chain calls that throw, by market (failure isolation). */
     broken: new Set<string>(),
@@ -138,7 +140,7 @@ export function fakeChain() {
         if (c.broken.has(symbol)) throw new Error(`${symbol} chain is broken`);
       };
       return {
-        now: () => 1_700_000_000_000,
+        now: () => c.engineNow,
         market: async (s) => (own(s), x.market),
         mark: async () => 100.3,
         place: async (actions, opts) => {

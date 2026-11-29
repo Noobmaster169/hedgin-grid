@@ -336,6 +336,9 @@ version these lived in memory and were lost on restart.
   `resume-failed`, `stream-down` (down for two minutes while a grid runs) and the account guard's
   `over-allocated`, `margin-low` and `grid-over-budget`.
 - An alert the store could not take is still shown until it is dismissed or the process restarts.
+- Fills a book check finds after the stream skipped a transaction on that grid's market (one touching more
+  than one orderbook) since the grid's last look raise no `missed-while-live`; one `check` event is written
+  to `grid_event` instead. The window is one look.
 - **Written** when the event happens; `dismissed_at` set by the page. **Read** on every state push
   (`dismissed_at is null`).
 

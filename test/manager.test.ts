@@ -209,6 +209,29 @@ describe("GridManager", () => {
       mgr.close();
     });
 
+    it("an ambiguous transaction before the grid's previous look does not quiet the alert for a fill found at the next", async () => {
+      const s = await setup();
+      await s.mgr.start(cfg("SOL"));
+      s.mgr.setStreamStatus("live");
+      s.timers.fire(2_000);
+      await flush();
+      s.chain.engineNow += 1_000;
+      s.mgr.ambiguous(["SOL"]);
+      // its early check finds nothing: that is the grid's previous look, a second later
+      s.chain.engineNow += 1_000;
+      s.timers.fire(2_000);
+      await flush();
+      expect(grid(s.mgr, "SOL")!.state.e).toBe(10);
+      s.chain.fill("SOL", T(99), "later:0");
+      s.chain.engineNow += 60_000;
+      s.mgr.connected();
+      await flush();
+      expect(grid(s.mgr, "SOL")!.state.e).toBe(9);
+      expect(s.alerts.filter((a) => MISSED.test(a))).toEqual([expect.stringContaining("found 1 fill on SOL the fill stream did not report")]);
+      expect(s.printed.filter((l) => l.includes(SKIPPED))).toEqual([]);
+      s.mgr.close();
+    });
+
     it("an ambiguous transaction on BTC does not quiet the alert for SOL", async () => {
       const { alerts, printed, mgr } = await unreported();
       mgr.ambiguous(["BTC"]);

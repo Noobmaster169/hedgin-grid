@@ -152,23 +152,30 @@ Which figures are whose:
   move Free by small amounts while the bot's booking of them trails Phoenix's (funding is read at most once
   a minute).
 - **Margin Phoenix reserves.** Phoenix sets aside initial margin for resting orders as well as positions:
-  the larger side's quantity at the mark price ÷ the market's max leverage. A side is the position plus
+  the larger side's quantity at the latest price the bot has (Phoenix itself uses its mark price) ÷ the
+  market's max leverage. A side is the position plus
   every resting order of that side (a long and the resting sells net). It moves with the price.
 - **Margin needed.** What the grid needs to open: its larger side valued at the higher of the current price
   and that side's average order price, ÷ max leverage. Start is refused when the budget is below it.
 - **Est. liq. price (this grid's budget).** Worked out as if this grid had only its own budget, with every
   order on that side filled: the price at which budget left falls to that position's maintenance margin
-  (the market's maintenance fraction of the position's value). One price below, one above; "none" when the
-  budget covers that side whatever the price. It does not move when an order fills (the cost just moves
-  from orders to inventory); fees move it a little closer, a completed round trip moves it away by its
-  profit.
+  (the market's maintenance fraction of the position's value). One price below, one above. Below shows
+  "none" when the budget covers every buy filling at any price above zero (with every buy filled, budget
+  left would still be above zero at a price of zero). Above shows "none" only when the grid cannot end up
+  short: it has no sells left to fill beyond its long inventory. When an order fills, the price on the side
+  that filled does not move (the cost just moves from orders to inventory); the other side moves a little
+  further away. Fees move both a little closer; a completed round trip moves both away by its profit.
   - Because the account is cross margin, Phoenix liquidates only when the whole account's equity falls
-    below its maintenance margin. While every grid's price stays inside its own estimated prices and the
-    budgets fit the account (Free is not negative), the account is not liquidated, so the real liquidation
-    is at or beyond these prices.
+    below its maintenance margin. While every grid's price stays inside its own estimated prices, the
+    budgets fit the account (Free is not negative) and you hold no position outside your grids, the
+    account should not be liquidated, so Phoenix's real liquidation should be at or beyond these prices.
+    This rests on the bot's reading of Phoenix's margin rules (it counts unrealised profit in full and takes
+    maintenance from Phoenix's published risk factors); `scripts/check-margin.ts` compares that reading
+    with Phoenix's own figures, and Phoenix's figures are the ones that count.
   - Phoenix cancels an account's resting orders when its equity falls below three quarters of its initial
     margin (its cancel margin; the maintenance margin is half). Measured on a grid's budget alone, that
-    point comes a little before its estimated liquidation price: expect the orders to be cancelled (and the
+    point comes a little before its estimated liquidation price (on markets where maintenance is half the
+    initial margin, as Phoenix publishes for the ones checked): expect the orders to be cancelled (and the
     grid to halt) before the liquidation.
   - Fees on the fills in between are not included.
 - **Liquidation price (Phoenix).** Phoenix's own liquidation price for the market's whole open position,
@@ -195,14 +202,16 @@ $2,000 at 5x leverage:
 - **Margin needed:** the sells average $105.50, above the price, so 49.8 × $105.50 ÷ 25 = **$210.16**. The
   $2,000 budget is above it.
 - **Est. liq. price (this grid's budget): $55.45 / $142.80.** Below: with every buy filled the grid is 49.8
-  SOL long, bought for $4,706.10 (an average of $94.50). There its budget left, $2,000 − $4,706.10 +
-  49.8 × $55.45 ≈ $55.23, equals the position's maintenance margin, 2 % × 49.8 × $55.45 ≈ $55.23. Above,
+  SOL long, bought for $4,706.10 (an average of $94.50). At $55.4483 its budget left, $2,000 − $4,706.10 +
+  49.8 × $55.4483 ≈ $55.23, equals the position's maintenance margin, 2 % × 49.8 × $55.4483 ≈ $55.23. Above,
   the same with every sell filled: 49.8 SOL short, sold for $5,253.90.
 - **Budget left** $2,000. **Set aside** $2,000. **Equity** $5,000. **Free** $3,000.
 - The price falls to $95 and five buys fill ($99 … $95). The grid is 24.9 SOL long and $49.80 down.
   **Budget left** is $1,950.20, **set aside** $1,950.20, **equity** $4,950.20, and **Free is still
-  $3,000**. Est. liq. price below is still $55.45. Margin Phoenix reserves is now 49.8 × $95 ÷ 25 = $189.24.
-- At $90.50 it is the same story: budget left $1,838.15, equity $4,838.15, Free $3,000.
+  $3,000**. Est. liq. price below is still $55.45; above has moved out to $143.29. Margin Phoenix reserves
+  is now 49.8 × $95 ÷ 25 = $189.24.
+- At $90.50 nine buys have filled (44.82 SOL long, $201.69 down): budget left $1,798.31, set aside
+  $1,798.31, equity $4,798.31, Free still $3,000; Est. liq. price below still $55.45.
 
 The fresh grid's figures are the ones `test/margin.test.ts` checks; the rest come from the same functions
 (`gridMargin`, `accountMargin`), with fees and funding left at zero.
@@ -230,7 +239,7 @@ Conditions:
 
 The last three are the **account guard**. It runs after every good account read, after each book check, and
 when a trade moves a grid's P&L by more than 1 % of its budget; while a grid's book check or resume is in
-flight it waits for it, so both sides of its figures are in step. **The guard stops nothing:** which grid to
+flight it waits for it (for at most 60 seconds), so both sides of its figures are in step. **The guard stops nothing:** which grid to
 stop is your call, and each grid's own stop prices are the automatic control. If a grid halts because its
 orders were gone while margin was low, its halt alert adds that Phoenix cancels an account's orders when its
 equity falls below its cancel margin.
@@ -387,6 +396,14 @@ never fail. While Phoenix holds a position or orders on a market with no grid, t
 margin rows are shown only, since the bot does not count that market. It is read-only: it sends nothing and
 holds no key. Exit code 0 when every checked row is within tolerance, 1 when one is not (it names it), 2 when
 it could not read the bot or Phoenix.
+
+If Phoenix's unrealised P&L and its discounted one differ, Phoenix margins against a discounted profit: while
+a grid is in profit the bot's Equity and Free are then a little high, and one grid's profit covers less of
+another's loss than the estimate above assumes. Tell the developer.
+
+A position you held on a market before starting a grid there makes that market's row and the account's margin
+rows differ on a healthy account: Phoenix counts the whole position, the bot only the grid's part. The script
+cannot tell that case from a real difference, so run it with no such position, or read those rows knowing it.
 
 Run it after the cutover with one grid, again with two, and after any change Phoenix makes to its margin
 rules. A row out of tolerance means one of the bot's assumptions about Phoenix's rules is wrong: trust

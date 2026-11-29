@@ -11,8 +11,10 @@ import { type GridState, gridPnl, notionalUsd } from "./grid.js";
  * Each grid has a margin budget. Its budget left is what it would be worth if its budget were its own
  * account; its budget liquidation price on a side is where, with every resting order of that side filled,
  * budget left equals that position's maintenance margin. While every grid's price stays inside its own
- * budget liquidation prices and the budgets fit the account's equity (free ≥ 0), the account is above maintenance, so the
- * real liquidation is at or beyond these prices.
+ * budget liquidation prices, the budgets fit the account's equity (free ≥ 0) and no position is held outside the
+ * grids, the account should be above maintenance, so the real liquidation should be at or beyond these prices. That
+ * rests on this module's reading of Phoenix's rules (unrealised profit in full, maintenance from the published risk
+ * factors), which `scripts/check-margin.ts` compares with Phoenix's own figures.
  */
 
 /**
