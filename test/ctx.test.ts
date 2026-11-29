@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Keypair, SystemProgram } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
-import { createCtx, purposeOf } from "../src/ctx.js";
+import { NOT_HOLDING_LOCK, createCtx, placeResult, purposeOf } from "../src/ctx.js";
 
 describe("purposeOf", () => {
   it("a cancel transaction is metered as cancel, every other send as place-order", () => {
@@ -34,5 +34,21 @@ describe("createCtx send", () => {
     may = true;
     await ctx.send({ label: "place", ixs }).catch(() => undefined);
     expect(ctx.meter.report("1h").totals.calls).toBeGreaterThan(0);
+  });
+});
+
+describe("placeResult", () => {
+  it("a place refused because the lock is not held may not be retried order by order", () => {
+    // no landed: "no": the engine's per-order fallback would only send more of what is refused
+    expect(placeResult({ kind: "failed", error: NOT_HOLDING_LOCK })).toEqual({ ok: false, error: NOT_HOLDING_LOCK });
+  });
+
+  it("a failed simulation or a chain error certainly did not land; an expired or unreadable send may have", () => {
+    expect(placeResult({ kind: "failed", error: "custom program error" })).toEqual({ ok: false, error: "custom program error", landed: "no" });
+    expect(placeResult({ kind: "failed", signature: "s", error: "custom program error" })).toEqual({ ok: false, error: "custom program error", landed: "no" });
+    expect(placeResult({ kind: "failed", signature: "s", error: "blockhash expired before the transaction landed" })).toEqual({ ok: false, error: "blockhash expired before the transaction landed" });
+    expect(placeResult({ kind: "failed", signature: "s", error: "timeout", mayLand: true })).toEqual({ ok: false, error: "timeout" });
+    expect(placeResult({ kind: "confirmed", signature: "s", slot: 9 })).toEqual({ ok: true, signature: "s", slot: 9 });
+    expect(placeResult({ kind: "dryRun", logs: [], unitsConsumed: 1 })).toEqual({ ok: false, error: "dry run", landed: "no" });
   });
 });

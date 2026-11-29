@@ -50,6 +50,19 @@ function loadSigner(config: Config, env: Env): Keypair {
 export const NOT_HOLDING_LOCK = "not sending: this process does not hold the lock on the vault";
 
 /**
+ * A place transaction's outcome as the engine takes it. `landed: "no"` only when it certainly did not land
+ * (a failed simulation, never sent; or an error the chain itself reported), never for a send refused for
+ * want of the lock: the engine's order-by-order retry would only send more of what is refused.
+ */
+export function placeResult(out: TxOutcome): { ok: true; signature: string; slot: number } | { ok: false; error: string; landed?: "no" } {
+  if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
+  if (out.kind !== "failed") return { ok: false, error: "dry run", landed: "no" };
+  if (out.error === NOT_HOLDING_LOCK) return { ok: false, error: out.error };
+  const certain = !out.signature || (!out.mayLand && !/blockhash expired/.test(out.error));
+  return { ok: false, error: out.error, ...(certain ? { landed: "no" as const } : {}) };
+}
+
+/**
  * Builds everything without a network call; `usage` is where the meter writes finished minutes. `maySend`:
  * false while this process does not hold the vault's lock; `send` then sends nothing (see `Ctx.send`).
  */

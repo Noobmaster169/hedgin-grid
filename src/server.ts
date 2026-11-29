@@ -10,7 +10,8 @@ export interface ServerDeps {
   /** Clears one dismissible alert; false when there is none with that id. */
   dismissAlert(id: string): boolean | Promise<boolean>;
   start(cfg: GridConfig): Promise<{ ok: true } | { error: string }>;
-  stop(opts: { close: boolean }): Promise<unknown>;
+  /** Stops grid `id` (none given: the grid the state shows); `status` is the HTTP status to answer with. */
+  stop(opts: { close: boolean; id?: number }): Promise<{ status: number; body: unknown }>;
   /** Active markets with the fields the terminal needs. */
   markets(): unknown[];
   /** Flattens the whole position on a market; `status` is the HTTP status to answer with. */
@@ -141,7 +142,11 @@ export function createServer(deps: ServerDeps): Server {
           return send(res, 400, { error: (e as Error).message });
         }
         const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-        if (path === "/api/stop") return send(res, 200, await deps.stop({ close: b.close === true }));
+        if (path === "/api/stop") {
+          if (b.id !== undefined && !(Number.isInteger(b.id) && (b.id as number) > 0)) return send(res, 400, { error: "id must be a grid id (a positive whole number)" });
+          const r = await deps.stop({ close: b.close === true, ...(b.id !== undefined ? { id: b.id as number } : {}) });
+          return send(res, r.status, r.body);
+        }
         if (path === "/api/alerts/dismiss") {
           if (typeof b.id !== "string" || !b.id || b.id.length > 64) return send(res, 400, { error: "id is required" });
           return (await deps.dismissAlert(b.id)) ? send(res, 200, { ok: true }) : send(res, 404, { error: "no such alert" });

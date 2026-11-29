@@ -110,7 +110,7 @@ const inner = createServer({
     return ok;
   },
   start: (c) => engine.start(c),
-  stop: (o) => engine.stop(o),
+  stop: async (o) => ({ status: 200, body: await engine.stop(o) }),
   markets: () => [{ symbol: "SOL", tickSize: sol.tickSize, baseLotsDecimals: sol.baseLotsDecimals, makerFee: sol.makerFee, takerFee: sol.takerFee, maxLeverage: (market as { maxLeverage: number }).maxLeverage, name: sol.metadata?.name, logoUri: sol.metadata?.logoUri, maintenanceFraction: 0.02 }],
   closePosition: async (s) => {
     const r = await engine.closePosition(s);

@@ -5,8 +5,11 @@ import type { MarketTrade, StreamStatus } from "./stream.js";
  * arrives (usually well under a second after the trade); `t` = when the stream delivered it.
  */
 export interface LiveTrade { signature: string; t: number; blockTime: number | null; takerSide: "buy" | "sell"; lots: number; priceTicks: number; ours: boolean }
-/** What the page gets besides the engine's state. `stream`: "off" while no grid runs. */
-export interface LiveState { stream: StreamStatus | "off"; streamSince: number; trades: LiveTrade[]; tradesSymbol: string; rpcProjected30dUsd: number | null }
+/**
+ * What the page gets besides the grids' state. `stream`: "off" while no grid runs. `trades`: those of
+ * `tradesSymbol` (the market asked for); `tradesBySymbol`: every market's, newest first.
+ */
+export interface LiveState { stream: StreamStatus | "off"; streamSince: number; trades: LiveTrade[]; tradesSymbol: string; tradesBySymbol: Record<string, LiveTrade[]>; rpcProjected30dUsd: number | null }
 
 const PUSH_AFTER_MS = 150;
 /** Block times kept for slots whose trades may still arrive (about 4 minutes of slots). */
@@ -14,14 +17,16 @@ const KEEP_SLOTS = 600;
 
 /**
  * Fans the bot's state out to every open page. A burst of changes (a fill places a counter order, logs and
- * saves) becomes one push of the full state. Also keeps the stream's latest trades for the running market.
+ * saves) becomes one push of the full state. Also keeps the stream's latest trades of each market.
  */
 export class LiveHub {
   private subs = new Set<(state: unknown) => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private blockTimes = new Map<number, number>();
   private slotOf = new Map<string, number>();
-  private state: LiveState = { stream: "off", streamSince: 0, trades: [], tradesSymbol: "", rpcProjected30dUsd: null };
+  private state: Omit<LiveState, "trades" | "tradesSymbol" | "tradesBySymbol"> = { stream: "off", streamSince: 0, rpcProjected30dUsd: null };
+  /** Each market's latest trades, newest first (capped per market). */
+  private trades: Record<string, LiveTrade[]> = {};
 
   constructor(private readonly opts: { snapshot(): unknown; now(): number; keepTrades?: number }) {}
 
@@ -40,17 +45,17 @@ export class LiveHub {
     }, PUSH_AFTER_MS);
   }
 
-  live(): LiveState {
-    return this.state;
+  /** The live state, with `symbol`'s trades as `trades` (none when it is ""). */
+  live(symbol = ""): LiveState {
+    return { ...this.state, trades: this.trades[symbol] ?? [], tradesSymbol: symbol, tradesBySymbol: { ...this.trades } };
   }
 
   addTrades(symbol: string, trades: MarketTrade[]) {
     const t = this.opts.now();
     for (const x of trades) this.slotOf.set(x.signature, x.slot);
     const fresh = trades.map((x) => ({ signature: x.signature, t, blockTime: this.blockTimes.get(x.slot) ?? null, takerSide: x.takerSide, lots: x.lots, priceTicks: x.priceTicks, ours: x.ours })).reverse();
-    const kept = this.state.tradesSymbol === symbol ? this.state.trades : [];
-    this.state = { ...this.state, tradesSymbol: symbol, trades: [...fresh, ...kept].slice(0, this.opts.keepTrades ?? 100) };
-    const live = new Set(this.state.trades.map((x) => x.signature));
+    this.trades = { ...this.trades, [symbol]: [...fresh, ...(this.trades[symbol] ?? [])].slice(0, this.opts.keepTrades ?? 100) };
+    const live = new Set(Object.values(this.trades).flatMap((list) => list.map((x) => x.signature)));
     for (const sig of this.slotOf.keys()) if (!live.has(sig)) this.slotOf.delete(sig);
     this.changed();
   }
@@ -59,9 +64,14 @@ export class LiveHub {
   setBlockTime(slot: number, ms: number) {
     this.blockTimes.set(slot, ms);
     if (this.blockTimes.size > KEEP_SLOTS) this.blockTimes.delete(this.blockTimes.keys().next().value!);
-    if (!this.state.trades.some((x) => x.blockTime === null && this.slotOf.get(x.signature) === slot)) return;
-    this.state = { ...this.state, trades: this.state.trades.map((x) => (x.blockTime === null && this.slotOf.get(x.signature) === slot ? { ...x, blockTime: ms } : x)) };
-    this.changed();
+    const waiting = (x: LiveTrade) => x.blockTime === null && this.slotOf.get(x.signature) === slot;
+    let stamped = false;
+    for (const [symbol, list] of Object.entries(this.trades)) {
+      if (!list.some(waiting)) continue;
+      this.trades = { ...this.trades, [symbol]: list.map((x) => (waiting(x) ? { ...x, blockTime: ms } : x)) };
+      stamped = true;
+    }
+    if (stamped) this.changed();
   }
 
   setStream(stream: LiveState["stream"]) {
@@ -73,23 +83,5 @@ export class LiveHub {
   setRpcProjected(usd: number) {
     this.state = { ...this.state, rpcProjected30dUsd: usd };
     this.changed();
-  }
-}
-
-/** Runs `check` once, `delayMs` after the first of any number of requests. */
-export class CheckScheduler {
-  private timer: ReturnType<typeof setTimeout> | null = null;
-
-  constructor(
-    private readonly delayMs: number,
-    private readonly check: () => void,
-  ) {}
-
-  request() {
-    if (this.timer) return;
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      this.check();
-    }, this.delayMs);
   }
 }

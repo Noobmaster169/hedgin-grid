@@ -81,14 +81,6 @@ export async function readAccount(conn: Connection, trader: PublicKey, ex: Phoen
   return { slot, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6, positions };
 }
 
-/** The settled position (signed base lots) in one market, collateral in USD, and the slot it was read at. */
-export async function readPosition(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, assetId: number, minContextSlot = 0): Promise<{ positionLots: number; collateralUsd: number; slot: number }> {
-  const { info, slot } = await readSettledTrader(conn, trader, ex, payer, minContextSlot);
-  const t = decodeTrader(info.data);
-  const p = t.positions.entries.find((e) => Number(e.key) === assetId);
-  return { positionLots: p ? Number(p.value.baseLotPosition) : 0, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6, slot };
-}
-
 /** The market's mark price in USD from the perp asset map (1.6 MB: read only at Start). */
 export async function readMark(conn: Connection, ex: PhoenixExchange, market: PerpMarket): Promise<number> {
   const info = await conn.getAccountInfo(ex.perpAssetMap, "confirmed");

@@ -10,7 +10,7 @@ const deps: ServerDeps = {
   subscribe: (push) => (pushers.add(push), () => void pushers.delete(push)),
   dismissAlert: (id) => (calls.dismissed.push(id), id === "e1"),
   start: async (cfg) => (calls.start.push(cfg), { ok: true }),
-  stop: async (opts) => (calls.stop.push(opts), { ok: true, closed: opts.close ? { nothing: "nothing to close" } : undefined }),
+  stop: async (opts) => (calls.stop.push(opts), opts.id === 404 ? { status: 404, body: { error: "no live grid 404" } } : { status: 200, body: { ok: true, closed: opts.close ? { nothing: "nothing to close" } : undefined } }),
   markets: () => [{ symbol: "SOL", tickSize: 1, baseLotsDecimals: 2, makerFee: 0, takerFee: 0.0005, maxLeverage: 10 }],
   closePosition: async (sym) => (calls.close.push(sym), sym === "BTC" ? { status: 409, body: { error: "stop the grid first" } } : { status: 200, body: { lots: 3, side: "sell", signature: "x" } }),
   rpcUsage: (range) => (calls.range.push(range), { range }),
@@ -127,6 +127,17 @@ describe("server", () => {
     expect(await r.json()).toEqual({ ok: true, closed: { nothing: "nothing to close" } });
     await post("/api/stop", {});
     expect(calls.stop.at(-1)).toEqual({ close: false });
+  });
+
+  it("POST /api/stop takes an optional grid id and passes the status through", async () => {
+    await post("/api/stop", { id: 3 });
+    expect(calls.stop.at(-1)).toEqual({ close: false, id: 3 });
+    const missing = await post("/api/stop", { id: 404 });
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: "no live grid 404" });
+    const n = calls.stop.length;
+    for (const id of ["3", 1.5, -1, 0]) expect((await post("/api/stop", { id })).status).toBe(400);
+    expect(calls.stop).toHaveLength(n);
   });
 
   it("POST /api/close-position validates the symbol and passes the status through", async () => {
