@@ -14,13 +14,17 @@ describe("migrationsDir", () => {
 describe.skipIf(!URL)("Postgres store", () => {
   const schema = `t_${Math.random().toString(36).slice(2, 10)}`;
   const inSchema = `${URL}?options=${encodeURIComponent(`-c search_path=${schema}`)}`;
+  /** Advisory locks are database-wide: a key of this run's own, so parallel runs never meet. */
+  const lockKey = Number.parseInt(schema.slice(2), 36);
   let admin: Db;
   let db: Db;
+  let firstRun: string[];
 
   beforeAll(async () => {
     admin = openDb(URL!);
     await admin.pool.query(`create schema ${schema}`);
     db = openDb(inSchema);
+    firstRun = await migrate(db);
   });
 
   afterAll(async () => {
@@ -44,11 +48,14 @@ describe.skipIf(!URL)("Postgres store", () => {
   const fill = (gridId: number, seq: string) =>
     db.pool.query("insert into fill (grid_id, seq, side, price_ticks, lots, via, quote_usd, fee_usd, at) values ($1, $2, 'buy', 100.5, 3, 'stream', -3.015, 0.0003, now())", [gridId, seq]);
 
-  it("migrate creates every table of the data model, and running it again applies nothing", async () => {
-    expect(await migrate(db)).toEqual(["001_init.sql"]);
-    expect(await migrate(db)).toEqual([]);
+  it("migrate creates every table of the data model", async () => {
+    expect(firstRun).toEqual(["001_init.sql"]);
     const { rows } = await db.pool.query("select table_name from information_schema.tables where table_schema = current_schema() order by 1");
     expect(rows.map((r) => r.table_name)).toEqual(["account", "alert", "fill", "funding_payment", "grid", "grid_event", "grid_order", "market", "order_tx", "pnl_snapshot", "rpc_usage", "schema_migrations"]);
+  });
+
+  it("running migrate again applies nothing", async () => {
+    expect(await migrate(db)).toEqual([]);
   });
 
   it("migrate with a schema creates it and migrates inside it", async () => {
@@ -94,16 +101,33 @@ describe.skipIf(!URL)("Postgres store", () => {
   it("a second holder of the account lock gets null; after release it gets the lock", async () => {
     const other = openDb(inSchema);
     try {
-      const held = await lockAccount(db, 42);
+      const held = await lockAccount(db, lockKey);
       expect(held).not.toBeNull();
-      expect(await lockAccount(other, 42)).toBeNull();
+      expect(await lockAccount(other, lockKey)).toBeNull();
       await held!.release();
-      const again = await lockAccount(other, 42);
+      const again = await lockAccount(other, lockKey);
       expect(again).not.toBeNull();
       await again!.release();
+      const after = await Promise.race([held!.lost.then(() => "lost"), new Promise((r) => setTimeout(() => r("quiet"), 50))]);
+      expect(after).toBe("quiet");
     } finally {
       await other.close();
     }
+  });
+
+  it("a lock whose connection is killed reports the loss, and the account can be locked again", async () => {
+    const held = await lockAccount(db, lockKey);
+    expect(held).not.toBeNull();
+    const { rows } = await admin.pool.query(
+      "select pg_terminate_backend(pid) as killed from pg_locks where locktype = 'advisory' and objsubid = 1 and ((classid::bigint << 32) | objid::bigint) = $1",
+      [lockKey],
+    );
+    expect(rows).toEqual([{ killed: true }]);
+    expect(await held!.lost).toBeInstanceOf(Error);
+    await expect(held!.release()).resolves.toBeUndefined();
+    const again = await lockAccount(db, lockKey);
+    expect(again).not.toBeNull();
+    await again!.release();
   });
 
   it("withTx commits what it returns", async () => {
