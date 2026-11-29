@@ -8,3 +8,4 @@ config.json
 *.keypair.json
 .superpowers/
 web/dist/
+.worktrees/
