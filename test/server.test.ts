@@ -4,14 +4,18 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type ServerDeps, createServer, parseGridConfig } from "../src/server.js";
 
 const calls: { start: unknown[]; stop: unknown[]; range: unknown[]; close: string[]; dismissed: string[]; grids: unknown[]; fills: unknown[]; events: unknown[] } = { start: [], stop: [], range: [], close: [], dismissed: [], grids: [], fills: [], events: [] };
-const pushers = new Set<(v: unknown) => void>();
+const pushers = new Set<(json: string) => void>();
+let stateFails = false;
 /** Grid 7 exists (live); 8 is stopped; 13 throws; every other id is unknown. */
 const known = (id: number) => id === 7 || id === 8 || id === 13;
 const boom = (id: number) => {
   if (id === 13) throw new Error("grid 13 is broken");
 };
 const deps: ServerDeps = {
-  state: async () => ({ grid: null }),
+  state: async () => {
+    if (stateFails) throw new Error("no state");
+    return { grid: null };
+  },
   subscribe: (push) => (pushers.add(push), () => void pushers.delete(push)),
   grids: async (q) => (calls.grids.push(q), q.live ? [{ id: 7 }] : [{ id: 8 }, { id: 7 }]),
   grid: async (id) => (boom(id), known(id) ? { id, grid: { status: id === 7 ? "running" : "stopped" } } : null),
@@ -223,11 +227,28 @@ describe("server", () => {
       });
     await until('data: {"grid":null}\n\n');
     expect(pushers.size).toBe(1);
-    for (const p of pushers) p({ grid: { e: 3 } });
+    for (const p of pushers) p('{"grid":{"e":3}}');
     await until('data: {"grid":{"e":3}}\n\n');
     res.destroy();
     await new Promise((r) => setTimeout(r, 30));
     expect(pushers.size).toBe(0);
+  });
+
+  it("GET /api/events ends cleanly when the first state cannot be built, and the server goes on", async () => {
+    stateFails = true;
+    const ended = await new Promise<string>((resolve, reject) => {
+      const r = request(`${base}/api/events`, (res) => {
+        let text = "";
+        res.on("data", (c: Buffer) => (text += c.toString()));
+        res.on("end", () => resolve(text));
+      });
+      r.on("error", reject);
+      r.end();
+    });
+    stateFails = false;
+    expect(ended).toBe("");
+    expect(pushers.size).toBe(0);
+    expect((await fetch(`${base}/api/state`)).status).toBe(200);
   });
 
   it("serves the pages and 404s the rest", async () => {

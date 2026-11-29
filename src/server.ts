@@ -1,12 +1,13 @@
 import { type IncomingMessage, type Server, type ServerResponse, createServer as httpServer } from "node:http";
 import type { GridConfig } from "./grid.js";
+import { jsonSafe } from "./live.js";
 import type { Range } from "./meter.js";
 
 /** What the server calls; `src/api.ts` builds most of it from the manager, the store and the account. */
 export interface ServerDeps {
   state(): Promise<unknown>;
-  /** Calls `push` with the full state on every change until the returned function is called. */
-  subscribe(push: (state: unknown) => void): () => void;
+  /** Calls `push` with the full state as JSON (serialised once for every subscriber) on every change until the returned function is called. */
+  subscribe(push: (json: string) => void): () => void;
   /** `live`: the live and halted grids; else every grid, newest first, a page before grid id `before`. */
   grids(q: { live?: boolean; before?: number }): Promise<unknown[]>;
   /** The grid, or null when there is none with that id (404). */
@@ -88,7 +89,6 @@ function refuse(req: IncomingMessage): { status: number; error: string } | null 
   return null;
 }
 
-const jsonSafe = (v: unknown) => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
 
 function send(res: ServerResponse, status: number, value: unknown) {
   res.writeHead(status, { ...SECURITY, "content-type": "application/json; charset=utf-8" });
@@ -120,8 +120,14 @@ function readBody(req: IncomingMessage): Promise<unknown> {
 /** Server-sent events: the state at once, then the full state again on every change (local, so no diffs). */
 async function eventStream(req: IncomingMessage, res: ServerResponse, deps: ServerDeps) {
   res.writeHead(200, { ...SECURITY, "content-type": "text/event-stream; charset=utf-8", connection: "keep-alive", "x-accel-buffering": "no" });
-  const write = (v: unknown) => res.write(`data: ${jsonSafe(v)}\n\n`);
-  write(await deps.state());
+  const write = (json: string) => res.write(`data: ${json}\n\n`);
+  try {
+    write(jsonSafe(await deps.state()));
+  } catch {
+    // the headers are sent: the stream ends, and the page reconnects
+    res.end();
+    return;
+  }
   const unsubscribe = deps.subscribe(write);
   const keepalive = setInterval(() => res.write(": keepalive\n\n"), KEEPALIVE_MS);
   req.on("close", () => {
@@ -160,7 +166,7 @@ export function createServer(deps: ServerDeps): Server {
     };
     try {
       if (req.method === "GET" && path === "/api/state") return send(res, 200, await deps.state());
-      if (req.method === "GET" && path === "/api/events") return eventStream(req, res, deps);
+      if (req.method === "GET" && path === "/api/events") return await eventStream(req, res, deps);
       if (req.method === "GET" && path === "/api/markets") return send(res, 200, deps.markets());
       if (req.method === "GET" && path === "/api/rpc-usage") {
         const r = url.searchParams.get("range") as Range;

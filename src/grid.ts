@@ -219,7 +219,7 @@ export function withFill(s: GridState, side: Side, priceTicks: number, lots: num
  * The grid's P&L at `priceTicks` (the mark, or the last trade). Floating = what is left of the fills' quote
  * and the inventory's value once the matched spread is taken out, so the parts always add up to the total.
  */
-export function gridPnl(s: GridState, priceTicks: number | null): GridPnl {
+export function gridPnl(s: PnlFields, priceTicks: number | null): GridPnl {
   const positionLots = s.closed ? 0 : expectedPosition(s) - (s.basePositionLots ?? 0);
   const [cash, fees, funding] = [s.cashUsd ?? 0, s.feesUsd ?? 0, s.fundingUsd ?? 0];
   // a flat grid needs no price; an inventory with no price yet floats at 0 until the first trade or book check
@@ -271,9 +271,14 @@ export function partialsFound(before: GridState, after: GridState, t: number): {
   return { records, cashUsd: acc.cashUsd, feesUsd: acc.feesUsd };
 }
 
+/** What a grid's position needs; with no `resting` (a list row) there are no partial fills: a stopped grid has none. */
+export type PositionFields = Pick<GridState, "sizeLots" | "e0" | "e" | "basePositionLots"> & { resting?: GridState["resting"] };
+/** What a grid's P&L needs (a full state, or a list row's summary). */
+export type PnlFields = PositionFields & Pick<GridState, "market" | "spreadUsd" | "cashUsd" | "feesUsd" | "fundingUsd" | "closed">;
+
 /** The position a pure grid holds: its base, one order per level the empty level moved, and partial fills. */
-export function expectedPosition(s: GridState): number {
-  const partial = Object.values(s.resting).reduce((sum, r) => sum + (r.side === "buy" ? 1 : -1) * (s.sizeLots - r.remainingLots), 0);
+export function expectedPosition(s: PositionFields): number {
+  const partial = Object.values(s.resting ?? {}).reduce((sum, r) => sum + (r.side === "buy" ? 1 : -1) * (s.sizeLots - r.remainingLots), 0);
   return (s.basePositionLots ?? 0) + s.sizeLots * (s.e0 - s.e) + partial;
 }
 

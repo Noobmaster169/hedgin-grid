@@ -114,6 +114,11 @@ export class Engine {
   constructor(private readonly deps: EngineDeps) {}
 
   /** `markTicks`: the price the P&L is marked at (the last trade, else the last book mid); null before either. */
+  /** The grid as it stands, with nothing computed (never throws). */
+  current(): GridState | null {
+    return this.grid;
+  }
+
   state() {
     const markTicks = this.lastTicks ?? this.view.midTicks;
     return { grid: this.grid, fills: [...this.lines], view: { ...this.view }, pnl: this.grid ? gridPnl(this.grid, markTicks) : null, sync: this.marks(), markTicks };

@@ -8,6 +8,11 @@ import type { PerpMarket } from "../phoenix/types.js";
  */
 export interface SyncMarks { checkedSlot: number; txSlot: number; fillSlot: number; lastLookAt: number }
 export interface StoredGrid { id: number; accountId: number; state: GridState; sync: SyncMarks; stoppedAt: number | null }
+/** The fields of a grid a list row shows: no fills, resting orders, levels or applied seqs. */
+export const SUMMARY_FIELDS = ["config", "market", "status", "haltKind", "haltReason", "stoppedBy", "closed", "startedAt", "e", "e0", "sizeLots", "roundTrips", "spreadUsd", "cashUsd", "feesUsd", "fundingUsd", "basePositionLots"] as const;
+export type GridSummaryState = Pick<GridState, (typeof SUMMARY_FIELDS)[number]>;
+export interface GridSummary { id: number; accountId: number; state: GridSummaryState; stoppedAt: number | null }
+export const summaryOf = (s: GridState): GridSummaryState => Object.fromEntries(SUMMARY_FIELDS.map((k) => [k, s[k]])) as GridSummaryState;
 export interface EventRow { id: number; gridId: number; kind: string; message: string; at: number }
 export interface OrderTxRow { id: number; gridId: number; kind: "place" | "cancel" | "close"; signature: string; status: "sent" | "confirmed" | "failed" | "unknown"; levels: number[]; fast: boolean; computeUnits: number | null; microLamports: number | null; slot: number | null; error: string | null; sentAt: number; settledAt: number | null }
 export interface AlertRow { id: number; accountId: number; gridId: number | null; kind: string; message: string; at: number }
@@ -27,6 +32,8 @@ export interface Store {
   getGrid(id: number): Promise<StoredGrid | null>;
   /** Newest first; `before` is a grid id. `live`: true for starting and running grids, false for the others. */
   listGrids(accountId: number, opts: { live?: boolean; limit: number; before?: number }): Promise<StoredGrid[]>;
+  /** `listGrids` with each grid's summary only: no fills, resting orders or seqs are read. */
+  listGridSummaries(accountId: number, opts: { live?: boolean; limit: number; before?: number }): Promise<GridSummary[]>;
   /** Newest first; `before` is a fill row id (see `fillsPage` for where to get one). */
   fills(gridId: number, opts: Page): Promise<FillRecord[]>;
   /** `fills`, with `next`: the `before` for the following page, or null when there is none. */

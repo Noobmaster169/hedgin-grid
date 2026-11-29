@@ -35,14 +35,14 @@ export interface LiveTrade { signature: string; t: number; blockTime?: number | 
 /** The bot's live feed: the fill stream's status ("off" while no grid runs) and each market's latest trades, by symbol. */
 export interface LiveState { stream: "off" | "connecting" | "live" | "offline"; streamSince: number; trades: Record<string, LiveTrade[]>; rpcProjected30dUsd: number | null }
 /** Shown in red under the header. Conditions (halt, stream down) clear by themselves; events need a dismiss. `gridId`: the grid it is about, null for the account's. */
-export interface Alert { id: string; kind: "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid"; message: string; at: number | null; dismissible: boolean; gridId: number | null }
+export interface Alert { id: string; kind: "halt" | "resume-failed" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid"; message: string; at: number | null; dismissible: boolean; gridId: number | null }
 /** The bot's view of a grid's market: the last book mid, its position and the account's collateral, and when it was read. */
 export interface GridView { midTicks: number | null; positionLots: number | null; collateralUsd: number | null; at: number | null }
 /** A grid's margin, from the bot's src/margin.ts (`initialMarginUsd`/`requiredMarginUsd` are NaN, sent as null, when max leverage is unknown). */
 export interface GridMargin { longLots: number; shortLots: number; initialMarginUsd: number; requiredMarginUsd: number; requiredSide: "long" | "short"; requiredPriceUsd: number; budgetLeftUsd: number; liqDown: number | null; liqUp: number | null; leverage: number }
 /** A line of a grid's log, oldest first. */
 export interface LogLine { t: number; kind?: string; msg: string }
-/** A live or halted grid in the state push. */
+/** A live or halted grid in the state push: `grid.fills` holds its newest 100 fills (the rest: `api.fills`). */
 export interface LiveGrid { id: number; grid: GridStateJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView; log: LogLine[] }
 export interface BotState {
   /** `collateralUsd`/`at`: the last account read (null before the first); `freeUsd` = collateral − allocated. */
@@ -56,10 +56,12 @@ export interface BotState {
   /** Set only by scripts/dev-server.ts: a fake exchange, nothing reaches Phoenix. */
   simulated?: boolean;
 }
-/** A row of `GET /api/grids`: `pnl`, `margin` and `view` only while it is live (a stopped grid has its `pnl`). */
-export interface GridRow { id: number; grid: GridStateJson; stoppedAt: number | null; pnl?: GridPnl | null; margin?: GridMargin | null; view?: GridView }
-/** `GET /api/grids/:id`: the live grid (with its log) or the stored one. */
-export type GridDetail = GridRow & { log?: LogLine[] };
+/** A list row's grid: no fills, resting orders or levels. */
+export type GridSummaryJson = Pick<GridStateJson, "config" | "market" | "status" | "haltKind" | "haltReason" | "stoppedBy" | "startedAt" | "e" | "e0" | "sizeLots" | "roundTrips" | "spreadUsd" | "basePositionLots"> & { closed: boolean; cashUsd: number; feesUsd: number; fundingUsd: number };
+/** A row of `GET /api/grids`: `margin` and `view` only while it is live. */
+export interface GridRow { id: number; grid: GridSummaryJson; stoppedAt: number | null; pnl: GridPnl | null; margin?: GridMargin | null; view?: GridView }
+/** `GET /api/grids/:id`: the live grid (with its margin, view and log) or the stored one; every fill kept in it (up to 500). */
+export interface GridDetail { id: number; grid: GridStateJson; stoppedAt: number | null; pnl: GridPnl | null; margin?: GridMargin | null; view?: GridView; log?: LogLine[] }
 export interface EventRow { id: number; gridId: number; kind: string; message: string; at: number }
 export interface PnlSnapshot { at: number; markTicks: number; pnl: GridPnl }
 /**

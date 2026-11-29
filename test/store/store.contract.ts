@@ -1,7 +1,7 @@
 import { beforeEach, expect, it } from "vitest";
 import { applyFill, buildGrid, type FillRecord, type GridConfig, type GridState, type MarketParams, withFill } from "../../src/grid.js";
 import type { PerpMarket } from "../../src/phoenix/types.js";
-import { LiveGridExists, type Store, type SyncMarks } from "../../src/store/store.js";
+import { LiveGridExists, SUMMARY_FIELDS, type Store, type SyncMarks, summaryOf } from "../../src/store/store.js";
 
 /** $0.01 a tick, 100 lots a SOL: levels at $90, $91, … $110 are ticks 9000 … 11000, 50 lots an order. */
 export const MARKET: MarketParams = { tickSize: 100, baseLotsDecimals: 2, makerFee: 0.0001, takerFee: 0.0005, maxLeverage: 10, maintenanceFraction: 0.05 };
@@ -121,6 +121,16 @@ export function storeContract(make: () => Promise<Store>): void {
     expect((await store.listGrids(account, { live: true, limit: 10 })).map((g) => g.id)).toEqual([second, btc]);
     expect((await store.listGrids(account, { live: false, limit: 10 })).map((g) => g.id)).toEqual([first]);
     expect((await store.listGrids(account, { limit: 1, before: second })).map((g) => g.id)).toEqual([btc]);
+    // the summaries: the same rows, order and paging, each the summary of its full grid
+    expect((await store.listGridSummaries(account, { limit: 10 })).map((g) => g.id)).toEqual([second, btc, first]);
+    expect((await store.listGridSummaries(account, { live: true, limit: 10 })).map((g) => g.id)).toEqual([second, btc]);
+    expect((await store.listGridSummaries(account, { live: false, limit: 10 })).map((g) => g.id)).toEqual([first]);
+    expect((await store.listGridSummaries(account, { limit: 1, before: second })).map((g) => g.id)).toEqual([btc]);
+    for (const s of await store.listGridSummaries(account, { limit: 10 })) {
+      const full = (await store.getGrid(s.id))!;
+      expect(s).toEqual({ id: full.id, accountId: account, stoppedAt: full.stoppedAt, state: summaryOf(full.state) });
+      expect(Object.keys(s.state).sort()).toEqual([...SUMMARY_FIELDS].sort());
+    }
   });
 
   it("the sum of a grid's fill quotes is its cash, and of its fill fees its fees", async () => {

@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { GridConfig, PlaceAction } from "../src/grid.js";
 import type { GridManager } from "../src/manager.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
-import type { OrderTxRow } from "../src/store/store.js";
+import type { OrderTxRow, StoredGrid } from "../src/store/store.js";
+import { allocatedUsd } from "../src/margin.js";
 import { CFG, T } from "./fakeExchange.js";
 import { buildGrid, type GridState } from "../src/grid.js";
 import { BTC, ETH, SOL, flush, setup } from "./fakeChain.js";
@@ -643,17 +644,16 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 
-  it("a Stop of a grid still waiting to resume waits for its resume, then stops it", async () => {
+  it("while a grid waits to resume, Stop and Close position answer that it is still starting; once resumed, Stop stops it", async () => {
     const { chain, sol, second, reads } = await waiting();
     await second.mgr.resumeAll();
-    let done: unknown = null;
-    const stopping = second.mgr.stop(sol.id, {}).then((r) => (done = r));
-    await flush();
-    expect(done).toBe(null);
+    const refusal = { status: 409, error: "the grid is still starting up; try again in a moment" };
+    expect(await second.mgr.stop(sol.id, {})).toEqual(refusal);
+    expect(await second.mgr.closePosition("SOL")).toEqual(refusal);
     expect(chain.markets.SOL!.cancels).toBe(1);
     fireWait(second);
-    await stopping;
-    expect(done).toEqual({ ok: true });
+    await flush();
+    expect(await second.mgr.stop(sol.id, {})).toEqual({ ok: true });
     expect(chain.markets.SOL!.bookReads).toBe(reads.SOL + 2);
     expect(chain.markets.SOL!.cancels).toBe(2);
     await flush();
@@ -695,21 +695,92 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 
-  it("Stop and Close position on a grid whose engine has no state refuse instead of reporting success", async () => {
-    const { chain, store, sol, btc } = await stopped();
+  /** SOL's stored row is one its engine cannot read at startup (BTC's is fine); `getGrid` is the store's later read of it. */
+  async function failedResume(getGrid?: (id: number) => Promise<StoredGrid | null>) {
+    const left = await stopped();
+    const { store, sol } = left;
     const load = store.loadGrids.bind(store);
-    // SOL's stored state is one its engine cannot read: its resume ends with no grid
     store.loadGrids = async (...a) => (await load(...a)).map((r) => (r.id === sol.id ? { ...r, state: { ...r.state, fills: 5 as unknown as GridState["fills"] } } : r));
-    const second = await setup({ chain, store });
+    if (getGrid) store.getGrid = getGrid;
+    const second = await setup({ chain: left.chain, store });
     await second.mgr.resumeAll();
-    const cancels = chain.markets.SOL!.cancels;
-    const refusal = "the grid is still starting up; try again in a moment";
-    expect(await second.mgr.stop(sol.id, { close: true })).toEqual({ status: 409, error: refusal });
-    expect(await second.mgr.closePosition("SOL")).toEqual({ status: 409, error: refusal });
-    expect(chain.markets.SOL!.cancels).toBe(cancels);
-    // the other grid is untouched
-    expect(await second.mgr.stop(btc.id, {})).toEqual({ ok: true });
+    return { ...left, second };
+  }
+
+  it("a grid whose resume failed is listed with its stored state and no P&L, off the stream, holding its market and its budget", async () => {
+    const { sol, btc, second, chain } = await failedResume();
+    const views = second.mgr.live();
+    expect(views.map((g) => [g.id, g.state.status, g.resumeFailed, g.pnl, g.margin])).toEqual([[sol.id, "running", true, null, null], [btc.id, "running", false, expect.anything(), expect.anything()]]);
+    expect(second.stream.current.map((m) => m.symbol)).toEqual(["BTC"]);
+    expect(await second.mgr.start(cfg("SOL"))).toEqual({ error: "a grid is already running on SOL; stop it first" });
+    expect(second.mgr.allocated()).toBeCloseTo(2 * allocatedUsd(views[1]!.state), 6);
+    expect(chain.markets.SOL!.logs.join("\n")).toMatch(/could not be loaded/);
     second.mgr.close();
+  });
+
+  it("Stop on a failed resume reads the row again and resumes it: it then stops", async () => {
+    const { sol, second, chain } = await failedResume();
+    const cancels = chain.markets.SOL!.cancels;
+    expect(await second.mgr.stop(sol.id, {})).toEqual({ ok: true });
+    expect(chain.markets.SOL!.cancels).toBe(cancels + 1);
+    await flush();
+    expect(second.mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    expect((await second.store.getGrid(sol.id))!.state.status).toBe("stopped");
+    second.mgr.close();
+  });
+
+  it("a resume that fails for good: Stop refuses with its own answer; Close position cancels and closes through the engine, stops the row and frees the market", async () => {
+    const { sol, second, chain, store } = await failedResume(async () => {
+      throw new Error("connection terminated");
+    });
+    const cancels = chain.markets.SOL!.cancels;
+    expect(await second.mgr.stop(sol.id, { close: true })).toEqual({ status: 409, error: `grid #${sol.id} could not be loaded (see the log); Close position cancels its orders and closes the position` });
+    expect(chain.markets.SOL!.cancels).toBe(cancels);
+    expect(second.mgr.live().find((g) => g.id === sol.id)?.resumeFailed).toBe(true);
+    // someone else's trade moves SOL's position (a fresh account read sees it)
+    chain.move("SOL", 98);
+    const closed = await second.mgr.closePosition("SOL");
+    expect(closed).toMatchObject({ side: "sell" });
+    expect(chain.markets.SOL!.cancels).toBe(cancels + 1);
+    expect(chain.markets.SOL!.position).toBe(0);
+    store.getGrid = MemoryStore.prototype.getGrid.bind(store);
+    const row = (await store.getGrid(sol.id))!;
+    expect([row.state.status, row.state.stoppedBy, row.stoppedAt]).toEqual(["stopped", "user", expect.any(Number)]);
+    expect(second.mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    expect(await second.mgr.start(cfg("SOL"))).toEqual({ ok: true, id: expect.any(Number) });
+    second.mgr.close();
+  });
+
+  it("Close position on a failed resume with no position cancels its orders and stops the row", async () => {
+    const { sol, second, chain, store } = await failedResume(async () => {
+      throw new Error("connection terminated");
+    });
+    const cancels = chain.markets.SOL!.cancels;
+    expect(await second.mgr.closePosition("SOL")).toEqual({ nothing: "no position to close; the grid's orders were cancelled" });
+    expect(chain.markets.SOL!.cancels).toBe(cancels + 1);
+    store.getGrid = MemoryStore.prototype.getGrid.bind(store);
+    expect((await store.getGrid(sol.id))!.state.status).toBe("stopped");
+    expect(second.mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    second.mgr.close();
+  });
+
+  it("one grid whose P&L cannot be computed is listed with none, its error stored once; the other grids are unaffected", async () => {
+    const { mgr, store, chain } = await setup();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    await mgr.start(cfg("BTC"));
+    const btcBefore = mgr.live()[1];
+    const engine = (mgr as unknown as { grids: { id: number; engine: { grid: unknown } }[] }).grids.find((g) => g.id === sol.id)!.engine;
+    engine.grid = { ...(engine.grid as object), resting: { 1: null } };
+    const views = mgr.live();
+    mgr.live();
+    await flush();
+    expect(views.map((g) => [g.state.config.symbol, g.pnl === null, g.margin === null])).toEqual([["SOL", true, true], ["BTC", false, btcBefore!.margin === null]]);
+    expect(views[1]).toEqual(btcBefore);
+    const errors = (await store.events(sol.id, { limit: 100 })).filter((e) => e.kind === "error");
+    expect(errors).toHaveLength(1);
+    expect(errors[0]!.message).toMatch(/could not compute the grid's P&L or margin/);
+    expect(chain.markets.BTC!.logs.join("\n")).not.toMatch(/could not compute/);
+    mgr.close();
   });
 
   it("seen but not confirmed is left unknown, however old", async () => {

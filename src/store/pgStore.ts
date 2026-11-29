@@ -3,8 +3,8 @@ import type { FillRecord, GridPnl, GridState, MarketParams, Resting } from "../g
 import type { PerpMarket } from "../phoenix/types.js";
 import { type Db, withTx } from "./pg.js";
 import {
-  type AlertRow, type EventRow, type FundingRow, type OrderTxRow, type Page, type Store, type StoredGrid, type SyncMarks, type UsageRow,
-  fillAmounts, fillKey, frozenMarket, KEEP_FILLS, KEEP_SEQS, keptResting, LiveGridExists,
+  type AlertRow, type EventRow, type FundingRow, type GridSummary, type OrderTxRow, type Page, type Store, type StoredGrid, type SyncMarks, type UsageRow,
+  fillAmounts, fillKey, frozenMarket, KEEP_FILLS, KEEP_SEQS, keptResting, LiveGridExists, summaryOf,
 } from "./store.js";
 
 /** A timestamptz column as epoch ms. */
@@ -100,6 +100,17 @@ export class PgStore implements Store {
   async listGrids(accountId: number, opts: { live?: boolean; limit: number; before?: number }): Promise<StoredGrid[]> {
     const live = opts.live === undefined ? "" : `and status ${opts.live ? "" : "not "}in ('starting', 'running')`;
     return this.load(`account_id = $1 and ($2::bigint is null or id < $2) ${live} order by id desc limit $3`, [accountId, opts.before ?? null, opts.limit]);
+  }
+
+  async listGridSummaries(accountId: number, opts: { live?: boolean; limit: number; before?: number }): Promise<GridSummary[]> {
+    const live = opts.live === undefined ? "" : `and status ${opts.live ? "" : "not "}in ('starting', 'running')`;
+    // the grid rows only: no orders, fills or seqs are read
+    const { rows } = await this.db.pool.query(
+      `select *, ${ms("last_look_at")} as last_look_ms, ${ms("started_at")} as started_ms, ${ms("stopped_at")} as stopped_ms from grid
+       where account_id = $1 and ($2::bigint is null or id < $2) ${live} order by id desc limit $3`,
+      [accountId, opts.before ?? null, opts.limit],
+    );
+    return rows.map((g) => ({ id: g.id, accountId: g.account_id, state: summaryOf(gridState(g, {}, [], [])), stoppedAt: g.stopped_ms }));
   }
 
   async fills(gridId: number, opts: Page): Promise<FillRecord[]> {
@@ -274,34 +285,44 @@ export class PgStore implements Store {
     return grids.map((g) => {
       const resting: Record<number, Resting> = {};
       for (const o of orders.rows.filter((o) => o.grid_id === g.id)) resting[o.level] = { side: o.side, priceTicks: o.price_ticks, remainingLots: o.remaining_lots, counter: o.is_counter };
-      const state: GridState = {
-        config: present({ symbol: g.symbol, lower: g.lower_usd, upper: g.upper_usd, levels: g.levels, usdPerOrder: g.usd_per_order, stopBelow: g.stop_below_usd, stopAbove: g.stop_above_usd, marginBudgetUsd: g.margin_budget_usd }),
-        market: frozenMarket(present({ tickSize: g.tick_size, baseLotsDecimals: g.base_lots_decimals, makerFee: g.maker_fee, takerFee: g.taker_fee, maxLeverage: g.max_leverage, maintenanceFraction: g.maintenance_fraction }) as MarketParams),
-        levelTicks: g.level_ticks,
-        sizeLots: g.size_lots,
-        e0: g.e0,
-        e: g.e,
+      const state = gridState(
+        g,
         resting,
-        appliedSeqs: seqs.rows.filter((r) => r.grid_id === g.id).map((r) => r.seq),
-        roundTrips: g.round_trips,
-        spreadUsd: g.spread_usd,
-        status: g.status,
-        haltReason: g.halt_reason,
-        traderId: g.trader_id,
-        startedAt: g.started_ms,
-        basePositionLots: g.base_position_lots,
-        haltKind: g.halt_kind,
-        fills: fills.rows.filter((r) => r.grid_id === g.id).map(fillRecord),
-        cashUsd: g.cash_usd,
-        feesUsd: g.fees_usd,
-        fundingUsd: g.funding_usd,
-        stoppedBy: g.stopped_by,
-        closed: g.closed,
-      };
+        seqs.rows.filter((r) => r.grid_id === g.id).map((r) => r.seq),
+        fills.rows.filter((r) => r.grid_id === g.id).map(fillRecord),
+      );
       const sync: SyncMarks = { checkedSlot: g.checked_slot ?? 0, txSlot: g.tx_slot ?? 0, fillSlot: g.fill_slot, lastLookAt: g.last_look_ms ?? 0 };
       return { id: g.id, accountId: g.account_id, state, sync, stoppedAt: g.stopped_ms };
     });
   }
+}
+
+/** A grid row as its state, with its resting orders, applied seqs and fills as given. */
+function gridState(g: Record<string, any>, resting: Record<number, Resting>, appliedSeqs: string[], fills: FillRecord[]): GridState {
+  return {
+    config: present({ symbol: g.symbol, lower: g.lower_usd, upper: g.upper_usd, levels: g.levels, usdPerOrder: g.usd_per_order, stopBelow: g.stop_below_usd, stopAbove: g.stop_above_usd, marginBudgetUsd: g.margin_budget_usd }),
+    market: frozenMarket(present({ tickSize: g.tick_size, baseLotsDecimals: g.base_lots_decimals, makerFee: g.maker_fee, takerFee: g.taker_fee, maxLeverage: g.max_leverage, maintenanceFraction: g.maintenance_fraction }) as MarketParams),
+    levelTicks: g.level_ticks,
+    sizeLots: g.size_lots,
+    e0: g.e0,
+    e: g.e,
+    resting,
+    appliedSeqs,
+    roundTrips: g.round_trips,
+    spreadUsd: g.spread_usd,
+    status: g.status,
+    haltReason: g.halt_reason,
+    traderId: g.trader_id,
+    startedAt: g.started_ms,
+    basePositionLots: g.base_position_lots,
+    haltKind: g.halt_kind,
+    fills,
+    cashUsd: g.cash_usd,
+    feesUsd: g.fees_usd,
+    fundingUsd: g.funding_usd,
+    stoppedBy: g.stopped_by,
+    closed: g.closed,
+  };
 }
 
 interface Column { name: string; value: unknown; sql: (param: string) => string }

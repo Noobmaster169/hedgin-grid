@@ -13,7 +13,11 @@ import type { WriteQueue } from "./store/writeQueue.js";
 import type { FillStream, MarketTrade, StreamFill, StreamStatus } from "./stream.js";
 
 /** A live or halted grid as the API shows it. `log`: its engine's log lines, oldest first. */
-export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[] }
+/**
+ * `resumeFailed`: its resume finished with no state (an unreadable row, a store that did not answer): listed
+ * with its stored state, unmanaged, until its Stop resumes it or Close position closes it.
+ */
+export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[]; resumeFailed: boolean }
 /** What `main` builds for one market: everything of `EngineDeps` that reaches the chain. The manager adds the rest. */
 export type ChainDeps = Omit<EngineDeps, "save" | "load" | "readPosition" | "allocated" | "requestCheck" | "log" | "alert" | "missedFills" | "changed">;
 
@@ -37,6 +41,17 @@ interface Grid {
    * Meanwhile it holds its market and is listed as stored, with no feed and off the stream.
    */
   waiting: Promise<void> | null;
+  /** Its resume (or a retry of it) is in flight. */
+  resuming: boolean;
+  /**
+   * Its resume finished and its engine holds no state: listed with its stored state, no feed, its market
+   * held. Stop retries the resume; Close position closes the market through the engine and stops the row.
+   */
+  failed: boolean;
+  /** Its chain deps (Close position on a failed resume cancels through them). */
+  chain: ChainDeps | null;
+  /** The last error computing its view for the API (logged once until it changes). */
+  viewError: string | null;
 }
 
 const OCCUPYING: readonly (GridState["status"] | undefined)[] = ["starting", "running", "halted"];
@@ -44,6 +59,7 @@ const FOLLOWED: readonly (GridState["status"] | undefined)[] = ["starting", "run
 /** How long a grid with a transaction still unknown at startup waits before its first check. */
 const UNKNOWN_TX_WAIT_MS = 2_000;
 const STILL_STARTING = "the grid is still starting up; try again in a moment";
+const EMPTY_VIEW: EngineView = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
 const realTimer: SetTimer = (fn, ms) => {
   const t = setTimeout(fn, ms);
   return () => clearTimeout(t);
@@ -102,7 +118,7 @@ export class GridManager {
 
   /** The grid's state: its engine's, or the stored one while its resume waits. */
   private stateOf(g: Grid): GridState | null {
-    return g.engine.state().grid ?? (g.waiting ? (g.stored?.state ?? null) : null);
+    return g.engine.current() ?? (g.waiting || g.failed ? (g.stored?.state ?? null) : null);
   }
 
   private status(g: Grid) {
@@ -111,7 +127,7 @@ export class GridManager {
 
   private create(symbol: string, stored: StoredGrid | null): Grid {
     const m = this.o.markets().find((x) => x.symbol === symbol);
-    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null };
+    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, failed: false, chain: null, viewError: null };
     g.engine = new Engine(this.deps(g));
     return g;
   }
@@ -121,8 +137,10 @@ export class GridManager {
     const mine = (s: string) => {
       if (s !== g.symbol) throw new Error(`the ${g.symbol} grid asked about ${s}`);
     };
+    const chain = this.o.engineDeps(g.symbol, () => g.id, () => this.marketOf(g));
+    g.chain = chain;
     return {
-      ...this.o.engineDeps(g.symbol, () => g.id, () => this.marketOf(g)),
+      ...chain,
       save: async (s, sync) => {
         if (g.id !== null) return store.saveGrid(g.id, s, sync);
         try {
@@ -194,7 +212,7 @@ export class GridManager {
   private sync() {
     if (this.resuming || this.closed) return;
     try {
-      const want = this.grids.filter((g) => g.id !== null && !g.waiting && FOLLOWED.includes(this.status(g)));
+      const want = this.grids.filter((g) => g.id !== null && !g.waiting && !g.failed && FOLLOWED.includes(this.status(g)));
       for (const g of this.grids) {
         if (g.feed && !want.includes(g)) {
           g.feed.close();
@@ -264,10 +282,12 @@ export class GridManager {
     const late = gs.filter((g) => found.get(g.id!)?.unknown);
     // marked waiting before the others' resume is awaited: never listed with no state and not waiting
     const waits = late.map((g) => this.resumeLate(g));
+    const now = gs.filter((g) => !late.includes(g));
+    for (const g of now) g.resuming = true;
     this.resuming = true;
     try {
       // each resume never rejects; their checks share the account read
-      await Promise.all(gs.filter((g) => !late.includes(g)).map((g) => g.engine.resume()));
+      await Promise.all(now.map((g) => g.engine.resume().finally(() => this.resumed(g))));
     } finally {
       this.resuming = false;
       this.sync();
@@ -289,11 +309,74 @@ export class GridManager {
       .then(() => (this.closed ? undefined : g.engine.resume()))
       .catch((e) => this.event(g, "error", `resume failed: ${msg(e)}`))
       .finally(() => {
+        if (!this.closed) this.resumed(g);
         g.waiting = null;
         this.sync();
         this.o.hub.changed();
       });
     return begin;
+  }
+
+  /** A resume (or its retry) finished: with no state in its engine, the grid is a failed resume. */
+  private resumed(g: Grid) {
+    g.resuming = false;
+    const failed = g.engine.current() === null;
+    if (failed && !g.failed) this.event(g, "error", `grid #${g.id} could not be loaded; its orders are not managed until its Stop loads it or Close position closes it`);
+    g.failed = failed;
+  }
+
+  /**
+   * Stop on a failed resume: the row is read again (what the store holds now) and the engine resumes it once
+   * more. The grid is a failed resume still when that leaves its engine with no state.
+   */
+  private async retryResume(g: Grid): Promise<void> {
+    g.resuming = true;
+    try {
+      const row = await this.o.store.getGrid(g.id!);
+      // a transaction found confirmed at startup still raises its first check
+      if (row) g.stored = { ...row, sync: { ...row.sync, txSlot: Math.max(row.sync.txSlot, g.stored?.sync.txSlot ?? 0) } };
+    } catch (e) {
+      this.event(g, "error", `could not read grid #${g.id} again: ${msg(e)}`);
+    }
+    try {
+      await g.engine.resume();
+    } finally {
+      this.resumed(g);
+      this.sync();
+      this.o.hub.changed();
+    }
+  }
+
+  /**
+   * Close position on a market whose grid is a failed resume: its engine (with no grid) cancels the market's
+   * orders and closes the whole position. Once that is done the row is stored stopped and the market freed.
+   */
+  private async closeFailed(g: Grid, symbol: string): Promise<CloseResult | { status: 400 | 409; error: string }> {
+    let r: CloseResult | { status: 400 | 409; error: string } = await g.engine.closePosition(symbol);
+    if ("status" in r && r.status === 400) {
+      // no position: its orders still rest (the engine cancels only before a close)
+      try {
+        await g.chain!.cancelAll(symbol);
+        r = { nothing: "no position to close; the grid's orders were cancelled" };
+      } catch (e) {
+        return { status: 409, error: `could not cancel the grid's orders: ${msg(e)}` };
+      }
+    }
+    if ("status" in r || "error" in r) return r;
+    const stored = g.stored!;
+    try {
+      // its state may be what its engine could not read: only the row's own fields are written
+      await this.o.store.saveGrid(g.id!, { ...stored.state, status: "stopped", stoppedBy: "user", resting: {}, fills: [], appliedSeqs: [] }, stored.sync);
+    } catch (e) {
+      this.event(g, "error", `the position was closed, but grid #${g.id} could not be stored as stopped: ${msg(e)}`);
+      return r;
+    }
+    this.event(g, "stop", `grid #${g.id} (it could not be loaded) stopped: its orders cancelled and its position closed`);
+    g.feed?.close();
+    this.grids = this.grids.filter((x) => x !== g);
+    this.sync();
+    this.o.hub.changed();
+    return r;
   }
 
   /** At startup, before `resumeAll`: the transactions left open are looked up and settled (see `repair.ts`). */
@@ -324,7 +407,7 @@ export class GridManager {
     } catch (e) {
       r = { error: msg(e) };
     }
-    if (!g.engine.state().grid) this.grids = this.grids.filter((x) => x !== g);
+    if (!g.engine.current()) this.grids = this.grids.filter((x) => x !== g);
     this.sync();
     if ("ok" in r) return { ok: true, id: g.id! };
     return g.liveExists ? clearOrphan(this.host(), sym) : r;
@@ -352,21 +435,20 @@ export class GridManager {
     };
   }
 
-  /**
-   * Waits for a grid's engine to hold its state (a delayed resume, then what its engine has queued); false
-   * when it still holds none (its resume failed): nothing may then report a Stop or a close as done.
-   */
-  private async ready(g: Grid): Promise<boolean> {
-    await g.waiting;
-    if (!g.engine.state().grid) await g.engine.idle();
-    return g.engine.state().grid !== null;
+  /** Its resume is waiting or in flight, or (a Start's grid) its engine holds no state yet. */
+  private starting(g: Grid): boolean {
+    return g.waiting !== null || g.resuming || (!g.failed && g.engine.current() === null);
   }
 
   async stop(id: number, opts: { close?: boolean }): Promise<{ ok: true; closed?: CloseResult } | { error: string; status: 404 | 409 }> {
     const g = this.grids.find((x) => x.id === id);
     if (!g) return { error: `no live grid ${id}`, status: 404 };
-    // a grid still waiting to resume is stopped once it has resumed (its engine holds no state before)
-    if (!(await this.ready(g))) return { error: STILL_STARTING, status: 409 };
+    // nothing is reported done for a grid whose engine holds no state: try again once it has
+    if (this.starting(g)) return { error: STILL_STARTING, status: 409 };
+    if (g.failed) {
+      await this.retryResume(g);
+      if (g.failed) return { error: `grid #${id} could not be loaded (see the log); Close position cancels its orders and closes the position`, status: 409 };
+    }
     try {
       return await g.engine.stop(opts);
     } finally {
@@ -379,20 +461,32 @@ export class GridManager {
     if (!this.o.markets().some((m) => m.symbol === symbol)) return Promise.resolve({ status: 400, error: `unknown market ${symbol}` });
     const here = () => this.grids.find((g) => g.symbol === symbol);
     const g = here();
-    if (g) return this.ready(g).then((ok) => (ok ? g.engine.closePosition(symbol) : { status: 409 as const, error: STILL_STARTING }));
+    if (g && this.starting(g)) return Promise.resolve({ status: 409, error: STILL_STARTING });
+    if (g?.failed) return this.closeFailed(g, symbol);
+    if (g) return g.engine.closePosition(symbol);
     // one at a time with Starts, so a Start on this market never runs beside it
     return this.serial(() => (here() ?? this.create(symbol, null)).engine.closePosition(symbol));
   }
 
-  /** Every live or halted grid, oldest first. */
+  /**
+   * Every live or halted grid, oldest first. One grid's view that cannot be computed is listed with no P&L
+   * and no margin (its error stored once as its event); the others are not affected.
+   */
   live(): GridView[] {
-    return this.grids.flatMap((g) => {
-      const s = g.engine.state();
+    return this.grids.flatMap((g): GridView[] => {
       const grid = this.stateOf(g);
       if (g.id === null || !grid || !OCCUPYING.includes(grid.status)) return [];
-      const budget = grid.config.marginBudgetUsd;
-      const margin = budget !== undefined && budget > 0 && s.markTicks !== null ? gridMargin(grid, s.markTicks, budget) : null;
-      return [{ id: g.id, state: grid, pnl: s.pnl, margin, view: s.view, log: s.fills }];
+      try {
+        const s = g.engine.state();
+        const budget = grid.config.marginBudgetUsd;
+        const margin = !g.failed && budget !== undefined && budget > 0 && s.markTicks !== null ? gridMargin(grid, s.markTicks, budget) : null;
+        g.viewError = null;
+        return [{ id: g.id, state: grid, pnl: g.failed ? null : s.pnl, margin, view: s.view, log: s.fills, resumeFailed: g.failed }];
+      } catch (e) {
+        if (g.viewError !== msg(e)) this.event(g, "error", `could not compute the grid's P&L or margin: ${msg(e)}`);
+        g.viewError = msg(e);
+        return [{ id: g.id, state: grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], resumeFailed: g.failed }];
+      }
     }).sort((a, b) => a.id - b.id);
   }
 

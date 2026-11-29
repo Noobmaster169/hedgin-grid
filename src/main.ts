@@ -94,7 +94,7 @@ async function main() {
   let api: ApiSources | null = null;
   const snapshot = (): BotState | null => (api ? botState(api) : null);
   /** Every open page gets the full state pushed on each change (server-sent events, see /api/events). */
-  const hub: LiveHub = new LiveHub({ snapshot, now: Date.now });
+  const hub: LiveHub = new LiveHub({ snapshot, now: Date.now, log: (m) => console.error(stamp(m)) });
   /** One settled trader read, every market's position in it, shared by every grid. */
   const account = new AccountReader((minSlot) => meter.withPurpose("position", () => readAccount(conn, trader, ex, ctx.signer.publicKey, minSlot)));
 

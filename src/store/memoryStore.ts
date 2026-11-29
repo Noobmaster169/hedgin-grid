@@ -1,8 +1,8 @@
 import type { FillRecord, GridPnl, GridState } from "../grid.js";
 import type { PerpMarket } from "../phoenix/types.js";
 import {
-  type AlertRow, type EventRow, type FundingRow, type OrderTxRow, type Page, type Store, type StoredGrid, type SyncMarks, type UsageRow,
-  fillAmounts, fillKey, frozenMarket, KEEP_FILLS, KEEP_SEQS, keptResting, LIVE_STATUSES, LiveGridExists,
+  type AlertRow, type EventRow, type FundingRow, type GridSummary, type OrderTxRow, type Page, type Store, type StoredGrid, type SyncMarks, type UsageRow,
+  fillAmounts, fillKey, frozenMarket, KEEP_FILLS, KEEP_SEQS, keptResting, LIVE_STATUSES, LiveGridExists, summaryOf,
 } from "./store.js";
 
 interface GridRow { id: number; accountId: number; state: GridState; sync: SyncMarks; stoppedAt: number | null }
@@ -72,12 +72,19 @@ export class MemoryStore implements Store {
   }
 
   async listGrids(accountId: number, opts: { live?: boolean; limit: number; before?: number }): Promise<StoredGrid[]> {
+    return this.listed(accountId, opts).map((g) => this.stored(g));
+  }
+
+  async listGridSummaries(accountId: number, opts: { live?: boolean; limit: number; before?: number }): Promise<GridSummary[]> {
+    return this.listed(accountId, opts).map((g) => ({ id: g.id, accountId: g.accountId, state: summaryOf(copy(g.state)), stoppedAt: g.stoppedAt }));
+  }
+
+  private listed(accountId: number, opts: { live?: boolean; limit: number; before?: number }): GridRow[] {
     return [...this.grids.values()]
       .filter((g) => g.accountId === accountId && (opts.before === undefined || g.id < opts.before))
       .filter((g) => opts.live === undefined || LIVE_STATUSES.includes(g.state.status) === opts.live)
       .reverse()
-      .slice(0, opts.limit)
-      .map((g) => this.stored(g));
+      .slice(0, opts.limit);
   }
 
   async fills(gridId: number, opts: Page): Promise<FillRecord[]> {

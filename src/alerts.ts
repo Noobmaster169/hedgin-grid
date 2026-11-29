@@ -6,8 +6,8 @@
 import type { GridState } from "./grid.js";
 import type { Store } from "./store/store.js";
 
-export type AlertKind = "halt" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid";
-export type EventKind = Exclude<AlertKind, "halt" | "stream-down">;
+export type AlertKind = "halt" | "resume-failed" | "stream-down" | "missed-while-live" | "close-failed" | "close-unconfirmed" | "stop-triggered" | "duplicate-grid";
+export type EventKind = Exclude<AlertKind, "halt" | "resume-failed" | "stream-down">;
 /** `at`: when it happened or began; null when unknown (a halt's time isn't recorded). `gridId`: the grid it is about; null for the account's (the stream) or one raised with no grid. */
 export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean; gridId: number | null }
 
@@ -17,7 +17,8 @@ const SHOW_EVENTS = 20;
 const KEEP_EVENTS = 200;
 
 export interface AlertInputs {
-  grids: { id: number; symbol: string; status: GridState["status"]; haltReason: string | null }[];
+  /** `resumeFailed`: its resume at startup left it with no state (see `GridView`). */
+  grids: { id: number; symbol: string; status: GridState["status"]; haltReason: string | null; resumeFailed?: boolean }[];
   stream: "off" | "connecting" | "live" | "offline";
   /** When the stream got its current status (ms). */
   streamSince: number;
@@ -70,6 +71,10 @@ export class Alerts {
   list(s: AlertInputs): Alert[] {
     const out: Alert[] = [];
     for (const g of s.grids) {
+      if (g.resumeFailed) {
+        out.push({ id: `resume-failed:${g.id}`, kind: "resume-failed", message: `Grid #${g.id} on ${g.symbol} could not be loaded at startup, so its orders are not being managed. Press Stop to try again, or Close position to cancel its orders and close the position.`, at: null, dismissible: false, gridId: g.id });
+        continue;
+      }
       if (g.status === "halted") out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.`, at: null, dismissible: false, gridId: g.id });
     }
     if (s.grids.some((g) => g.status === "running" || g.status === "starting") && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {

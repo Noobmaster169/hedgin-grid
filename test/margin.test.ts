@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { type GridConfig, type GridState, type MarketParams, applyFill, buildGrid, gridPnl } from "../src/grid.js";
-import { allocatedUsd, gridMargin, startCheck } from "../src/margin.js";
+import { type GridMargin, accountMargin, allocatedUsd, gridMargin, startCheck } from "../src/margin.js";
 
 // SOL-like: $0.01 ticks, 100 lots a SOL, 25x, 2% maintenance (Phoenix's 50% of initial at 25x).
 // Grid 90–110, 20 levels, $500 an order at a 100.3 mark → 498 lots an order, 10 buys at 90…99, 10 sells at 101…110.
@@ -218,4 +218,12 @@ it("allocated is budget + matched − fees + funding, and ignores floating", () 
   expect(allocatedUsd(open)).toBeCloseTo(2000 + 4.98 - 2 - 1, 9);
   expect(allocatedUsd({ ...open, cashUsd: open.cashUsd - 100 })).toBeCloseTo(2000 + 4.98 - 2 - 1, 9);
   expect(allocatedUsd({ ...g, config: { ...g.config, marginBudgetUsd: undefined } })).toBe(0);
+});
+
+describe("accountMargin", () => {
+  it("free collateral is null before a read; a grid with no margin, or with unknown margin rules (NaN), adds 0", () => {
+    const m = (initialMarginUsd: number) => ({ initialMarginUsd }) as GridMargin;
+    expect(accountMargin({ collateralUsd: null, allocatedUsd: 100, margins: [] })).toEqual({ freeUsd: null, initialMarginUsd: 0 });
+    expect(accountMargin({ collateralUsd: 1000, allocatedUsd: 300, margins: [m(40), null, m(Number.NaN), m(40)] })).toEqual({ freeUsd: 700, initialMarginUsd: 80 });
+  });
 });

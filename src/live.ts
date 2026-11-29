@@ -12,6 +12,9 @@ export interface LiveTrade { signature: string; t: number; blockTime: number | n
 export interface LiveState { stream: StreamStatus | "off"; streamSince: number; trades: Record<string, LiveTrade[]>; rpcProjected30dUsd: number | null }
 
 const PUSH_AFTER_MS = 150;
+
+/** JSON with bigints as strings: what the server sends. */
+export const jsonSafe = (v: unknown): string => JSON.stringify(v, (_k, x) => (typeof x === "bigint" ? x.toString() : x));
 /** Block times kept for slots whose trades may still arrive (about 4 minutes of slots). */
 const KEEP_SLOTS = 600;
 
@@ -20,7 +23,7 @@ const KEEP_SLOTS = 600;
  * saves) becomes one push of the full state. Also keeps the stream's latest trades of each market.
  */
 export class LiveHub {
-  private subs = new Set<(state: unknown) => void>();
+  private subs = new Set<(json: string) => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private blockTimes = new Map<number, number>();
   private slotOf = new Map<string, number>();
@@ -28,9 +31,10 @@ export class LiveHub {
   /** Each market's latest trades, newest first (capped per market). */
   private trades: Record<string, LiveTrade[]> = {};
 
-  constructor(private readonly opts: { snapshot(): unknown; now(): number; keepTrades?: number }) {}
+  constructor(private readonly opts: { snapshot(): unknown; now(): number; keepTrades?: number; log?(msg: string): void }) {}
 
-  subscribe(push: (state: unknown) => void): () => void {
+  /** `push` gets the state as JSON, serialised once per change for every subscriber. */
+  subscribe(push: (json: string) => void): () => void {
     this.subs.add(push);
     return () => void this.subs.delete(push);
   }
@@ -40,8 +44,20 @@ export class LiveHub {
     this.timer = setTimeout(() => {
       this.timer = null;
       if (!this.subs.size) return;
-      const s = this.opts.snapshot();
-      for (const push of this.subs) push(s);
+      let json: string;
+      try {
+        json = jsonSafe(this.opts.snapshot());
+      } catch (e) {
+        (this.opts.log ?? console.error)(`the state push could not be built: ${e instanceof Error ? e.message : String(e)}`);
+        return;
+      }
+      for (const push of this.subs) {
+        try {
+          push(json);
+        } catch (e) {
+          (this.opts.log ?? console.error)(`a state push failed: ${e instanceof Error ? e.message : String(e)}`);
+        }
+      }
     }, PUSH_AFTER_MS);
   }
 

@@ -5,15 +5,24 @@ import type { LiveHub, LiveState } from "./live.js";
 import type { GridManager, GridView } from "./manager.js";
 import { type GridMargin, accountMargin } from "./margin.js";
 import type { ServerDeps } from "./server.js";
-import type { Store } from "./store/store.js";
+import { type GridSummaryState, type Store, summaryOf } from "./store/store.js";
 
 /** Rows per page of the paged lists (grids, fills, events). */
 export const PAGE = 100;
 /** P&L snapshots one request returns, newest first. */
 export const PNL_POINTS = 1_000;
+/** Fills each grid of the state push carries (chart markers, the fills strip); the rest are paged. */
+export const PUSH_FILLS = 100;
+
+/** A grid as the API shows it in full: everything but its applied seqs (the store's dedupe keys). */
+export type GridJson = Omit<GridState, "appliedSeqs">;
+const full = (s: GridState): GridJson => {
+  const { appliedSeqs: _, ...rest } = s;
+  return rest;
+};
 
 /** A live or halted grid in the state push: the manager's `GridView` with `state` named `grid`. */
-export interface LiveGrid { id: number; grid: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: GridView["view"]; log: GridView["log"] }
+export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; margin: GridMargin | null; view: GridView["view"]; log: GridView["log"] }
 
 /** What `/api/state` and every server-sent event carry. */
 export interface BotState {
@@ -29,7 +38,7 @@ export interface BotState {
 /** Everything the API reads and acts through: `main` and the dev server build it from the same parts. */
 export interface ApiSources {
   manager: Pick<GridManager, "live" | "allocated" | "start" | "stop" | "closePosition">;
-  store: Pick<Store, "listGrids" | "getGrid" | "fillsPage" | "events" | "pnlSnapshots">;
+  store: Pick<Store, "listGridSummaries" | "getGrid" | "fillsPage" | "events" | "pnlSnapshots">;
   accountId: number;
   account: Pick<AccountReader, "last" | "lastAt">;
   hub: Pick<LiveHub, "live" | "changed">;
@@ -41,19 +50,26 @@ export interface ApiSources {
   now?(): number;
 }
 
-const liveGrid = (g: GridView): LiveGrid => ({ id: g.id, grid: g.state, pnl: g.pnl, margin: g.margin, view: g.view, log: g.log });
+const liveGrid = (g: GridView): LiveGrid => ({ id: g.id, grid: full(g.state), pnl: g.pnl, margin: g.margin, view: g.view, log: g.log });
+/** In the push: the newest fills only. */
+const pushed = (g: GridView): LiveGrid => {
+  const x = liveGrid(g);
+  return { ...x, grid: { ...x.grid, fills: x.grid.fills.slice(-PUSH_FILLS) } };
+};
+/** A row of `GET /api/grids`. */
+export interface GridRow { id: number; grid: GridSummaryState; stoppedAt: number | null; pnl: GridPnl | null; margin?: GridMargin | null; view?: GridView["view"] }
 
 /** The alerts as of now: conditions from the grids and the stream, plus the open events. */
 export function alertList(src: ApiSources, views: GridView[] = src.manager.live()): Alert[] {
   const live = src.hub.live();
-  const grids = views.map((g) => ({ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason }));
+  const grids = views.map((g) => ({ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason, resumeFailed: g.resumeFailed }));
   return src.alerts.list({ grids, stream: live.stream, streamSince: live.streamSince, now: (src.now ?? Date.now)() });
 }
 
 /** The full state push. Every margin figure comes from `margin.ts`: the grids' own and the account's totals. */
 export function botState(src: ApiSources): BotState {
   const views = src.manager.live();
-  const grids = views.map(liveGrid);
+  const grids = views.map(pushed);
   const collateralUsd = src.account.last()?.collateralUsd ?? null;
   const allocatedUsd = src.manager.allocated();
   const totals = accountMargin({ collateralUsd, allocatedUsd, margins: grids.map((g) => g.margin) });
@@ -77,21 +93,23 @@ export function apiDeps(src: ApiSources): Pick<ServerDeps, "state" | "grids" | "
   const liveOf = (id: number) => manager.live().find((g) => g.id === id) ?? null;
   return {
     state: async () => botState(src),
-    grids: async (q) => {
-      if (q.live) return manager.live().map((g) => ({ id: g.id, grid: g.state, stoppedAt: null, pnl: g.pnl, margin: g.margin, view: g.view }));
+    grids: async (q): Promise<GridRow[]> => {
+      const liveRow = (g: GridView, stoppedAt: number | null): GridRow => ({ id: g.id, grid: summaryOf(g.state), stoppedAt, pnl: g.pnl, margin: g.margin, view: g.view });
+      if (q.live) return manager.live().map((g) => liveRow(g, null));
       const live = new Map(manager.live().map((g) => [g.id, g]));
-      const rows = await store.listGrids(accountId, { limit: PAGE, ...(q.before !== undefined ? { before: q.before } : {}) });
+      // summaries only: a page of history never reads fills, orders or seqs
+      const rows = await store.listGridSummaries(accountId, { limit: PAGE, ...(q.before !== undefined ? { before: q.before } : {}) });
       return rows.map((r) => {
         const g = live.get(r.id);
         // a stopped grid's P&L needs no price when flat; its inventory floats at 0 without one
-        return g ? { id: r.id, grid: g.state, stoppedAt: r.stoppedAt, pnl: g.pnl, margin: g.margin, view: g.view } : { id: r.id, grid: r.state, stoppedAt: r.stoppedAt, pnl: gridPnl(r.state, null) };
+        return g ? liveRow(g, r.stoppedAt) : { id: r.id, grid: r.state, stoppedAt: r.stoppedAt, pnl: gridPnl(r.state, null) };
       });
     },
     grid: async (id) => {
       const g = liveOf(id);
       if (g) return { ...liveGrid(g), stoppedAt: null };
       const r = await mine(id);
-      return r && { id: r.id, grid: r.state, stoppedAt: r.stoppedAt, pnl: gridPnl(r.state, null) };
+      return r && { id: r.id, grid: full(r.state), stoppedAt: r.stoppedAt, pnl: gridPnl(r.state, null) };
     },
     fills: async (id, before) => ((await mine(id)) ? store.fillsPage(id, { limit: PAGE, ...(before !== undefined ? { before } : {}) }) : null),
     events: async (id, before) => ((await mine(id)) ? store.events(id, { limit: PAGE, ...(before !== undefined ? { before } : {}) }) : null),

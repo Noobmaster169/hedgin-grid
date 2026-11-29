@@ -17,7 +17,7 @@ describe("LiveHub", () => {
     hub.changed();
     expect(got).toEqual([]);
     vi.advanceTimersByTime(200);
-    expect(got).toEqual([{ n: 1 }]);
+    expect(got).toEqual(['{"n":1}']);
   });
 
   it("LiveHub stops pushing to a subscriber that left", () => {
@@ -75,5 +75,40 @@ describe("LiveHub", () => {
     hub.setStream("live");
     hub.setRpcProjected(1.25);
     expect(hub.live()).toMatchObject({ stream: "live", rpcProjected30dUsd: 1.25 });
+  });
+
+  it("LiveHub serialises the state once per change for every subscriber", () => {
+    const hub = new LiveHub({ snapshot: () => ({ big: 1n, n: 2 }), now: () => 5 });
+    const got: string[] = [];
+    hub.subscribe((s) => got.push(s));
+    hub.subscribe((s) => got.push(s));
+    const stringify = vi.spyOn(JSON, "stringify");
+    hub.changed();
+    vi.advanceTimersByTime(200);
+    expect(stringify).toHaveBeenCalledTimes(1);
+    stringify.mockRestore();
+    expect(got).toEqual(['{"big":"1","n":2}', '{"big":"1","n":2}']);
+  });
+
+  it("LiveHub's push never throws out of its timer: a snapshot or a subscriber that throws is logged", () => {
+    const logs: string[] = [];
+    let fail = true;
+    const hub = new LiveHub({ snapshot: () => {
+      if (fail) throw new Error("no state");
+      return { ok: true };
+    }, now: () => 5, log: (m) => logs.push(m) });
+    const got: string[] = [];
+    hub.subscribe(() => {
+      throw new Error("socket gone");
+    });
+    hub.subscribe((s) => got.push(s));
+    hub.changed();
+    expect(() => vi.advanceTimersByTime(200)).not.toThrow();
+    expect(logs).toEqual(["the state push could not be built: no state"]);
+    fail = false;
+    hub.changed();
+    vi.advanceTimersByTime(200);
+    expect(got).toEqual(['{"ok":true}']);
+    expect(logs[1]).toBe("a state push failed: socket gone");
   });
 });
