@@ -35,18 +35,18 @@ node --version          # v22 or later, the node the bot runs with
 The bot's state, Phoenix's view of the vault, the grid file and the commit the old bot runs from:
 
 ```
-curl -s http://127.0.0.1:8788/api/state > /tmp/perps-grid-state-before.json
-node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(s.trader)' /tmp/perps-grid-state-before.json
-curl -s https://perp-api.phoenix.trade/v1/view/trader/<trader printed above> > /tmp/perps-grid-phoenix-before.json
+curl -s http://127.0.0.1:8788/api/state > data/cutover-state-before.json
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(s.trader)' data/cutover-state-before.json
+curl -s https://perp-api.phoenix.trade/v1/view/trader/<trader printed above> > data/cutover-phoenix-before.json
 cp data/grid.json data/grid.before-cutover.json
-git rev-parse HEAD > /tmp/perps-grid-old-commit
+git rev-parse HEAD > data/cutover-old-commit
 git status --short       # must print nothing (.env, config.json and data/ are ignored)
 ```
 
-Print the grid in one line. Run the same command on the state after the cutover (step 6) and compare:
+The snapshots go under `data/` (not tracked by git, and they survive a reboot). Print the grid in one line. Run the same command on the state after the cutover (step 6) and compare:
 
 ```
-node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const g=s.grid;console.log(g.config.symbol,g.status,"level",g.e,"trader id",g.traderId,"position",s.view.positionLots,"orders",Object.entries(g.resting).map(([k,r])=>k+":"+r.side+"@"+r.priceTicks+"x"+r.remainingLots).join(" "))' /tmp/perps-grid-state-before.json
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const g=s.grid;console.log(g.config.symbol,g.status,"level",g.e,"trader id",g.traderId,"position",s.view.positionLots,"orders",Object.entries(g.resting).map(([k,r])=>k+":"+r.side+"@"+r.priceTicks+"x"+r.remainingLots).join(" "))' data/cutover-state-before.json
 ```
 
 Look for: status `running`, a trader id (not `null`), and the orders you expect. If the grid is not
@@ -70,13 +70,17 @@ Look for: the last two commands print nothing. `tail -n 5 data/service.log` show
 git switch --detach feat/multi-grid
 git log --oneline -1           # the feat/multi-grid commit you mean to run
 npm ci
-grep -q '^DATABASE_URL=' .env || echo 'DATABASE_URL=postgres://perps_grid:perps_grid@127.0.0.1:5433/perps_grid' >> .env
+grep -q '^DATABASE_URL=' .env || printf '\nDATABASE_URL=postgres://perps_grid:perps_grid@127.0.0.1:5433/perps_grid\n' >> .env
 psql postgres://perps_grid:perps_grid@127.0.0.1:5433/perps_grid -c '\dt'
 npm run build
 ```
 
 Look for: `psql` connects and prints `Did not find any relations.` (a `pg_wrapper` warning before it is harmless) (the database is empty; the import
 migrates it). `npm run build` ends without errors. `config.json` keeps `"port": 8788`.
+
+The checkout is now detached at that commit. Later commits on `feat/multi-grid` do not move it. To run a
+later version: stop the bot (`kill -TERM`, as in step 2), `git switch --detach feat/multi-grid` again,
+`npm ci && npm run build`, and start it (step 5). No import: the database already holds the grid.
 
 ## 4. Import
 
@@ -101,7 +105,7 @@ done. grid.json and rpc-usage.jsonl were only read; nothing in data/ changed.
 ```
 
 Check against the snapshot: the level, the trader id, the number of orders and the round trips are the
-ones in `/tmp/perps-grid-state-before.json`; the grid profit and fees are what the old page showed.
+ones in `data/cutover-state-before.json`; the grid profit and fees are what the old page showed.
 
 The old grid never had a margin budget. The import gives it twice the initial margin Phoenix reserves for
 it at the current mark, rounded up to a dollar, and prints that figure. The budget changes nothing on
@@ -111,7 +115,8 @@ collateral it had; the vault's real liquidation price is further away while the 
 After the start, `/api/state` shows the figure as `grid.config.marginBudgetUsd`.
 
 If the last line says `RPC usage import FAILED` (exit 1), the grid is imported and only the usage history
-is short. Go on with step 5.
+is short. It cannot be completed later: a second import is refused once the grid exists. The RPC page then
+misses part of the history from before the cutover. Trading is not affected. Go on with step 5.
 
 ## 5. Start the new bot
 
@@ -131,12 +136,12 @@ counter orders. That is expected.
 ## 6. Verify
 
 ```
-curl -s http://127.0.0.1:8788/api/state > /tmp/perps-grid-state-after.json
-node -e '<the one-line print from step 1>' /tmp/perps-grid-state-after.json
-curl -s https://perp-api.phoenix.trade/v1/view/trader/<trader> > /tmp/perps-grid-phoenix-after.json
-node -e 'for (const f of process.argv.slice(1)) console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(f,"utf8")),null,1))' /tmp/perps-grid-phoenix-before.json > /tmp/a.txt
-node -e 'for (const f of process.argv.slice(1)) console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(f,"utf8")),null,1))' /tmp/perps-grid-phoenix-after.json > /tmp/b.txt
-diff /tmp/a.txt /tmp/b.txt
+curl -s http://127.0.0.1:8788/api/state > data/cutover-state-after.json
+node -e '<the one-line print from step 1>' data/cutover-state-after.json
+curl -s https://perp-api.phoenix.trade/v1/view/trader/<trader> > data/cutover-phoenix-after.json
+node -e 'for (const f of process.argv.slice(1)) console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(f,"utf8")),null,1))' data/cutover-phoenix-before.json > data/cutover-phoenix-before.txt
+node -e 'for (const f of process.argv.slice(1)) console.log(JSON.stringify(JSON.parse(require("fs").readFileSync(f,"utf8")),null,1))' data/cutover-phoenix-after.json > data/cutover-phoenix-after.txt
+diff data/cutover-phoenix-before.txt data/cutover-phoenix-after.txt
 ```
 
 Look for:
@@ -157,7 +162,7 @@ The old version's `data/grid.json` is untouched, so rolling back is starting the
 ```
 pgrep -af "node dist/main.js"; kill -TERM <pid>      # stop the new bot; its orders stay on the book
 sleep 6; pgrep -af "node dist/main.js"               # must print nothing
-git switch feat/grid-terminal                        # the commit in /tmp/perps-grid-old-commit
+git switch --detach "$(cat data/cutover-old-commit)"  # the commit the old bot ran from (step 1)
 npm ci && npm run build
 setsid nohup node dist/main.js >> data/service.log 2>&1 < /dev/null &
 ```
@@ -172,16 +177,34 @@ Two things to know before you do it:
 
 `DATABASE_URL` in `.env` does no harm to the old version: it does not read it.
 
+**From the moment the old bot runs again, the database's copy of the grid is stale.** The old bot keeps
+trading, records fills only in `grid.json`, and may stop or close the grid. The database still holds the
+grid as it was at the rollback (its level, orders, round trips and P&L), the RPC usage, and anything the
+new bot wrote. Before any later cutover, delete that copy, then import again. Steps 1 and 2 first (the old
+bot must be stopped), then, after step 3:
+
+```
+npm run import-json -- --reset                 # prints what it would delete; deletes nothing
+npm run import-json -- --reset --yes-delete    # deletes it, in one transaction
+npm run import-json                            # step 4 again
+```
+
+The reset refuses while anything answers on the page's port or while a bot holds the vault's lock. It
+deletes, for the vault's account, every grid with its orders, fills, order transactions, events and P&L
+snapshots, the alerts and the funding rows; and every RPC usage row (usage is not kept per account). The
+account row stays. Read the counts of the first command before running the second.
+
 ## What can go wrong
 
 | What you see | What it means | What to do |
 |---|---|---|
 | import: `something answers on http://127.0.0.1:8788/api/state` | a bot is still running | step 2: stop it, then import |
 | import: `another perps-grid process is trading vault …` | a bot of the new version is running | stop it. If it was started before the import, check `/api/state` before importing (a grid it started blocks the import) |
-| import: `the account already has 1 grid in the database` | the import has run already, or the new bot started a grid | do not import again. Start the bot (step 5) |
-| import: `the database already holds RPC usage` | the import ran, or the new bot ran, before | as above |
+| import: `the account already has 1 grid in the database` | either the import already ran in this cutover (a second run by mistake), or this is a cutover after a rollback and the database holds the stale grid of the first one | a second run by mistake: do not import again, start the bot (step 5). After a rollback: reset first (`npm run import-json -- --reset`, then `-- --reset --yes-delete`; see step 7), then import |
+| import: `the database already holds RPC usage` | the import ran, or the new bot ran, before | as above: after a rollback, reset first |
 | import: `… was caught while it was starting (running, no trader id)` | the old bot was stopped in the middle of a Start | roll back (step 7), let the old bot finish the Start or stop the grid there, then start again from step 1 |
-| import: `margin rules unknown`, `Phoenix does not list the market`, `no mark price` | Phoenix's API did not give what the import needs | try again in a minute. Nothing was written |
+| import: `cannot read Phoenix's market data: …; nothing was written` | Phoenix's API is unreachable or answered with an error or an unexpected shape | try again in a minute. If it stays down, the old bot cannot start either (it reads the same API at startup): wait for it, the orders wait on the book |
+| import: `margin rules unknown`, `Phoenix does not list the market` | Phoenix's API did not give what the import needs | try again in a minute. Nothing was written |
 | import: `tick size or lot size changed since the grid started` | Phoenix changed the market's ticks or lots | the grid's levels no longer mean the same prices: do not import. Roll back and stop the grid on the old bot |
 | import: `Invalid config: databaseUrl: missing` / `cannot reach the database` | `.env` has no `DATABASE_URL`, or Postgres is down | step 3. Check `psql` connects |
 | bot exits at startup: `another perps-grid process is trading vault …` (exit 2) | a second process holds the vault's lock | `pgrep -af "node dist/main.js"`: leave one running |

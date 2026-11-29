@@ -442,5 +442,8 @@ A one-off import, run once with the bot stopped (its orders stay on the book):
 | `rpc-usage.jsonl` | `rpc_usage` rows |
 | alerts and log lines in memory | not moved: they are lost on any restart today |
 
+An imported grid's `cash_usd` and `fees_usd` are carried over as totals: they cannot be re-derived from
+its imported `fill` rows, because the file keeps only its last 500 fills.
+
 The bot then starts against the database, loads the grid as `running`, and its first book check
 confirms the import against the chain.
