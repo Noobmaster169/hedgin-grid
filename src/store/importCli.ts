@@ -10,6 +10,7 @@ import { phoenixTraderAddress } from "../phoenix/accounts.js";
 import type { PerpMarket } from "../phoenix/types.js";
 import { ImportRefused, importJson } from "./import.js";
 import { AccountLocked, DatabaseUnreachable, openStore } from "./open.js";
+import { runReset } from "./reset.js";
 
 /**
  * `npm run import-json`: the one-off move of the previous version's `data/grid.json` and
@@ -17,14 +18,26 @@ import { AccountLocked, DatabaseUnreachable, openStore } from "./open.js";
  * vault's lock as the service does, so it refuses while a bot of this version runs; it refuses while
  * anything answers on the page's port (the old bot); and it refuses when the account already has a grid
  * row. Exit codes: 0 done, 2 refused, 1 failed.
+ *
+ * `--reset` prints what an earlier import (and the new bot) stored for the vault's account; `--reset
+ * --yes-delete` deletes it, so the import can run again after a rollback (see `reset.ts`). Same refusals.
  */
-export async function runImportCli(root: string, out: (line: string) => void = console.log): Promise<number> {
+export async function runImportCli(root: string, args: string[] = [], out: (line: string) => void = console.log): Promise<number> {
+  const unknown = args.filter((a) => a !== "--reset" && a !== "--yes-delete");
+  if (unknown.length) throw new ImportRefused(`unknown argument ${unknown.join(" ")} (use --reset, then --reset --yes-delete)`);
+  const reset = args.includes("--reset");
+  if (args.includes("--yes-delete") && !reset) throw new ImportRefused("--yes-delete goes with --reset");
   // the meter of this context is never written (no usage of its own is recorded), and nothing can be sent
   const ctx = createCtx(join(root, "config.json"), join(root, ".env"), { add: async () => undefined, since: async () => [] }, () => false);
   const { config } = ctx;
   const vault = ctx.vault.toBase58();
   const page = `http://127.0.0.1:${config.port}/api/state`;
   if (await answers(page)) throw new ImportRefused(`something answers on ${page}: stop the running bot first (its orders stay on the book)`);
+  const account = { vault, trader: phoenixTraderAddress(ctx.vault).toBase58(), signer: ctx.signer.publicKey.toBase58() };
+  if (reset) {
+    await runReset(config.databaseUrl, account, { yes: args.includes("--yes-delete"), out });
+    return 0;
+  }
   const dataDir = resolve(root, config.dataDir);
   const gridPath = join(dataDir, "grid.json");
   const usagePath = join(dataDir, "rpc-usage.jsonl");
@@ -38,13 +51,19 @@ export async function runImportCli(root: string, out: (line: string) => void = c
   let markTicks = Number.NaN;
   if (grid) {
     // Phoenix's public API, as the service reads it at startup
-    market = (await fetchPhoenixMarkets()).find((m) => m.symbol === grid.config.symbol) ?? null;
-    if (!market) throw new ImportRefused(`Phoenix does not list the market ${grid.config.symbol}`);
-    markUsd = await fetchMark(market.symbol);
+    let markets: PerpMarket[];
+    try {
+      markets = await fetchPhoenixMarkets();
+      market = markets.find((m) => m.symbol === grid.config.symbol) ?? null;
+      if (market) markUsd = await fetchMark(market.symbol);
+    } catch (e) {
+      throw new ImportRefused(`cannot read Phoenix's market data: ${e instanceof Error ? e.message : String(e)}; nothing was written`);
+    }
+    if (!market) throw new ImportRefused(`Phoenix does not list the market ${grid.config.symbol}; nothing was written`);
     markTicks = markUsd / usdPerTick(market);
   }
 
-  const opened = await openStore(config.databaseUrl, { vault, trader: phoenixTraderAddress(ctx.vault).toBase58(), signer: ctx.signer.publicKey.toBase58() }, {
+  const opened = await openStore(config.databaseUrl, account, {
     log: (msg) => out(msg),
     onLockGone: (e) => {
       out(`lost the lock on vault ${vault} during the import (${e.message}); check the database before starting the bot`);
@@ -99,7 +118,7 @@ export async function main(): Promise<void> {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
   let code: number;
   try {
-    code = await runImportCli(root);
+    code = await runImportCli(root, process.argv.slice(2));
   } catch (e) {
     const refused = e instanceof ImportRefused || e instanceof ConfigError || e instanceof AccountLocked || e instanceof DatabaseUnreachable;
     console.error(refused ? `import refused: ${e.message}` : e);

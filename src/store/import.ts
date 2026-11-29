@@ -76,7 +76,8 @@ export async function importJson(store: Store, o: ImportOptions): Promise<Import
 
 /**
  * The file's grid as the store keeps it: P&L fields rebuilt (`withPnlFields`), a `seq` on every fill
- * record (the store's own fallback, `fillKey`, set once so the engine and the store agree on it), the
+ * record (its stream seq where the file's `appliedSeqs` give it, else the store's fallback, `fillKey`, set
+ * once so the engine and the store agree on it), the
  * market frozen with the margin rules and fees the file lacks taken from the current market, and a margin
  * budget of twice its initial margin at the mark when it has none. Throws `ImportRefused`.
  */
@@ -99,7 +100,7 @@ export function prepareGrid(file: GridState, market: PerpMarket | null, markTick
   const s0 = withPnlFields({
     ...file,
     market: m,
-    fills: withSeqs(file.fills ?? []),
+    fills: withSeqs(file.fills ?? [], file.appliedSeqs ?? []),
     appliedSeqs: file.appliedSeqs ?? [],
     haltKind: file.haltKind ?? null,
     basePositionLots: file.basePositionLots ?? 0,
@@ -111,11 +112,24 @@ export function prepareGrid(file: GridState, market: PerpMarket | null, markTick
   return { state, budget: { budgetUsd, markTicks, margin: gridMargin(state, markTicks, budgetUsd) } };
 }
 
-/** Every record gets the store's fallback key unless it has one; a key two records share gets `#2`, `#3`… */
-function withSeqs(fills: FillRecord[]): FillRecord[] {
+/**
+ * Every record gets a `seq` unless it has one: a stream record whose `sig` matches exactly one of the file's
+ * `appliedSeqs` and no other record (`sig:eventIndex`) gets that, its real identity (so a replay of it is refused); any other
+ * the store's fallback key. A key two records share gets `#2`, `#3`…
+ */
+function withSeqs(fills: FillRecord[], applied: string[]): FillRecord[] {
+  const bySig = new Map<string, string[]>();
+  for (const a of applied) {
+    const sig = a.slice(0, a.lastIndexOf(":"));
+    if (a.lastIndexOf(":") > 0) bySig.set(sig, [...(bySig.get(sig) ?? []), a]);
+  }
+  // two records of one transaction cannot tell which of its seqs is theirs
+  const records = new Map<string, number>();
+  for (const f of fills) if (f.sig && f.via === undefined) records.set(f.sig, (records.get(f.sig) ?? 0) + 1);
   const taken = new Set<string>();
   return fills.map((f, i) => {
-    const base = fillKey(f, i);
+    const real = f.seq === undefined && f.via === undefined && f.sig && records.get(f.sig) === 1 ? bySig.get(f.sig) : undefined;
+    const base = real?.length === 1 ? real[0]! : fillKey(f, i);
     let seq = base;
     for (let n = 2; taken.has(seq); n++) seq = `${base}#${n}`;
     taken.add(seq);

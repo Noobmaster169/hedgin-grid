@@ -8,7 +8,7 @@ import { MemoryStore } from "../../src/store/memoryStore.js";
 import { type Db, migrate, openDb } from "../../src/store/pg.js";
 import { PgStore } from "../../src/store/pgStore.js";
 import type { Store } from "../../src/store/store.js";
-import { SOL, setup } from "../fakeChain.js";
+import { SOL, flush, setup } from "../fakeChain.js";
 
 const URL = process.env.TEST_DATABASE_URL;
 const NOW = 1_700_000_900_000;
@@ -218,9 +218,16 @@ for (const [name, make] of stores) {
       expect(r.fills).toBe(3);
       const loaded = (await store.getGrid(r.gridId!))!;
       const seqs = loaded.state.fills.map((x) => x.seq);
-      expect(seqs).toEqual(["stream:1700000100000:0", "stream:1700000200000:1", "book:1700000100000:2"]);
+      // stream records take their seq from the file's appliedSeqs; the book record the store's fallback
+      expect(seqs).toEqual(["sigA:0", "sigB:3", "book:1700000100000:2"]);
       await store.saveGrid(r.gridId!, loaded.state, loaded.sync);
       expect((await store.fillsPage(r.gridId!, { limit: 100 })).rows).toHaveLength(3);
+    });
+
+    it("a stream record whose sig matches no single applied seq gets the fallback", async () => {
+      const { store, accountId } = await fresh();
+      const r = await run(store, accountId, oldFile({ appliedSeqs: ["sigA:0", "sigA:1"] }));
+      expect((await store.getGrid(r.gridId!))!.state.fills.map((x) => x.seq)).toEqual(["stream:1700000100000:0", "stream:1700000200000:1"]);
     });
 
     it("malformed usage lines are skipped and counted", async () => {
@@ -255,7 +262,67 @@ for (const [name, make] of stores) {
   });
 }
 
+/**
+ * `data/grid.json` as the CURRENT `feat/grid-terminal` code writes it: P&L fields, stop prices, `sig` on
+ * stream fills, and holding inventory. Same range as `oldFile`; the buy at $99 filled (counter sell at
+ * $100 resting), so the empty level is 1 and the grid holds 49 lots.
+ */
+const currentFile = (): GridState =>
+  ({
+    config: { symbol: "SOL", lower: 98, upper: 102, levels: 4, usdPerOrder: 50, stopBelow: 95, stopAbove: 105 },
+    market: { tickSize: 100, baseLotsDecimals: 2, makerFee: 0.0001, takerFee: 0.0005, maxLeverage: 25, maintenanceFraction: 0.02 },
+    levelTicks: [9800, 9900, 10000, 10100, 10200],
+    sizeLots: 49,
+    e0: 2,
+    e: 1,
+    resting: {
+      0: { side: "buy", priceTicks: 9800, remainingLots: 49, counter: false },
+      2: { side: "sell", priceTicks: 10000, remainingLots: 49, counter: true },
+      3: { side: "sell", priceTicks: 10100, remainingLots: 49, counter: false },
+      4: { side: "sell", priceTicks: 10200, remainingLots: 49, counter: false },
+    },
+    appliedSeqs: ["sigA:2"],
+    roundTrips: 0,
+    spreadUsd: 0,
+    status: "running",
+    haltReason: null,
+    traderId: 7,
+    startedAt: 1_700_000_000_000,
+    basePositionLots: 0,
+    haltKind: null,
+    fills: [{ t: 1_700_000_100_000, side: "buy", priceTicks: 9900, lots: 49, counter: { side: "sell", priceTicks: 10000 }, sig: "sigA" }],
+    cashUsd: -48.51,
+    feesUsd: 0.004851,
+    fundingUsd: -0.013,
+    stoppedBy: null,
+    closed: false,
+  }) as unknown as GridState;
+
 describe("after an import", () => {
+  for (const [name, make] of stores) {
+    it.skipIf(!make)(`a grid file of the current version, holding inventory, resumes on ${name} placing and cancelling nothing, and refuses a replay of its fill`, async () => {
+      const h = await setup({ store: await make!() });
+      const r = await importJson(h.store, { accountId: h.accountId, grid: currentFile(), usageLines: [], market: { ...SOL }, markTicks: MARK, now: NOW });
+      const sol = h.chain.markets.SOL!;
+      sol.book = Object.values(currentFile().resting).map((o) => ({ side: o.side, priceTicks: o.priceTicks, remainingLots: o.remainingLots }));
+      sol.position = 49;
+      await h.mgr.resumeAll();
+      const g = h.mgr.live()[0]!.state;
+      expect([h.mgr.live().length, g.status, g.e, h.mgr.live()[0]!.id]).toEqual([1, "running", 1, r.gridId]);
+      expect([sol.placed, sol.cancels]).toEqual([[], 0]);
+      expect(sol.logs.join("\n")).not.toMatch(/HALT/);
+      expect(g.config).toMatchObject({ stopBelow: 95, stopAbove: 105, marginBudgetUsd: expect.any(Number) });
+      expect([g.cashUsd, g.feesUsd, g.fundingUsd, g.stoppedBy, g.closed]).toEqual([-48.51, 0.004851, -0.013, null, false]);
+      expect(g.appliedSeqs).toContain("sigA:2");
+      // the stream replays the pre-import fill: it is refused, nothing moves
+      h.mgr.routeFill("SOL", { seq: "sigA:2", side: "buy", priceTicks: 9900, lots: 49, slot: h.chain.slot() + 1, positionAfterLots: 49 });
+      await flush();
+      expect(h.mgr.live()[0]!.state.e).toBe(1);
+      expect(sol.placed).toEqual([]);
+      h.mgr.close();
+    });
+  }
+
   it("the manager resumes the imported grid running and places nothing", async () => {
     const h = await setup();
     const r = await importJson(h.store, { accountId: h.accountId, grid: oldFile(), usageLines: [], market: { ...SOL }, markTicks: MARK, now: NOW });
