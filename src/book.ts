@@ -4,6 +4,7 @@ import bs58 from "bs58";
 import type { PhoenixExchange } from "./phoenix/ix.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import { readSettledTrader } from "./phoenix/trader.js";
+import type { AccountSnapshot } from "./account.js";
 import type { OurOrder } from "./grid.js";
 import { type RawTx, extractOrderSeqs } from "./stream.js";
 
@@ -66,6 +67,18 @@ export async function readBook(conn: Connection, orderbook: PublicKey, traderId:
   const { context, value } = await conn.getAccountInfoAndContext(orderbook, { commitment: "confirmed", ...(minContextSlot ? { minContextSlot } : {}) });
   if (!value) throw new Error(`orderbook ${orderbook.toBase58()} not found`);
   return { orders: ourOrders(value.data, traderId), midTicks: bookMidTicks(value.data), slot: context.slot };
+}
+
+/** Every market's settled position (assetId → signed base lots; zero ones left out), the collateral in USD and the slot read at. */
+export async function readAccount(conn: Connection, trader: PublicKey, ex: PhoenixExchange, payer: PublicKey, minContextSlot = 0): Promise<AccountSnapshot> {
+  const { info, slot } = await readSettledTrader(conn, trader, ex, payer, minContextSlot);
+  const t = decodeTrader(info.data);
+  const positions = new Map<number, number>();
+  for (const e of t.positions.entries) {
+    const lots = Number(e.value.baseLotPosition);
+    if (lots !== 0) positions.set(Number(e.key), lots);
+  }
+  return { slot, collateralUsd: Number(t.state.quoteLotCollateral) / 1e6, positions };
 }
 
 /** The settled position (signed base lots) in one market, collateral in USD, and the slot it was read at. */

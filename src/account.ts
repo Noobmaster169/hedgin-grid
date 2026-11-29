@@ -1,0 +1,50 @@
+/** The vault's settled trader on Phoenix: every market's position and the collateral, from one read. */
+export interface AccountSnapshot {
+  slot: number;
+  collateralUsd: number;
+  /** assetId → signed base lots; a market with no key holds no position. */
+  positions: Map<number, number>;
+}
+
+/** How long a snapshot serves later requests (at or below its slot) without a new read. */
+const FRESH_MS = 1_000;
+
+/**
+ * The one settled trader read the account's grids share. A read in flight serves every caller it satisfies
+ * (one asking for its slot or an earlier one); a snapshot under a second old serves a request at or below
+ * its slot. A failed read is never cached: each of its callers gets the error.
+ */
+export class AccountReader {
+  private inflight: { minSlot: number; p: Promise<AccountSnapshot> }[] = [];
+  private cached: { s: AccountSnapshot; at: number } | null = null;
+
+  constructor(
+    private readonly readFn: (minSlot: number) => Promise<AccountSnapshot>,
+    private readonly now: () => number = Date.now,
+  ) {}
+
+  read(minSlot: number): Promise<AccountSnapshot> {
+    const c = this.cached;
+    if (c && c.s.slot >= minSlot && this.now() - c.at < FRESH_MS) return Promise.resolve(c.s);
+    const shared = this.inflight.find((r) => r.minSlot >= minSlot);
+    if (shared) return shared.p;
+    // its age counts from when it was asked for: the chain may have moved on while it was read
+    const at = this.now();
+    const entry = { minSlot, p: this.readFn(minSlot) };
+    this.inflight.push(entry);
+    const done = () => void (this.inflight = this.inflight.filter((r) => r !== entry));
+    entry.p.then(
+      (s) => {
+        done();
+        if (!this.cached || s.slot >= this.cached.s.slot) this.cached = { s, at };
+      },
+      done,
+    );
+    return entry.p;
+  }
+
+  /** The newest snapshot read, or null before the first one. */
+  last(): AccountSnapshot | null {
+    return this.cached?.s ?? null;
+  }
+}
