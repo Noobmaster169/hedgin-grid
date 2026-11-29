@@ -768,6 +768,23 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 
+  it("while Close position runs on a failed resume, Stop answers that it is still starting and retries nothing behind it", async () => {
+    let reads = 0;
+    const { sol, second, chain } = await failedResume(async () => {
+      reads++;
+      throw new Error("connection terminated");
+    });
+    chain.move("SOL", 98);
+    const closing = second.mgr.closePosition("SOL");
+    expect(await second.mgr.stop(sol.id, {})).toEqual({ status: 409, error: "the grid is still starting up; try again in a moment" });
+    expect(await second.mgr.closePosition("SOL")).toEqual({ status: 409, error: "the grid is still starting up; try again in a moment" });
+    expect(await closing).toMatchObject({ side: "sell" });
+    expect(reads).toBe(0);
+    expect(chain.markets.SOL!.position).toBe(0);
+    expect(second.mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    second.mgr.close();
+  });
+
   it("one grid whose P&L cannot be computed is listed with none, its error stored once; the other grids are unaffected", async () => {
     const { mgr, store, chain } = await setup();
     const sol = (await mgr.start(cfg("SOL"))) as { id: number };

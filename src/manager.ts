@@ -50,7 +50,7 @@ export class GridManager {
 
   private create(symbol: string, stored: StoredGrid | null): Grid {
     const m = this.o.markets().find((x) => x.symbol === symbol);
-    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, failed: false, chain: null, viewError: null };
+    const g: Grid = { id: stored?.id ?? null, symbol, market: m ?? null, engine: null as unknown as Engine, feed: null, stored, liveExists: false, ending: false, waiting: null, resuming: false, closing: false, failed: false, chain: null, viewError: null, pushError: null };
     g.engine = new Engine(this.deps(g));
     return g;
   }
@@ -255,9 +255,9 @@ export class GridManager {
     };
   }
 
-  /** Its resume is waiting or in flight, or (a Start's grid) its engine holds no state yet. */
+  /** Its resume is waiting or in flight, its Close position as a failed resume is, or (a Start's grid) its engine holds no state yet. */
   private starting(g: Grid): boolean {
-    return g.waiting !== null || g.resuming || (!g.failed && g.engine.current() === null);
+    return g.waiting !== null || g.resuming || g.closing || (!g.failed && g.engine.current() === null);
   }
 
   async stop(id: number, opts: { close?: boolean }): Promise<{ ok: true; closed?: CloseResult } | { error: string; status: 404 | 409 }> {
@@ -294,6 +294,14 @@ export class GridManager {
    */
   live(): GridView[] {
     return this.grids.flatMap((g) => gridView(g, (m) => this.event(g, "error", m)) ?? []).sort((a, b) => a.id - b.id);
+  }
+
+  /** The state push could not build this grid's entry (its stored state is malformed): its event, once until the error changes. */
+  pushFailed(id: number, message: string): void {
+    const g = this.grids.find((x) => x.id === id);
+    if (!g || g.pushError === message) return;
+    g.pushError = message;
+    this.event(g, "error", `could not show the grid on the page: ${message}`);
   }
 
   private feedOf(symbol: string): MarketFeed | null {

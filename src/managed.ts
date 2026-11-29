@@ -47,6 +47,8 @@ export interface Grid {
   waiting: Promise<void> | null;
   /** Its resume (or a retry of it) is in flight. */
   resuming: boolean;
+  /** Its Close position (as a failed resume) is in flight: Stop and another Close answer "still starting up". */
+  closing: boolean;
   /**
    * Its resume finished and its engine holds no state: listed with its stored state, no feed, its market
    * held. Stop retries the resume; Close position closes the market through the engine and stops the row.
@@ -56,6 +58,8 @@ export interface Grid {
   chain: ChainDeps | null;
   /** The last error computing its view for the API (logged once until it changes). */
   viewError: string | null;
+  /** The last error building its entry of the state push (logged once until it changes). */
+  pushError: string | null;
 }
 
 export const OCCUPYING: readonly (GridState["status"] | undefined)[] = ["starting", "running", "halted"];

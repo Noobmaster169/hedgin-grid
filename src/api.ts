@@ -37,7 +37,7 @@ export interface BotState {
 
 /** Everything the API reads and acts through: `main` and the dev server build it from the same parts. */
 export interface ApiSources {
-  manager: Pick<GridManager, "live" | "allocated" | "start" | "stop" | "closePosition">;
+  manager: Pick<GridManager, "live" | "allocated" | "start" | "stop" | "closePosition"> & Partial<Pick<GridManager, "pushFailed">>;
   store: Pick<Store, "listGridSummaries" | "getGrid" | "fillsPage" | "events" | "pnlSnapshots">;
   accountId: number;
   account: Pick<AccountReader, "last" | "lastAt">;
@@ -56,20 +56,48 @@ const pushed = (g: GridView): LiveGrid => {
   const x = liveGrid(g);
   return { ...x, grid: { ...x.grid, fills: x.grid.fills.slice(-PUSH_FILLS) } };
 };
+const EMPTY_VIEW: GridView["view"] = { midTicks: null, positionLots: null, collateralUsd: null, at: null };
+const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+/**
+ * A grid whose push entry could not be built (its stored state is malformed): its config, status and market,
+ * no numbers, flagged `view-error`; the collections the page walks are empty. Null when not even its status and
+ * config can be read.
+ */
+function minimal(g: GridView): LiveGrid | null {
+  const s = g.state as Partial<GridState> | null | undefined;
+  if (!s || typeof s.status !== "string" || typeof s.config !== "object" || s.config === null) return null;
+  const grid = { config: s.config, status: s.status, market: s.market, resting: {}, fills: [], levelTicks: [] } as unknown as GridJson;
+  return { id: g.id, grid, pnl: null, margin: null, view: EMPTY_VIEW, log: [], note: "view-error" };
+}
+
+/** Each grid's entry is built on its own: one that throws is shown as `minimal` (or left out), its error logged once. */
+function pushedAll(src: ApiSources, views: GridView[]): LiveGrid[] {
+  return views.flatMap((g) => {
+    try {
+      return [pushed(g)];
+    } catch (e) {
+      src.manager.pushFailed?.(g.id, msg(e));
+      const m = minimal(g);
+      return m ? [m] : [];
+    }
+  });
+}
+
 /** A row of `GET /api/grids`. */
 export interface GridRow { id: number; grid: GridSummaryState; stoppedAt: number | null; pnl: GridPnl | null; margin?: GridMargin | null; view?: GridView["view"] }
 
 /** The alerts as of now: conditions from the grids and the stream, plus the open events. */
 export function alertList(src: ApiSources, views: GridView[] = src.manager.live()): Alert[] {
   const live = src.hub.live();
-  const grids = views.map((g) => ({ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason, resumeFailed: g.resumeFailed }));
+  // a grid whose stored state can't be read is left out of the conditions (its entry says why)
+  const grids = views.flatMap((g) => (g.state?.config && typeof g.state.status === "string" ? [{ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason ?? null, resumeFailed: g.resumeFailed }] : []));
   return src.alerts.list({ grids, stream: live.stream, streamSince: live.streamSince, now: (src.now ?? Date.now)() });
 }
 
 /** The full state push. Every margin figure comes from `margin.ts`: the grids' own and the account's totals. */
 export function botState(src: ApiSources): BotState {
   const views = src.manager.live();
-  const grids = views.map(pushed);
+  const grids = pushedAll(src, views);
   const collateralUsd = src.account.last()?.collateralUsd ?? null;
   const allocatedUsd = src.manager.allocated();
   const totals = accountMargin({ collateralUsd, allocatedUsd, margins: grids.map((g) => g.margin) });

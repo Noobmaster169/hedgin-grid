@@ -79,9 +79,19 @@ export async function retryResume(h: ResumeHost, g: Grid): Promise<void> {
 
 /**
  * Close position on a market whose grid is a failed resume: its engine (with no grid) cancels the market's
- * orders and closes the whole position. Once that is done the row is stored stopped and the market freed.
+ * orders and closes the whole position. Once that is done the row is stored stopped and the market freed. The
+ * grid is busy meanwhile: a Stop then would resume it behind the close.
  */
 export async function closeFailed(h: ResumeHost, g: Grid, symbol: string): Promise<CloseResult | { status: 400 | 409; error: string }> {
+  g.closing = true;
+  try {
+    return await closeNow(h, g, symbol);
+  } finally {
+    g.closing = false;
+  }
+}
+
+async function closeNow(h: ResumeHost, g: Grid, symbol: string): Promise<CloseResult | { status: 400 | 409; error: string }> {
   let r: CloseResult | { status: 400 | 409; error: string } = await g.engine.closePosition(symbol);
   if ("status" in r && r.status === 400) {
     // no position: its orders still rest (the engine cancels only before a close)

@@ -174,6 +174,28 @@ describe("the API's sources", () => {
     mgr.close();
   });
 
+  it("a grid whose push entry can't be built shows its config, status and market only, flagged view-error, its error logged once; the other grids are untouched", async () => {
+    const { src, mgr, store } = await api();
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    await mgr.start(cfg("BTC"));
+    const [v, w] = mgr.live();
+    // a stored state with no fills: the push's slice of its fills throws
+    const bad: GridView = { ...v!, state: { ...v!.state, fills: undefined as unknown as FillRecord[] } };
+    const manager = { live: () => [bad, w!], allocated: () => mgr.allocated(), pushFailed: (id: number, m: string) => mgr.pushFailed(id, m) } as unknown as ApiSources["manager"];
+    const s = botState({ ...src, manager });
+    expect(s.grids[0]).toEqual({ id: sol.id, grid: { config: v!.state.config, status: "running", market: v!.state.market, resting: {}, fills: [], levelTicks: [] }, pnl: null, margin: null, view: { midTicks: null, positionLots: null, collateralUsd: null, at: null }, log: [], note: "view-error" });
+    expect(s.grids[1]!.grid.config.symbol).toBe("BTC");
+    expect(s.grids[1]!.pnl).not.toBeNull();
+    botState({ ...src, manager });
+    await flush();
+    const errors = (await store.events(sol.id, { limit: 100 })).filter((e) => e.kind === "error");
+    expect(errors.map((e) => e.message)).toEqual([expect.stringMatching(/^could not show the grid on the page: /)]);
+    // no status or config to show: left out
+    const unreadable: GridView = { ...v!, state: { fills: undefined } as unknown as GridView["state"] };
+    expect(botState({ ...src, manager: { ...manager, live: () => [unreadable, w!] } as ApiSources["manager"] }).grids.map((g) => g.grid.config.symbol)).toEqual(["BTC"]);
+    mgr.close();
+  });
+
   it("each grid of the push carries the manager's note only when it has one", async () => {
     const { src, mgr } = await api();
     await mgr.start(cfg("SOL"));
