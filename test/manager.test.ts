@@ -386,6 +386,52 @@ describe("GridManager", () => {
     second.mgr.close();
   });
 
+  it("an unfinished start whose row its engine cannot take up is not kept: the next start tries the clearing again", async () => {
+    const store = new MemoryStore();
+    const create = store.createGrid.bind(store);
+    const load = store.loadGrids.bind(store);
+    let lose = true;
+    store.createGrid = async (...a) => {
+      const id = await create(...a);
+      if (lose) {
+        lose = false;
+        throw new Error("connection terminated");
+      }
+      return id;
+    };
+    // the orphan's stored state is one its engine cannot read: resume ends with no grid
+    store.loadGrids = async (...a) => (await load(...a)).map((r) => ({ ...r, state: { ...r.state, fills: 5 as unknown as GridState["fills"] } }));
+    const { mgr } = await setup({ store });
+    await mgr.start(cfg("SOL"));
+    const again = "a previous start on SOL did not finish and could not be cancelled yet; press Start again";
+    expect(await mgr.start(cfg("SOL"))).toEqual({ error: again });
+    expect(mgr.live()).toEqual([]);
+    // not held by an engine with no grid: the clearing is tried again, not "already running"
+    expect(await mgr.start(cfg("SOL"))).toEqual({ error: again });
+    mgr.close();
+  });
+
+  it("resumeAll whose closing of a second row fails raises the duplicate-grid alert and leaves it to the next start", async () => {
+    const first = await setup();
+    const { chain, store, accountId } = first;
+    const halted = { ...(buildGrid(CFG, SOL, 100.3, 1) as GridState), status: "halted" as const, haltKind: "position" as const, haltReason: "position changed", traderId: 7 };
+    const sync = { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 };
+    const old = await store.createGrid(accountId, halted, sync);
+    const running = (await first.mgr.start(cfg("SOL"))) as { id: number };
+    first.mgr.close();
+    const save = store.saveGrid.bind(store);
+    store.saveGrid = async (id, s, sy) => {
+      if (id === old) throw new Error("database down");
+      return save(id, s, sy);
+    };
+    const second = await setup({ chain, store });
+    await second.mgr.resumeAll();
+    expect(second.mgr.live().map((g) => [g.id, g.state.status])).toEqual([[running.id, "running"]]);
+    expect((await store.getGrid(old))!.state.status).toBe("halted");
+    expect(second.alerts).toEqual([`duplicate-grid: two grids were stored for SOL: #${old} could not be closed and is left out; closing it is retried at the next start (#${running.id} continues): database down`]);
+    second.mgr.close();
+  });
+
   it("a grid whose market left the refreshed list still cancels, reads its position and stops", async () => {
     let list = [SOL, BTC];
     const { chain, mgr } = await setup({ markets: () => list });
