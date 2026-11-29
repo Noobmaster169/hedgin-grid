@@ -73,12 +73,14 @@ export class PgStore implements Store {
     await liveGridRefused(state, () =>
       withTx(this.db, async (c) => {
         const n = cols.length;
-        const { rowCount } = await c.query(
-          `update grid set ${cols.map((x, i) => `${x.name} = ${x.sql(`$${i + 2}`)}`).join(", ")},
+        const { rowCount } = await c.query({
+          // the hot path's statements are named: each connection plans them once, not on every fill
+          name: "save-grid",
+          text: `update grid set ${cols.map((x, i) => `${x.name} = ${x.sql(`$${i + 2}`)}`).join(", ")},
              stopped_at = coalesce(stopped_at, case when $${n + 2}::text = 'stopped' then ${ts(`$${n + 3}`)} end)
            where id = $1`,
-          [id, ...cols.map((x) => x.value), state.status, Date.now()],
-        );
+          values: [id, ...cols.map((x) => x.value), state.status, Date.now()],
+        });
         if (rowCount !== 1) throw new Error(`no grid ${id}`);
         await writeOrders(c, id, before?.resting, keptResting(state));
         await insertFills(c, id, state, before?.fillKeys);
@@ -358,24 +360,30 @@ async function liveGridRefused<T>(s: GridState, fn: () => Promise<T>): Promise<T
   }
 }
 
-/** The grid's orders from `before` (all rewritten when unknown) to `after`. */
+/**
+ * The grid's orders from `before` (all rewritten when unknown) to `after`. A fill's change (one level gone,
+ * the counter level in) is one statement: the levels deleted and the levels written never overlap.
+ */
 async function writeOrders(c: Q, gridId: number, before: Record<number, Resting> | undefined, after: Record<number, Resting>): Promise<void> {
   const same = (a: Resting | undefined, b: Resting) => a !== undefined && a.side === b.side && a.priceTicks === b.priceTicks && a.remainingLots === b.remainingLots && a.counter === b.counter;
   if (before === undefined) await c.query("delete from grid_order where grid_id = $1", [gridId]);
-  else {
-    const gone = Object.keys(before).map(Number).filter((k) => !(k in after));
-    if (gone.length) await c.query("delete from grid_order where grid_id = $1 and level = any($2::int[])", [gridId, gone]);
-  }
+  const gone = before === undefined ? [] : Object.keys(before).map(Number).filter((k) => !(k in after));
+  const deleteGone = "delete from grid_order where grid_id = $1 and level = any($2::int[])";
   const changed = Object.entries(after).filter(([k, r]) => !same(before?.[Number(k)], r));
-  if (!changed.length) return;
-  await c.query(
-    `insert into grid_order (grid_id, level, side, price_ticks, remaining_lots, is_counter)
-     select $1, * from unnest($2::int[], $3::text[], $4::bigint[], $5::bigint[], $6::boolean[])
+  if (!changed.length) {
+    if (gone.length) await c.query(deleteGone, [gridId, gone]);
+    return;
+  }
+  await c.query({
+    name: "save-grid-orders",
+    text: `with gone as (${deleteGone})
+     insert into grid_order (grid_id, level, side, price_ticks, remaining_lots, is_counter)
+     select $1, * from unnest($3::int[], $4::text[], $5::bigint[], $6::bigint[], $7::boolean[])
      on conflict (grid_id, level) do update set side = excluded.side, price_ticks = excluded.price_ticks, remaining_lots = excluded.remaining_lots,
        is_counter = excluded.is_counter,
        placed_at = case when (grid_order.side, grid_order.price_ticks) is distinct from (excluded.side, excluded.price_ticks) then now() else grid_order.placed_at end`,
-    [gridId, changed.map(([k]) => Number(k)), changed.map(([, r]) => r.side), changed.map(([, r]) => r.priceTicks), changed.map(([, r]) => r.remainingLots), changed.map(([, r]) => r.counter)],
-  );
+    values: [gridId, gone, changed.map(([k]) => Number(k)), changed.map(([, r]) => r.side), changed.map(([, r]) => r.priceTicks), changed.map(([, r]) => r.remainingLots), changed.map(([, r]) => r.counter)],
+  });
 }
 
 /** The state's fills not in `known` (all when unknown); one already stored for the grid is skipped. */
@@ -384,13 +392,14 @@ async function insertFills(c: Q, gridId: number, s: GridState, known: Set<string
   const fresh = s.fills.map((f, i) => ({ f, seq: fillKey(f, i) })).filter(({ seq }) => !known?.has(seq));
   if (!fresh.length) return;
   const amounts = fresh.map(({ f }) => fillAmounts(market, f));
-  await c.query(
-    `insert into fill (grid_id, seq, signature, side, price_ticks, lots, via, counter_side, counter_price_ticks, quote_usd, fee_usd, found_since, at)
+  await c.query({
+    name: "save-grid-fills",
+    text: `insert into fill (grid_id, seq, signature, side, price_ticks, lots, via, counter_side, counter_price_ticks, quote_usd, fee_usd, found_since, at)
      select $1, seq, signature, side, price_ticks, lots, via, counter_side, counter_price_ticks, quote_usd, fee_usd, ${ts("found_since")}, ${ts("at")}
      from unnest($2::text[], $3::text[], $4::text[], $5::numeric[], $6::bigint[], $7::text[], $8::text[], $9::bigint[], $10::numeric[], $11::numeric[], $12::float8[], $13::float8[])
        as u(seq, signature, side, price_ticks, lots, via, counter_side, counter_price_ticks, quote_usd, fee_usd, found_since, at)
      on conflict (grid_id, seq) do nothing`,
-    [
+    values: [
       gridId,
       fresh.map((x) => x.seq),
       fresh.map(({ f }) => f.sig ?? null),
@@ -405,7 +414,7 @@ async function insertFills(c: Q, gridId: number, s: GridState, known: Set<string
       fresh.map(({ f }) => f.since ?? null),
       fresh.map(({ f }) => f.t),
     ],
-  );
+  });
 }
 
 const FILL_COLUMNS = `id, seq, signature, side, price_ticks, lots, via, counter_side, counter_price_ticks, ${ms("found_since")} as found_since, ${ms("at")} as at`;

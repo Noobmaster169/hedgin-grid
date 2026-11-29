@@ -31,7 +31,21 @@ export function openDb(url: string): Db {
   setParsers();
   // a database that does not answer fails the call instead of hanging it: a connect within 10 s, a query
   // within 30 s; keep-alive notices a connection whose network went away
-  const pool = new pg.Pool({ connectionString: url, connectionTimeoutMillis: 10_000, query_timeout: 30_000, keepAlive: true });
+  const pool = new pg.Pool({
+    connectionString: url,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 30_000,
+    keepAlive: true,
+    // Commits do not wait for the WAL flush. A commit is still atomic and still survives a crash of the bot
+    // process; only an operating-system or Postgres crash can lose the last fraction of a second of commits,
+    // and then the database is merely behind the chain, which is the case every book check already corrects
+    // (the position is the truth, and an order the database forgot is found resting at its level). Set on
+    // each new connection before the pool hands it out (a failure fails that connect), so it composes with
+    // a URL's own `options` (the tests' search_path)
+    onConnect: async (c) => {
+      await c.query("set synchronous_commit = off");
+    },
+  });
   // an idle client that loses its connection must not take the process down; the next query reports it.
   // A checked-out client needs its own listener (see `checkOut`)
   pool.on("error", () => {});

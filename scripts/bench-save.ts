@@ -27,6 +27,24 @@ try {
   const sync = { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 };
   const id = await store.createGrid(accountId, g, sync);
   const times: number[] = [];
+  // where a save's time goes: each statement's round trip, by its first words; the rest is JavaScript
+  const byStatement = new Map<string, number>();
+  let measuring = false;
+  const wrapped = new WeakSet<object>();
+  db.pool.on("acquire", (client) => {
+    if (wrapped.has(client)) return;
+    wrapped.add(client);
+    const c = client as unknown as { query: (...a: unknown[]) => unknown };
+    const query = c.query.bind(c);
+    c.query = (...a: unknown[]) => {
+      // the callback form (the pool's own `query`) is passed through untimed
+      if (!measuring || typeof a.at(-1) === "function") return query(...a);
+      const t0 = performance.now();
+      const q = a[0] as string | { name?: string; text: string };
+      const name = typeof q === "string" ? q.trim().split(/\s+/).slice(0, 3).join(" ") : (q.name ?? q.text.trim().split(/\s+/).slice(0, 3).join(" "));
+      return (query(...a) as Promise<unknown>).finally(() => byStatement.set(name, (byStatement.get(name) ?? 0) + performance.now() - t0));
+    };
+  });
   for (let i = 0; i < WARMUP + RUNS; i++) {
     // the price goes down a level and back up: each fill takes the order nearest the empty level
     const side = i % 2 === 0 ? "buy" : "sell";
@@ -37,9 +55,11 @@ try {
     const placed = r.actions.find((a) => a.kind === "place");
     g = { ...r.state, fills: [...r.state.fills, { t: Date.now(), side, priceTicks, lots: g.sizeLots, counter: placed && placed.kind === "place" ? { side: placed.side, priceTicks: placed.priceTicks } : null, sig: `bench${i}`, seq }] };
     const s = { ...sync, fillSlot: i + 1 };
+    measuring = i >= WARMUP;
     const t0 = performance.now();
     await store.saveGrid(id, g, s);
-    if (i >= WARMUP) times.push(performance.now() - t0);
+    if (measuring) times.push(performance.now() - t0);
+    measuring = false;
   }
   const { rows } = await db.pool.query("select (select count(*)::int from fill where grid_id = $1) as fills, (select count(*)::int from grid_order where grid_id = $1) as orders", [id]);
   // for comparison: the cost of any transaction on this connection (begin, one statement, commit)
@@ -60,6 +80,10 @@ try {
   };
   show("saveGrid (fill-sized)", times);
   show("bare one-row transaction", bare);
+  const total = times.reduce((a, b) => a + b, 0);
+  const inSql = [...byStatement.values()].reduce((a, b) => a + b, 0);
+  for (const [name, ms] of [...byStatement].sort((a, b) => b[1] - a[1])) console.log(`  ${(ms / RUNS).toFixed(2)} ms/save  ${name}`);
+  console.log(`  ${((total - inSql) / RUNS).toFixed(2)} ms/save  outside the statements (JavaScript)`);
   console.log(`stored: ${rows[0].fills} fills, ${rows[0].orders} resting orders`);
 } finally {
   await db.close();
