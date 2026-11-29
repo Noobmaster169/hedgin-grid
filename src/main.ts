@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PublicKey } from "@solana/web3.js";
@@ -9,8 +9,7 @@ import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
 import { createCtx } from "./ctx.js";
 import { Engine, type EngineDeps } from "./engine.js";
-import type { GridState } from "./grid.js";
-import type { SyncMarks } from "./store/store.js";
+import { readGridFile, writeGridFile } from "./gridFile.js";
 import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
 import { Alerts } from "./alerts.js";
 import { CheckScheduler, LiveHub } from "./live.js";
@@ -101,11 +100,7 @@ async function main() {
     readBook: (s, id, minSlot) => meter.withPurpose("book-check", () => readBook(conn, book(s), id, minSlot)),
     readPosition: (s, minSlot) => meter.withPurpose("position", () => readPosition(conn, trader, ex, ctx.signer.publicKey, marketOf(s).assetId, minSlot)),
     // the grid and the engine's sync marks in one file, replaced whole (the store takes over in the next step)
-    save: async (grid, sync) => {
-      mkdirSync(config.dataDir, { recursive: true });
-      writeFileSync(`${gridFile}.tmp`, JSON.stringify({ grid, sync }, null, 1));
-      renameSync(`${gridFile}.tmp`, gridFile);
-    },
+    save: async (grid, sync) => writeGridFile(gridFile, grid, sync),
     load: async () => readGridFile(gridFile),
     log: (l) => console.log(`${new Date(l.t).toISOString()} [${l.kind}] ${l.msg}`),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -228,17 +223,6 @@ async function main() {
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-}
-
-const NO_MARKS: SyncMarks = { checkedSlot: 0, txSlot: 0, fillSlot: 0, lastLookAt: 0 };
-
-/** `{ grid, sync }`, or the bare grid (or null) an older version saved: that one loads with zero marks. */
-function readGridFile(file: string): { state: GridState; sync: SyncMarks } | null {
-  if (!existsSync(file)) return null;
-  const j = JSON.parse(readFileSync(file, "utf8")) as { grid: GridState | null; sync?: SyncMarks } | GridState | null;
-  if (!j) return null;
-  if ("config" in j) return { state: j, sync: NO_MARKS };
-  return j.grid ? { state: j.grid, sync: { ...NO_MARKS, ...j.sync } } : null;
 }
 
 main().catch((e) => {

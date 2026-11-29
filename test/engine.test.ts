@@ -931,16 +931,18 @@ describe("Engine", () => {
 
   it("the sync marks survive a restart: a stream fill at or before the saved checked slot is dropped", async () => {
     const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
-    const { x, deps } = fakeExchange({ saved: { ...g, traderId: 7 }, sync: { checkedSlot: 500, txSlot: 450, fillSlot: 400, lastLookAt: 123 } });
+    const { x, deps } = fakeExchange({ saved: { ...g, traderId: 7 }, sync: { checkedSlot: 500, txSlot: 450, fillSlot: 470, lastLookAt: 123 } });
     x.book = Object.values(g.resting).map((r) => ({ side: r.side, priceTicks: r.priceTicks, remainingLots: r.remainingLots }));
+    x.fill(T(99), "downtime:0"); // filled while the process was down: the first check finds it
     const e = new Engine(deps);
     await e.resume();
-    expect(x.bookMinSlots[0]).toBe(450);
-    expect(e.state().sync).toMatchObject({ checkedSlot: 500, txSlot: 450 });
+    expect(x.bookMinSlots[0]).toBe(470); // fillSlot, above txSlot
+    expect(x.missed).toEqual([[1, 123]]); // since the saved last look
+    expect(e.state().sync).toMatchObject({ checkedSlot: 500, txSlot: 450, fillSlot: 470 });
     x.placed = [];
-    await e.onFill({ ...x.fill(T(99), "s1:0"), slot: 480 });
+    await e.onFill({ ...x.fill(T(98), "s1:0"), slot: 480 });
     expect(x.placed).toEqual([]);
-    expect(e.state().grid?.e).toBe(10);
+    expect(e.state().grid?.e).toBe(9);
     expect(x.sync.checkedSlot).toBe(500);
   });
 
@@ -972,7 +974,7 @@ describe("Engine", () => {
     const { deps } = fakeExchange({ saved: { ...g, status: "stopped", traderId: 7, fills } });
     const e = new Engine(deps);
     await e.resume();
-    expect(e.state().grid?.fills.map((f) => f.seq)).toEqual(["stream:abc:0", "book:6:1", "kept:0"]);
+    expect(e.state().grid?.fills.map((f) => f.seq)).toEqual(["stream:5:0", "book:6:1", "kept:0"]);
   });
 
   it("two saves requested back to back reach the store one after the other, the second with the newer state", async () => {
@@ -1024,5 +1026,69 @@ describe("Engine", () => {
     const r = await e.stop({ close: true });
     expect(r.closed).toMatchObject({ side: "sell", lots: SIZE });
     expect(x.saved?.status).toBe("stopped");
+  });
+
+  it("a stop price during a store outage is tried at most once every 30 s, and completes once the store is back", async () => {
+    const { x, deps } = fakeExchange();
+    let now = 1_000_000;
+    deps.now = () => now;
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    await e.onFill(x.fill(T(99), "s1:0"));
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    const cancels = x.cancels;
+    for (let i = 0; i < 10; i++) {
+      e.onPrice("SOL", T(87));
+      await e.check(); // lets the queued stop run
+      now += 1_000;
+    }
+    expect(x.cancels).toBe(cancels + 1);
+    expect(x.alerts).toHaveLength(1);
+    expect(x.closes).toEqual([]);
+    expect(e.state().grid?.status).toBe("running");
+    now += 30_000;
+    deps.save = save;
+    e.onPrice("SOL", T(87));
+    await e.check();
+    expect(e.state().grid?.status).toBe("stopped");
+    expect(x.saved?.status).toBe("stopped");
+    expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+    expect(x.position).toBe(0);
+  });
+
+  it("resume of a 'starting' grid cancels its orders even when the save fails", async () => {
+    const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
+    const { x, deps } = fakeExchange({ saved: { ...g, status: "starting", traderId: null } });
+    x.book = Object.values(g.resting).map((r) => ({ side: r.side, priceTicks: r.priceTicks, remainingLots: r.remainingLots }));
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    const e = new Engine(deps);
+    await e.resume();
+    expect(x.cancels).toBe(1);
+    expect(x.book).toEqual([]);
+    expect(e.state().grid?.status).toBe("halted");
+    expect(x.logs.join("\n")).toMatch(/database down/);
+  });
+
+  it("a check whose save fails raises no missed-fills alert: the next check reports them once", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    x.fill(T(99), "missed:0");
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    await e.check();
+    expect(x.missed).toEqual([]);
+    expect(x.logs.filter((l) => /stream missed/.test(l))).toHaveLength(0);
+    deps.save = save;
+    await e.check();
+    expect(x.missed).toHaveLength(1);
+    expect(x.logs.filter((l) => /stream missed/.test(l))).toHaveLength(1);
   });
 });

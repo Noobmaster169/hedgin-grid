@@ -2,7 +2,7 @@ import { closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
 import { startRisk } from "./risk.js";
-import type { SyncMarks } from "./store/store.js";
+import { type SyncMarks, fillKey } from "./store/store.js";
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */
 export interface EngineDeps {
@@ -61,6 +61,8 @@ const RECHECK_MS = 2_000;
 const PLACE_PER_TX = 4;
 /** Further attempts at the market close after a stop price, when the first one fails. */
 const STOP_CLOSE_RETRIES = 3;
+/** After a stop-price attempt failed, trades beyond the stop are ignored this long before it is tried again. */
+const STOP_RETRY_MS = 30_000;
 /** Transactions of one batch of placements sent at the same time. */
 const PLACE_CONCURRENCY = 4;
 type PlaceResult = Awaited<ReturnType<EngineDeps["place"]>>;
@@ -95,6 +97,10 @@ export class Engine {
   private pending = new Set<Promise<void>>();
   /** A stop price was reached and its stop is queued or running. */
   private stopping = false;
+  /** A stop-price attempt failed: no new one starts before this time (ms). */
+  private stopRetryAt = 0;
+  /** What a book check found, reported (alert, log line) only once the check's save is committed. */
+  private unreported: (() => void)[] = [];
 
   constructor(private readonly deps: EngineDeps) {}
 
@@ -183,6 +189,9 @@ export class Engine {
     const next = this.saving.then(async () => {
       if (!this.grid) return;
       await this.deps.save(this.grid, this.marks());
+      const reports = this.unreported;
+      this.unreported = [];
+      for (const report of reports) report();
       this.deps.changed?.();
     });
     this.saving = next.catch(() => undefined);
@@ -288,6 +297,7 @@ export class Engine {
       this.fillSlot = 0;
       this.lastTicks = null;
       this.stopping = false;
+      this.stopRetryAt = 0;
       this.checkedSlot = 0;
       this.lastLookAt = this.deps.now();
       try {
@@ -381,7 +391,8 @@ export class Engine {
     this.lastTicks = priceTicks;
     if (g.status !== "running" || this.stopping) return;
     const by = stopTrigger(g.config, priceTicks * usdPerTick(g.market));
-    if (!by) return;
+    // a failed attempt (the store down, the chain unreachable) is not repeated on every trade
+    if (!by || this.deps.now() < this.stopRetryAt) return;
     this.stopping = true;
     void this.run(async () => {
       try {
@@ -389,6 +400,7 @@ export class Engine {
           const at = this.price(priceTicks);
           this.log("stop", `STOP PRICE reached: ${symbol} traded at ${at}, ${by === "stop-below" ? "at or below" : "at or above"} the stop. Stopping the grid and closing its position.`);
           const r = await this.stopNow({ close: true }, by);
+          this.stopRetryAt = 0;
           let c = r.closed;
           // a fast market is when a stop fires and when a capped close misses: try again from a fresh book.
           // Never after "may still land": that one may yet close the position by itself
@@ -401,7 +413,8 @@ export class Engine {
           this.deps.alert?.("stop-triggered", `Stop price reached: ${symbol} traded at ${at}. The grid was stopped and its orders cancelled.${outcome}`);
         }
       } catch (e) {
-        this.log("error", `stop at the stop price failed: ${msg(e)}. The grid may still be running: press Stop.`);
+        this.stopRetryAt = this.deps.now() + STOP_RETRY_MS;
+        this.log("error", `stop at the stop price failed: ${msg(e)}. The grid may still be running: press Stop (tried again on the next trade beyond the stop after ${STOP_RETRY_MS / 1000} s).`);
         this.deps.alert?.("stop-triggered", `Stop price reached on ${symbol}, but stopping failed: ${msg(e)}. Press Stop.`);
       } finally {
         this.stopping = false;
@@ -542,6 +555,7 @@ export class Engine {
         // nothing the check found is kept or acted on: the next check finds it again
         this.grid = prev.grid;
         this.setMarks(prev.marks);
+        this.unreported = [];
         throw e;
       }
       const places = r.actions.filter((a) => a.kind === "place").length;
@@ -553,7 +567,10 @@ export class Engine {
     }
   }
 
-  /** Takes a book check's result as the grid's state, booking the fills and partial fills it found. */
+  /**
+   * Takes a book check's result as the grid's state, booking the fills and partial fills it found. The
+   * missed-fills alert and log line wait for the next committed save (`unreported`).
+   */
   private absorb(g: GridState, state: GridState, slot: number) {
     this.checkedSlot = Math.max(this.checkedSlot, slot);
     this.grid = state;
@@ -572,12 +589,15 @@ export class Engine {
     }
     if (state.e === g.e) return;
     const m = missedFills(g, state, t);
-    this.deps.missedFills?.(m.records.length, since);
+    const n = m.records.length;
     this.grid = { ...this.grid, roundTrips: this.grid.roundTrips + m.roundTrips, spreadUsd: this.grid.spreadUsd + m.spreadUsd, cashUsd: (this.grid.cashUsd ?? 0) + m.cashUsd, feesUsd: (this.grid.feesUsd ?? 0) + m.feesUsd };
     // missedFills visits the levels one by one from the old empty level towards the new one
     const down = state.e < g.e;
     this.addFills(m.records.map((r, i) => ({ ...r, since, seq: `book:${t}:${down ? g.e - 1 - i : g.e + 1 + i}` })));
-    this.log("check", `book check: fills the stream missed, grid moved from level ${g.e} to ${state.e}`);
+    this.unreported.push(() => {
+      this.deps.missedFills?.(n, since);
+      this.log("check", `book check: fills the stream missed, grid moved from level ${g.e} to ${state.e}`);
+    });
   }
 
   /**
@@ -619,9 +639,10 @@ export class Engine {
         if (g.status === "starting" || (g.status === "running" && g.traderId === null)) {
           // the process stopped during Start: its orders were never tracked
           this.grid = { ...g, status: "halted", haltKind: "startup", haltReason: "the process stopped while the grid was starting; its orders were cancelled" };
-          await this.save();
           this.log("halt", `HALT: ${this.grid.haltReason}`);
+          // cancelled first: Start's orders must come off even when the store is down
           await this.cancelAll(g.config.symbol);
+          await this.save().catch((e) => this.log("error", `could not save the halted grid: ${msg(e)}`));
           return;
         }
         if (g.status === "running") this.log("start", `resumed ${g.config.symbol} grid at level ${g.e}`);
@@ -635,7 +656,7 @@ export class Engine {
   }
 }
 
-/** Records saved before every record had a `seq` get one, from what they hold and their place in the list. */
-const withSeqs = (fills: FillRecord[]): FillRecord[] => fills.map((f, i) => (f.seq ? f : { ...f, seq: `${f.via ?? "stream"}:${f.sig ?? f.t}:${i}` }));
+/** Records saved before every record had a `seq` get the store's fallback key (`fillKey`), once: it is kept from then on. */
+const withSeqs = (fills: FillRecord[]): FillRecord[] => fills.map((f, i) => (f.seq ? f : { ...f, seq: fillKey(f, i) }));
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
