@@ -182,6 +182,20 @@ Look for:
 - the page at `http://127.0.0.1:8788` shows the grid running with the same P&L as before, and the RPC page
   shows the old usage history.
 
+Then compare the bot's margin figures with Phoenix's own, right after the bot is up:
+
+```
+npm run check-margin
+```
+
+It reads the bot's `/api/state` and Phoenix's public trader view and prints the collateral, equity, initial,
+maintenance and cancel margin and the grid's initial margin side by side; it sends nothing. Look for: exit 0 and
+the last line `ok: every checked figure is within tolerance`. A row marked `FAIL` means one of the bot's
+assumptions about Phoenix's margin rules is wrong, or (for the margin rows) a position or resting orders the bot
+does not count as Phoenix does (orders on a market with no grid, a position held on the grid's market from before
+the grid). The grid keeps trading either way; Phoenix's figures are the ones that count. Note the failing row
+and tell the developer before starting a second grid on the bot's Free figure.
+
 Keep `data/grid.json`, `data/grid.before-cutover.json` and `data/rpc-usage.jsonl`. They are the way back.
 
 ## 7. Going back

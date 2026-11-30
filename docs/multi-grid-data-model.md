@@ -489,8 +489,9 @@ A one-off import, run once with the bot stopped (its orders stay on the book):
 | alerts and log lines in memory | not moved: the previous version lost them on any restart |
 
 An imported grid's `cash_usd` and `fees_usd` are carried over as totals: they cannot be re-derived from
-its imported `fill` rows, because the file keeps only its last 500 fills. A grid with no margin budget gets
-twice the initial margin Phoenix reserves for it at the mark, rounded up to a dollar.
+its imported `fill` rows, because the file keeps only its last 500 fills. A running or halted grid gets the
+margin budget the owner gives with `--budget <usd>`, refused (nothing written) when it is below the margin the grid
+needs or puts its estimated liquidation price inside its range: Start's own rules.
 
 The bot then starts against the database, loads the grid with the status it was imported with, and its
 first book check confirms the import against the chain. `import-json --reset` (a dry count) and

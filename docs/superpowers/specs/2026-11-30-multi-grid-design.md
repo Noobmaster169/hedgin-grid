@@ -212,29 +212,34 @@ All of it is `src/margin.ts`, one pure module the bot and the page both import.
 
 - **Budget left** is what a grid would be worth if its budget were its own account: budget − fees +
   funding + the fills' quote + inventory × price (the budget plus the grid's total P&L).
-- **Set aside** (`allocatedUsd`) is the budget left of every starting, running and halted grid.
-- **Equity** is the collateral plus Phoenix's own unrealised P&L of the positions on the grids' markets
-  (each position's virtual quote + its lots at the grid's price), from the settled account read.
+- **Set aside** (`allocatedUsd`) is the budget left of every starting, running and halted grid, plus the
+  initial margin of every position on a market with no such grid (`outsideMarginUsd`, at Phoenix's mark ÷ max
+  leverage).
+- **Equity** is the collateral plus Phoenix's own unrealised P&L of every position (each position's virtual
+  quote + its lots at the price: the grid's price on a grid's market, Phoenix's mark elsewhere), from the
+  settled account read.
 - **Free** is equity − set aside. A grid's own trading moves its budget left and the equity by the same
-  amount, so free does not move with it.
+  amount, so free does not move with it. While a position outside the grids cannot be priced, equity and free
+  are not known: the page shows `--`, Start is refused and `over-allocated` is not raised.
 - **At Start** (`startCheck`), before anything on the market is touched: the market's margin rules must be
   known; the worst side must fit Phoenix's top leverage tier; the budget must fit free (to the cent); the
   budget must cover the margin the grid needs (each side's worst case at the higher of the price and that
   side's average order price ÷ max leverage); the grid's budget liquidation prices (each side with every
   order filled, budget left = that position's maintenance margin at the market's maintenance fraction)
   must lie outside its range; and a stop price must lie inside them. While every grid stays inside its own
-  budget liquidation prices, free ≥ 0 and no position is held outside the grids, the account should be
-  above maintenance, so Phoenix's real liquidation should be at or beyond those prices. This rests on the
+  budget liquidation prices, free ≥ 0 and any position outside the grids stays within the margin set aside
+  for it, the account should be above maintenance, so Phoenix's real liquidation should be at or beyond those prices. This rests on the
   bot's reading of Phoenix's margin rules (unrealised profit counted in full, maintenance from Phoenix's
-  published risk factors); `scripts/check-margin.ts` compares it with Phoenix's own figures, which are the
-  ones that count.
+  published risk factors); `npm run check-margin` compares it with Phoenix's own figures, which are the ones
+  that count.
 - **The account guard** runs after every good account read, after each book check, and when a trade moves
   a grid's P&L by more than 1 % of its budget; it waits while any grid's book check or resume is in flight
   (up to 60 s). It raises alerts that clear by themselves: `over-allocated` (free below −1 cent),
   `margin-low` (equity below 1.25 × the estimated cancel margin, three quarters of the initial margin
   Phoenix reserves for the grids) and `grid-over-budget` (a grid's budget left below its inventory's
   maintenance margin, which is exactly its budget liquidation price). It does not stop anything by itself:
-  which grid to stop is the operator's call, and each grid's own stop prices are the automatic control.
+  which grid to stop is the operator's call, and each grid's own stop prices are the automatic control, a
+  halted grid's included (except after a halt caused by the position changing outside the grid).
 - A halt for "position changed outside the grid" stays per market. A liquidation shows up that way on
   every market it touched.
 
@@ -342,7 +347,8 @@ depart from this document or settle what it left open. The body above is correct
 
 - **Equity is Phoenix's own bookkeeping, and free = equity − set aside.** The plan had set aside = budget +
   matched profit − fees + funding, and free = collateral − set aside, which assumed realised P&L lands in the
-  collateral. Instead equity = collateral + each grid market's virtual quote + lots × price (from the settled
+  collateral. Instead equity = collateral + each grid market's virtual quote + lots × price (and, since the
+  final review, every other position's at Phoenix's mark: see below) (from the settled
   account read), set aside = the grids' budgets left, free = equity − set aside. A grid's trading moves both
   by the same amount, so free does not move with it. Start's funds check uses the same equity. To be
   confirmed on the live account by `scripts/check-margin.ts`.
@@ -402,5 +408,32 @@ depart from this document or settle what it left open. The body above is correct
 - **Funding** is read from Phoenix's funding history at most once a minute for the whole account, stored as
   one row per market and hour, and summed per grid since its start.
 - **The import can be undone for a second cutover**: `npm run import-json -- --reset` counts, and
-  `-- --reset --yes-delete` deletes, the vault's records (see `docs/cutover.md`). An imported grid with no
-  budget gets twice its initial margin at the mark, rounded up to a dollar.
+  `-- --reset --yes-delete` deletes, the vault's records (see `docs/cutover.md`).
+- **Positions outside the grids count** (final review). A position on a market with no starting, running or
+  halted grid (one kept after its grid stopped, or one opened by hand) was left out of equity and margin, so
+  free grew by a stopped grid's budget left while its kept loss vanished, and a Start could take money the
+  account did not have. Now its gain or loss at Phoenix's mark price is in the equity and its initial margin is
+  set aside (and in the account's margins): free = equity − the grids' budgets left − that margin.
+  Phoenix's public marks are read only while such a position exists, at most once every 30 s, off every grid's
+  path; a Start waits at most 5 s for a read in flight, and values a position on its own market at its start
+  mark. A position that cannot be priced makes equity and free unknown (null in the push), refuses Start and
+  silences `over-allocated`. `check-margin` compares the account rows again.
+- **A halted grid's stop prices apply** (final review). A halt (Phoenix cancelling the account's orders below
+  its cancel margin, say) used to leave the stop prices unwatched in exactly the drawdown they were set for.
+  After a book, order or startup halt, a trade beyond a stop closes the grid's part of the position at market
+  (from a fresh read relative to its base position, with the running stop's retries; its orders cancelled
+  first only when the halt's cancel had failed) and stores the grid stopped. Unlike a running grid's stop it is
+  stored stopped only once the close went through, so a failed close leaves it halted and owed (tried again by a
+  trade beyond the stop after 30 s, 150 s after a close that may still land). After a halt caused by the
+  position changing outside the grid the bot closes nothing and raises one alert per stop side.
+- **A halt whose cancel-all fails** (final review) is tried three more times, 2 s apart; still failing, its
+  stored reason ends with `(its orders could NOT be cancelled: press Stop to cancel them)` and its alert says
+  the orders may still be on the book.
+- **The import's budget is the owner's** (final review): `npm run import-json -- --budget <usd>` is required for
+  a running or halted grid, and Start's two budget rules (margin needed, liquidation price outside the range,
+  `budgetProblem`) refuse a budget before anything is written. The earlier rule, twice the initial margin at
+  the mark, left the rest of the vault free and the old grid's estimated liquidation a dollar outside its range.
+- **A supervisor restarts the bot** (final review): `npm run supervise` starts it again after a crash, a lost
+  lock (exit 1) or a database unreachable at startup (exit 3, which was 2), with a 5–60 s backoff; it stops on
+  exit 0 (asked to stop) and 2 (configuration, vault access, another process on the vault). Without it a
+  database outage that cost the lock left every grid's orders resting unmanaged.
