@@ -81,6 +81,26 @@ describe("Meter", () => {
     expect(again.report("1h").totals.costUsd).toBeCloseTo(m.report("1h").totals.costUsd, 12);
   });
 
+  it("a flush drops from memory the minutes older than 31 days (the stored rows stay)", async () => {
+    const sink = storeSink();
+    const c = clock();
+    const t0 = c.now();
+    const m = new Meter({ sink, pricing: PRICING, now: c.now });
+    m.record("getAccountInfo", 1, 100, "book-check");
+    c.advance(61_000);
+    await m.flush();
+    expect(m.report("30d").since).toBe(t0);
+    c.advance(31 * 86_400_000 - 120_000); // the first minute is still within 31 days
+    m.record("getSlot", 1, 10);
+    await m.flush();
+    expect(m.report("30d").since).toBe(t0);
+    c.advance(120_000);
+    await m.flush();
+    expect(m.report("30d").since).toBeGreaterThan(t0);
+    expect(m.report("30d").totals.calls).toBe(1);
+    expect((await sink.since(0)).some((r) => r.minute === t0)).toBe(true);
+  });
+
   it("flush does not write the current, unfinished minute twice", async () => {
     const sink = storeSink();
     const c = clock();

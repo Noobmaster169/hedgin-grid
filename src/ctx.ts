@@ -74,17 +74,31 @@ export function settleOf(out: TxOutcome, at: number): TxSettle | null {
  * `sent` after signing and before the first byte goes out; if that write fails nothing is sent and the
  * outcome is a failure with no signature (certainly not landed). Once settled, the outcome is queued as
  * a write (never waited for, never thrown). Without a tag or a log nothing is recorded.
+ * `maySend` is asked again in the hook, the last moment before the bytes go out (before the row is written and
+ * after it): once false, nothing is sent and the outcome is the refusal `createCtx` gives without the lock (a row
+ * already written is settled failed).
  */
-export async function recordedSend(send: (onSigned?: SendCtx["onSigned"]) => Promise<TxOutcome>, tag: TxTag | null, log: TxLog | null, now: () => number): Promise<TxOutcome> {
-  if (!tag || !log) return send();
+export async function recordedSend(send: (onSigned?: SendCtx["onSigned"]) => Promise<TxOutcome>, tag: TxTag | null, log: TxLog | null, now: () => number, maySend: () => boolean = () => true): Promise<TxOutcome> {
+  const recording = tag !== null && log !== null;
   let unrecorded: unknown = null;
   let signed: string | null = null;
+  let refused = false;
+  const refuse = () => {
+    refused = true;
+    throw new Error(NOT_HOLDING_LOCK);
+  };
   const onSigned: SendCtx["onSigned"] = async ({ signature, computeUnits, microLamports, fast }) => {
+    if (!maySend()) refuse();
+    if (!recording) return;
     try {
-      await log.sent({ gridId: tag.gridId, kind: tag.kind, signature, levels: tag.levels, fast, computeUnits, microLamports, sentAt: now() });
+      await log!.sent({ gridId: tag!.gridId, kind: tag!.kind, signature, levels: tag!.levels, fast, computeUnits, microLamports, sentAt: now() });
     } catch (e) {
       unrecorded = e;
       throw e;
+    }
+    if (!maySend()) {
+      log!.settled(signature, { status: "failed", error: NOT_HOLDING_LOCK, at: now() });
+      refuse();
     }
     signed = signature;
   };
@@ -92,13 +106,15 @@ export async function recordedSend(send: (onSigned?: SendCtx["onSigned"]) => Pro
   try {
     out = await send(onSigned);
   } catch (e) {
+    if (refused) return { kind: "failed", error: NOT_HOLDING_LOCK };
     if (unrecorded !== null) return { kind: "failed", error: `not sent: could not record the transaction: ${errText(unrecorded)}` };
     // recorded and maybe sent, then the send itself threw: what became of it is not known
-    if (signed !== null) log.settled(signed, { status: "unknown", error: errText(e), at: now() });
+    if (signed !== null) log!.settled(signed, { status: "unknown", error: errText(e), at: now() });
     throw e;
   }
+  if (!recording) return out;
   const settle = settleOf(out, now());
-  if (settle && "signature" in out && out.signature === signed) log.settled(out.signature, settle);
+  if (settle && "signature" in out && out.signature === signed) log!.settled(out.signature, settle);
   return out;
 }
 
@@ -173,7 +189,7 @@ export function createCtx(configPath: string, envPath: string, usage: UsageSink,
     // land, and its book check repairs once sending resumes
     send: async (req, tag) =>
       maySend()
-        ? meter.withPurpose(purposeOf(req.label), () => recordedSend((onSigned) => sendTx({ io, signer, dryRun: false, hot, onSigned }, req), tag, txs, Date.now))
+        ? meter.withPurpose(purposeOf(req.label), () => recordedSend((onSigned) => sendTx({ io, signer, dryRun: false, hot, onSigned }, req), tag, txs, Date.now, maySend))
         : { kind: "failed", error: NOT_HOLDING_LOCK },
   };
 }

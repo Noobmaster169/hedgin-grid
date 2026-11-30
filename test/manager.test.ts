@@ -205,6 +205,8 @@ describe("GridManager", () => {
       await flush();
       expect(grid(mgr, "SOL")!.state.e).toBe(9);
       expect(alerts.filter((a) => MISSED.test(a))).toEqual([expect.stringContaining("found 1 fill on SOL the fill stream did not report")]);
+      // the delay is the configured book check interval (300 s here)
+      expect(alerts.find((a) => MISSED.test(a))).toMatch(/the grid stays correct through book checks \(up to 5 min late\)\.$/);
       expect(printed.filter((l) => l.includes(SKIPPED))).toEqual([]);
       mgr.close();
     });
@@ -710,10 +712,13 @@ describe("transactions left open at startup", () => {
     second.mgr.close();
   });
 
-  /** SOL left with a young transaction the lookup does not find; a new process (markets SOL, BTC, ETH) looks it up. */
+  /**
+   * SOL left with a young transaction the lookup does not find (sent 149 s ago: it can land for one more second, so
+   * its grid waits the 2 s floor); a new process (markets SOL, BTC, ETH) looks it up.
+   */
   async function waiting() {
     const left = await stopped();
-    await left.leave("young", 10_000);
+    await left.leave("young", 149_000);
     const second = await setup({ chain: left.chain, store: left.store, markets: () => [SOL, BTC, ETH] });
     await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => null));
     const reads = { SOL: left.chain.markets.SOL!.bookReads, BTC: left.chain.markets.BTC!.bookReads };
@@ -721,6 +726,25 @@ describe("transactions left open at startup", () => {
   }
   /** The 2 s wait of the waiting grid (and any feed's early check due then). */
   const fireWait = (second: Awaited<ReturnType<typeof setup>>) => second.timers.fire(2_000);
+
+  it("a grid whose unknown transaction was sent 10 s ago resumes once it can no longer land, 140 s after startup, not 2 s", async () => {
+    const left = await stopped();
+    await left.leave("young", 10_000);
+    const second = await setup({ chain: left.chain, store: left.store });
+    await second.mgr.settleOpenTxs(async (sigs) => sigs.map(() => null));
+    expect(second.printed.find((l) => l.includes("looked up"))).toMatch(/1 grid with one still unknown: checked once it can no longer land, in 140 s/);
+    const reads = left.chain.markets.SOL!.bookReads;
+    await second.mgr.resumeAll();
+    second.timers.fire(2_000);
+    await flush();
+    expect(left.chain.markets.SOL!.bookReads).toBe(reads);
+    expect(second.mgr.live().find((g) => g.state.config.symbol === "SOL")!.note).toBe("resuming");
+    second.timers.fire(140_000);
+    await flush();
+    expect(left.chain.markets.SOL!.bookReads).toBe(reads + 1);
+    expect(second.mgr.live().find((g) => g.state.config.symbol === "SOL")!.note).toBeUndefined();
+    second.mgr.close();
+  });
 
   it("not found and young: stays unknown; its grid resumes 2 s later off the queue while the others run at once", async () => {
     const { chain, store, accountId, sol, second, reads } = await waiting();
@@ -938,6 +962,7 @@ describe("the account watch", () => {
       stream: "live",
       streamSince: 0,
       now: 0,
+      bookCheckSeconds: 300,
     });
 
   it("free does not move when the grid trades or the price moves (Phoenix realising at average cost, the grid at the spread); equity is Phoenix's own", async () => {

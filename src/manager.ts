@@ -29,7 +29,7 @@ export class GridManager {
   private streamStatus: StreamStatus = "connecting";
   private resuming = false;
   private closed = false;
-  /** By grid id, what `settleOpenTxs` found: its highest confirmed slot, and whether a transaction is still unknown. */
+  /** By grid id, what `settleOpenTxs` found: its highest confirmed slot, whether a transaction is still unknown, and how long it waits. */
   private found: Found = new Map();
 
   /** The account guard, funding rows and P&L snapshots (`watch.ts`). */
@@ -181,7 +181,7 @@ export class GridManager {
     this.grids.push(...gs);
     const late = gs.filter((g) => found.get(g.id!)?.unknown);
     // marked waiting before the others' resume is awaited: never listed with no state and not waiting
-    const waits = late.map((g) => resumeLate(this.resumeHost(), g));
+    const waits = late.map((g) => resumeLate(this.resumeHost(), g, found.get(g.id!)!.waitMs));
     const now = gs.filter((g) => !late.includes(g));
     for (const g of now) g.resuming = true;
     this.resuming = true;

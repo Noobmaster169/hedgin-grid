@@ -128,4 +128,31 @@ describe("recordedSend", () => {
     expect(wire).toEqual(["s1"]);
     expect([l.rows, l.settles]).toEqual([[], []]);
   });
+
+  it("the lock is checked again at the last moment before the bytes go out: lost by then, no row, nothing sent, the same refusal", async () => {
+    for (const t of [tag, null]) {
+      const { l, txs } = log();
+      const wire: string[] = [];
+      const out = await recordedSend(sender({ kind: "confirmed", signature: "s1", slot: 77 }, wire), t, txs, () => 1_000, () => false);
+      expect(out).toEqual({ kind: "failed", error: NOT_HOLDING_LOCK });
+      expect(placeResult(out)).toEqual({ ok: false, error: NOT_HOLDING_LOCK });
+      expect([wire, l.rows, l.settles]).toEqual([[], [], []]);
+    }
+  });
+
+  it("the lock lost while the row was being written: nothing sent, the row settled failed, the same refusal", async () => {
+    const { l, txs } = log();
+    let held = true;
+    const sent = txs.sent;
+    txs.sent = async (row) => {
+      await sent(row);
+      held = false;
+    };
+    const wire: string[] = [];
+    const out = await recordedSend(sender({ kind: "confirmed", signature: "s1", slot: 77 }, wire), tag, txs, () => 1_000, () => held);
+    expect(out).toEqual({ kind: "failed", error: NOT_HOLDING_LOCK });
+    expect(wire).toEqual([]);
+    expect(l.rows).toHaveLength(1);
+    expect(l.settles).toEqual([["s1", "failed", undefined, NOT_HOLDING_LOCK]]);
+  });
 });

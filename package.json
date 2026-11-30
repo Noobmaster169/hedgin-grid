@@ -14,6 +14,7 @@
     "start": "node dist/main.js",
     "supervise": "bash scripts/supervise.sh",
     "import-json": "node dist/store/importCli.js",
+    "check-margin": "node dist/checkMarginCli.js",
     "spike": "tsx scripts/spike-dump.ts",
     "dev:web": "vite web"
   },

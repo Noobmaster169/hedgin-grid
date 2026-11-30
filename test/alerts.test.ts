@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { Alerts, PHOENIX_CANCELS, STREAM_DOWN_ALERT_MS, guardAlert } from "../src/alerts.js";
+import { Alerts, PHOENIX_CANCELS, STREAM_DOWN_ALERT_MS, guardAlert, intervalText } from "../src/alerts.js";
 import { type MarketParams, applyFill, buildGrid } from "../src/grid.js";
 import { accountMargin, guard } from "../src/margin.js";
 import { MemoryStore } from "../src/store/memoryStore.js";
 
 const running = { id: 1, symbol: "SOL", status: "running" as const, haltReason: null };
-const calm = { grids: [running], stream: "live" as const, streamSince: 0, now: 1_000_000 };
+const calm = { grids: [running], stream: "live" as const, streamSince: 0, now: 1_000_000, bookCheckSeconds: 300 };
 
 async function alertsOn(store = new MemoryStore()) {
   const accountId = await store.ensureAccount({ vault: "v", trader: "t", signer: "s" });
@@ -41,6 +41,15 @@ describe("Alerts", () => {
     const [alert] = a.list({ ...down, streamSince: calm.now - STREAM_DOWN_ALERT_MS });
     expect(alert).toMatchObject({ id: "stream-down", dismissible: false, at: calm.now - STREAM_DOWN_ALERT_MS });
     expect(a.list({ ...down, streamSince: 0, grids: [{ ...running, status: "stopped" }] })).toEqual([]);
+  });
+
+  it("the stream-down alert names the configured book check interval", async () => {
+    const { a } = await alertsOn();
+    const down = { ...calm, stream: "offline" as const, streamSince: calm.now - 3 * 60_000 };
+    expect(a.list(down)[0]!.message).toBe("Fill stream down for 3 min: fills reach the grid only through book checks (every 5 min) until it reconnects.");
+    expect(a.list({ ...down, bookCheckSeconds: 45 })[0]!.message).toBe("Fill stream down for 3 min: fills reach the grid only through book checks (every 45 s) until it reconnects.");
+    expect(a.list({ ...down, bookCheckSeconds: 120 })[0]!.message).toContain("(every 2 min)");
+    expect([intervalText(5), intervalText(60), intervalText(90), intervalText(600)]).toEqual(["5 s", "1 min", "90 s", "10 min"]);
   });
 
   it("Alerts keeps an event until it is dismissed, newest first", async () => {
@@ -115,7 +124,7 @@ describe("Alerts", () => {
     const { a, accountId } = await alertsOn(store);
     await a.raise("stop-triggered", "Stop price reached", 5, 9);
     await a.raise("close-failed", "close failed", 6);
-    const down = { grids: [running, { id: 4, symbol: "BTC", status: "halted" as const, haltReason: "x" }], stream: "offline" as const, streamSince: 0, now: STREAM_DOWN_ALERT_MS };
+    const down = { grids: [running, { id: 4, symbol: "BTC", status: "halted" as const, haltReason: "x" }], stream: "offline" as const, streamSince: 0, now: STREAM_DOWN_ALERT_MS, bookCheckSeconds: 300 };
     expect(a.list(down).map((x) => [x.kind, x.gridId])).toEqual([["halt", 4], ["stream-down", null], ["close-failed", null], ["stop-triggered", 9]]);
     const after = new Alerts(store, accountId, () => undefined);
     await after.load();

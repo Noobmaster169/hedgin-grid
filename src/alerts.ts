@@ -35,6 +35,13 @@ export interface AlertInputs {
   /** When the stream got its current status (ms). */
   streamSince: number;
   now: number;
+  /** How often each market's book check runs (config `bookCheckSeconds`). */
+  bookCheckSeconds: number;
+}
+
+/** An interval as the alerts word it: whole minutes as "N min", anything else as "N s". */
+export function intervalText(seconds: number): string {
+  return seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
 }
 
 /**
@@ -95,7 +102,7 @@ export class Alerts {
     out.push(...(s.guard ?? []));
     if (s.grids.some((g) => g.status === "running" || g.status === "starting") && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {
       const mins = Math.floor((s.now - s.streamSince) / 60_000);
-      out.push({ id: "stream-down", kind: "stream-down", message: `Fill stream down for ${mins} min: fills reach the grid only through book checks (every 5 min) until it reconnects.`, at: s.streamSince, dismissible: false, gridId: null });
+      out.push({ id: "stream-down", kind: "stream-down", message: `Fill stream down for ${mins} min: fills reach the grid only through book checks (every ${intervalText(s.bookCheckSeconds)}) until it reconnects.`, at: s.streamSince, dismissible: false, gridId: null });
     }
     return [...out, ...this.events.slice(-SHOW_EVENTS).reverse()];
   }

@@ -74,8 +74,15 @@ export async function closeExtras(h: RepairHost, rows: StoredGrid[]): Promise<St
 /** A transaction not found this long after it was sent can no longer land: its blockhash has expired. */
 const TX_LIFE_MS = 150_000;
 
-/** By grid id, what the startup lookup found: its highest confirmed slot, and whether a transaction is still unknown. */
-export type Found = Map<number, { txSlot: number; unknown: boolean }>;
+/** The shortest wait before a grid with a transaction still unknown at startup resumes. */
+const UNKNOWN_TX_MIN_WAIT_MS = 2_000;
+
+/**
+ * By grid id, what the startup lookup found: its highest confirmed slot, whether a transaction is still unknown, and
+ * how long after the lookup that grid waits before it resumes: until its newest unknown transaction can no longer
+ * land (150 s after it was sent, rounded up to a whole second), and at least 2 s.
+ */
+export type Found = Map<number, { txSlot: number; unknown: boolean; waitMs: number }>;
 
 /**
  * At startup, before any grid resumes: every transaction still `sent` or `unknown` is looked up once.
@@ -87,7 +94,7 @@ export type Found = Map<number, { txSlot: number; unknown: boolean }>;
 export async function settleOpenTxs(store: Store, accountId: number, status: (sigs: string[]) => Promise<(TxStatus | null)[]>, log: (line: string) => void): Promise<Found> {
   const found: Found = new Map();
   const of = (gridId: number) => {
-    const f = found.get(gridId) ?? { txSlot: 0, unknown: false };
+    const f = found.get(gridId) ?? { txSlot: 0, unknown: false, waitMs: 0 };
     found.set(gridId, f);
     return f;
   };
@@ -100,12 +107,18 @@ export async function settleOpenTxs(store: Store, accountId: number, status: (si
   }
   if (!rows.length) return found;
   const n = `${rows.length} transaction${rows.length > 1 ? "s" : ""} left open`;
+  const unknownRow = (r: OrderTxRow, now: number) => {
+    const f = of(r.gridId);
+    f.unknown = true;
+    f.waitMs = Math.max(f.waitMs, UNKNOWN_TX_MIN_WAIT_MS, Math.ceil((r.sentAt + TX_LIFE_MS - now) / 1000) * 1000);
+  };
   let statuses: (TxStatus | null)[];
   try {
     statuses = await status(rows.map((r) => r.signature));
   } catch (e) {
     log(`could not look up the ${n} (they stay as they are): ${msg(e)}`);
-    for (const r of rows) of(r.gridId).unknown = true;
+    const now = Date.now();
+    for (const r of rows) unknownRow(r, now);
     return found;
   }
   const now = Date.now();
@@ -119,7 +132,7 @@ export async function settleOpenTxs(store: Store, accountId: number, status: (si
     // only one the node does not know at all is expired; one seen but not yet confirmed may still confirm
     else if (s === null && now - r.sentAt > TX_LIFE_MS) settle = { status: "failed", error: "expired before landing (found at startup)" };
     else {
-      of(r.gridId).unknown = true;
+      unknownRow(r, now);
       settle = r.status === "sent" ? { status: "unknown" } : null;
     }
     if (!settle) continue;
@@ -129,7 +142,8 @@ export async function settleOpenTxs(store: Store, accountId: number, status: (si
       log(`could not store the outcome of transaction ${r.signature}: ${msg(e)}`);
     }
   }
-  const unknown = [...found.values()].filter((f) => f.unknown).length;
-  log(`looked up the ${n}${unknown ? `; ${unknown} grid${unknown > 1 ? "s" : ""} with one still unknown check${unknown > 1 ? "" : "s"} in 2 s` : ""}`);
+  const waits = [...found.values()].filter((f) => f.unknown).map((f) => f.waitMs);
+  const unknown = waits.length;
+  log(`looked up the ${n}${unknown ? `; ${unknown} grid${unknown > 1 ? "s" : ""} with one still unknown: checked once it can no longer land, in ${Math.max(...waits) / 1000} s${unknown > 1 ? " at most" : ""}` : ""}`);
   return found;
 }

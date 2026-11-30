@@ -1,5 +1,5 @@
 import type { AccountReader } from "./account.js";
-import type { Alerts } from "./alerts.js";
+import { type Alerts, intervalText } from "./alerts.js";
 import type { Engine, EngineDeps, EngineView, LogKind } from "./engine.js";
 import type { MarketFeed, SetTimer } from "./feed.js";
 import type { GridPnl, GridState } from "./grid.js";
@@ -124,6 +124,8 @@ export function gridView(g: Grid, logError: (message: string) => void): GridView
 export interface DepsHost {
   store: Pick<Store, "saveGrid" | "createGrid">;
   accountId: number;
+  /** How often each market's book check runs (ms). */
+  bookCheckMs: number;
   account: Pick<AccountReader, "read">;
   hub: Pick<LiveHub, "live" | "changed">;
   /** The grid's chain deps, from `main`: `gridId()` its row id, `market()` its market as the manager resolves it. */
@@ -182,7 +184,7 @@ export function gridDeps(h: DepsHost, g: Grid): EngineDeps {
         h.event("check", `book check: ${n} fill${n > 1 ? "s" : ""} came in a transaction that touched more than one market; the stream leaves those to the book check`);
         return;
       }
-      h.raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} on ${g.symbol} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to 5 min late).`);
+      h.raise("missed-while-live", `The book check found ${n} fill${n > 1 ? "s" : ""} on ${g.symbol} the fill stream did not report, although it was live the whole time. Phoenix may have a fill format the bot can't read yet; the grid stays correct through book checks (up to ${intervalText(Math.round(h.bookCheckMs / 1000))} late).`);
     },
     changed: () => {
       hub.changed();

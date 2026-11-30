@@ -99,7 +99,7 @@ export function alertList(src: ApiSources, views: GridView[] = src.manager.live(
   const live = src.hub.live();
   // a grid whose stored state can't be read is left out of the conditions (its entry says why)
   const grids = views.flatMap((g) => (g.state?.config && typeof g.state.status === "string" ? [{ id: g.id, symbol: g.state.config.symbol, status: g.state.status, haltReason: g.state.haltReason ?? null, resumeFailed: g.resumeFailed, marginLowHalt: g.marginLowHalt === true }] : []));
-  return src.alerts.list({ grids, guard: src.manager.guardAlerts?.() ?? [], stream: live.stream, streamSince: live.streamSince, now: (src.now ?? Date.now)() });
+  return src.alerts.list({ grids, guard: src.manager.guardAlerts?.() ?? [], stream: live.stream, streamSince: live.streamSince, now: (src.now ?? Date.now)(), bookCheckSeconds: src.bookCheckSeconds });
 }
 
 /** The full state push. Every margin figure comes from `margin.ts`: the grids' own and the account's totals. */

@@ -20,8 +20,6 @@ export interface ResumeHost {
   during<T>(g: Grid, p: Promise<T>): Promise<T>;
 }
 
-/** How long a grid with a transaction still unknown at startup waits before its first check. */
-const UNKNOWN_TX_WAIT_MS = 2_000;
 const realTimer: SetTimer = (fn, ms) => {
   const t = setTimeout(fn, ms);
   return () => clearTimeout(t);
@@ -36,16 +34,16 @@ export function resumed(h: ResumeHost, g: Grid) {
 }
 
 /**
- * A grid with a transaction still unknown at startup resumes a moment later, off the queue: by then that
- * transaction has landed (its check reads at the current slot) or the next periodic check finds it. A
- * throw is logged against the grid and goes no further. Marks it waiting at once; its wait starts when
- * the returned function is called.
+ * A grid with a transaction still unknown at startup resumes `waitMs` later (`Found.waitMs`: once that transaction
+ * can no longer land, and at least 2 s), off the queue: by then it has landed (its check reads at the current slot)
+ * or it never will. A throw is logged against the grid and goes no further. Marks it waiting at once; its wait
+ * starts when the returned function is called.
  */
-export function resumeLate(h: ResumeHost, g: Grid): () => void {
+export function resumeLate(h: ResumeHost, g: Grid, waitMs: number): () => void {
   let begin: () => void = () => undefined;
   const gate = new Promise<void>((r) => (begin = r));
   g.waiting = gate
-    .then(() => new Promise<void>((r) => (h.setTimer ?? realTimer)(r, UNKNOWN_TX_WAIT_MS)))
+    .then(() => new Promise<void>((r) => (h.setTimer ?? realTimer)(r, waitMs)))
     .then(() => (h.closed() ? undefined : h.during(g, g.engine.resume())))
     .catch((e) => h.event(g, "error", `resume failed: ${msg(e)}`))
     .finally(() => {

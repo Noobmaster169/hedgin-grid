@@ -61,6 +61,8 @@ export interface UsageSink {
 /** One minute's counters of one market. */
 interface Cell { byKind: Record<string, Count>; byPurpose: Record<string, PurposeCount> }
 const LOAD_SPAN = 30 * DAY;
+/** Minutes older than this are dropped from memory at each flush (the longest report is 30 days). */
+const KEEP_SPAN = 31 * DAY;
 const cellKey = (minute: number, symbol: string) => `${minute}|${symbol}`;
 
 function addInto(into: Cell, kind: string, purpose: string, calls: number, bytes: number) {
@@ -149,10 +151,12 @@ export class Meter {
 
   /**
    * Writes the counts of every finished minute not yet written; `final` also those of the current one (on
-   * shutdown). Rejects when the sink fails; those counts are then written by the next flush.
+   * shutdown). Rejects when the sink fails; those counts are then written by the next flush. First drops from memory
+   * every minute older than 31 days (the sink keeps them).
    */
   async flush(final = false): Promise<void> {
     const current = Math.floor(this.now() / MINUTE) * MINUTE;
+    for (const minute of this.buckets.keys()) if (minute < current - KEEP_SPAN) this.buckets.delete(minute);
     const taken = [...this.unwritten.entries()].filter(([, u]) => final || u.minute < current);
     if (!taken.length) return;
     for (const [key] of taken) this.unwritten.delete(key);
