@@ -814,7 +814,7 @@ export class Engine {
   /**
    * A halted grid's book check: with a stop price that can close (`closesAtStop`), the book's mid is read and taken
    * as a trade at that price (`onPrice`), so its stop prices apply while the stream is down, as a running grid's
-   * check does; but only when the book has both sides and a spread of at most 1 % of the mid (otherwise this period
+   * check does; but only when the book has both sides, is not crossed, and has a spread of at most 1 % of the mid (otherwise this period
    * is skipped, with a log line). Nothing else is read, placed or changed; otherwise nothing is read.
    */
   private async haltedLook(g: GridState) {
@@ -823,8 +823,8 @@ export class Engine {
     this.view = { ...this.view, midTicks: book.midTicks, at: this.deps.now() };
     const mid = book.midTicks;
     const top = book.top;
-    if (mid === null || !top || top.askTicks - top.bidTicks > HALTED_MAX_SPREAD * mid) {
-      const why = mid === null || !top ? "the book has no bid or no ask" : `its spread ${this.price(top.bidTicks)}–${this.price(top.askTicks)} is over ${HALTED_MAX_SPREAD * 100} % of the mid`;
+    if (mid === null || !top || top.askTicks <= top.bidTicks || top.askTicks - top.bidTicks > HALTED_MAX_SPREAD * mid) {
+      const why = mid === null || !top ? "the book has no bid or no ask" : top.askTicks <= top.bidTicks ? `it is crossed (${this.price(top.bidTicks)} bid, ${this.price(top.askTicks)} ask)` : `its spread ${this.price(top.bidTicks)}–${this.price(top.askTicks)} is over ${HALTED_MAX_SPREAD * 100} % of the mid`;
       this.log("check", `book check: the book's mid is not used for the halted grid's stop prices this time: ${why}`);
       return;
     }
