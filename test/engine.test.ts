@@ -1149,5 +1149,229 @@ describe("Engine", () => {
     expect(x.missed).toHaveLength(1);
     expect(x.logs.filter((l) => /stream missed/.test(l))).toHaveLength(1);
   });
-});
 
+  describe("a halted grid's stop prices still apply", () => {
+    /** A grid with stop prices, one buy filled (0.49 SOL long), then halted the way `how` makes it. */
+    const halted = async (how: "book" | "position" | "order", over: { stopBelow?: number; stopAbove?: number } = { stopBelow: 88, stopAbove: 112 }, base = 0) => {
+      const f = fakeExchange();
+      let now = 1_000_000;
+      f.deps.now = () => now;
+      f.x.position = base;
+      const e = new Engine(f.deps);
+      await e.start({ ...CFG, ...over });
+      await e.onFill(f.x.fill(T(99), "s1:0"));
+      if (how === "book") f.x.book = [];
+      if (how === "position") f.x.position += 7;
+      if (how === "order") f.x.book.push({ side: "buy", priceTicks: T(105), remainingLots: SIZE });
+      await e.check();
+      expect(e.state().grid?.status).toBe("halted");
+      expect(e.state().grid?.haltKind).toBe(how);
+      f.x.alerts = [];
+      return { ...f, e, tick: (ms: number) => void (now += ms) };
+    };
+
+    it("a halted (book) grid holding inventory: a trade beyond the lower stop closes the grid's part, stops it and raises one alert; its orders are not cancelled again", async () => {
+      const { x, e } = await halted("book");
+      const cancels = x.cancels;
+      e.onPrice("SOL", T(87.5));
+      e.onPrice("SOL", T(87)); // a second trade beyond the stop does not close twice
+      await e.idle();
+      const g = e.state().grid!;
+      expect(g.status).toBe("stopped");
+      expect(g.stoppedBy).toBe("stop-below");
+      expect(x.saved?.status).toBe("stopped");
+      expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+      expect(x.position).toBe(0);
+      expect(x.cancels).toBe(cancels);
+      expect(x.alerts).toEqual([`stop-triggered: Stop price reached: SOL traded at 87.5. The halted grid's position was closed: 0.49 SOL at market.`]);
+    });
+
+    it("with a position held before the grid, only the grid's part is closed", async () => {
+      const { x, e } = await halted("book", { stopBelow: 88 }, 300);
+      e.onPrice("SOL", T(87));
+      await e.idle();
+      expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+      expect(x.position).toBe(300);
+      expect(e.state().grid?.stoppedBy).toBe("stop-below");
+    });
+
+    it("an order halt: the upper stop closes it the same way", async () => {
+      const { x, e } = await halted("order");
+      e.onPrice("SOL", T(112));
+      await e.idle();
+      expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+      expect(e.state().grid).toMatchObject({ status: "stopped", stoppedBy: "stop-above" });
+    });
+
+    it("a halt whose own cancel failed: the stop cancels first, then closes", async () => {
+      const f = await halted("book");
+      // the halt's cancel had failed (it says so in its reason)
+      (f.e as unknown as { grid: GridState }).grid = { ...f.e.state().grid!, haltReason: `${f.e.state().grid!.haltReason} (its orders could NOT be cancelled: press Stop to cancel them)` };
+      f.x.book.push({ side: "sell", priceTicks: T(101), remainingLots: SIZE });
+      const cancels = f.x.cancels;
+      f.e.onPrice("SOL", T(87));
+      await f.e.idle();
+      expect(f.x.cancels).toBe(cancels + 1);
+      expect(f.x.book).toEqual([]);
+      expect(f.x.closes).toEqual([`SOL sell ${SIZE}`]);
+      expect(f.e.state().grid?.status).toBe("stopped");
+    });
+
+    it("a position halt: nothing is sent, one alert per stop side, never again for that side", async () => {
+      const { x, e } = await halted("position");
+      const cancels = x.cancels;
+      e.onPrice("SOL", T(87));
+      await e.idle();
+      e.onPrice("SOL", T(86));
+      await e.idle();
+      expect(x.closes).toEqual([]);
+      expect(x.cancels).toBe(cancels);
+      expect(e.state().grid?.status).toBe("halted");
+      expect(x.alerts).toEqual(["stop-triggered: Stop price reached on SOL at 87, but this grid halted because its position changed outside it, so the bot will not close it for you. Close it from the Position view if you want out."]);
+      e.onPrice("SOL", T(113));
+      await e.idle();
+      expect(x.alerts).toHaveLength(2);
+      expect(x.alerts[1]).toMatch(/^stop-triggered: Stop price reached on SOL at 113, but this grid halted/);
+    });
+
+    it("a halted grid with no stop prices: nothing", async () => {
+      const { x, e } = await halted("book", {});
+      e.onPrice("SOL", T(1));
+      e.onPrice("SOL", T(500));
+      await e.idle();
+      expect(x.closes).toEqual([]);
+      expect(x.alerts).toEqual([]);
+      expect(e.state().grid?.status).toBe("halted");
+    });
+
+    it("a close that fails leaves the grid halted and the stop owed: tried again by the next trade beyond the stop after 30 s", async () => {
+      const { x, deps, e, tick } = await halted("book");
+      const close = deps.closeMarket;
+      deps.closeMarket = async () => ({ ok: false, error: "would not fill" });
+      e.onPrice("SOL", T(87));
+      await e.idle();
+      expect(e.state().grid?.status).toBe("halted");
+      expect(x.position).toBe(SIZE);
+      expect(x.alerts.at(-1)).toBe("stop-triggered: Stop price reached: SOL traded at 87. The halted grid's position could not be closed: the close FAILED (would not fill): the position is still open. The bot tries again on the next trade beyond the stop price after 30 s; or press Stop.");
+      const attempts = x.alerts.filter((a) => a.startsWith("close-failed")).length;
+      expect(attempts).toBe(4); // the first and three more, as after a running grid's stop
+      deps.closeMarket = close;
+      tick(29_000);
+      e.onPrice("SOL", T(87));
+      await e.idle();
+      expect(x.closes).toEqual([]);
+      expect(e.state().grid?.status).toBe("halted");
+      tick(1_000);
+      e.onPrice("SOL", T(87));
+      await e.idle();
+      expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+      expect(e.state().grid).toMatchObject({ status: "stopped", stoppedBy: "stop-below" });
+    });
+  });
+
+  describe("a halt whose cancel-all fails", () => {
+    it("is tried three more times, 2 s apart; still failing, the halt's reason says so and the stored grid keeps it", async () => {
+      const { x, deps } = fakeExchange();
+      const e = new Engine(deps);
+      await e.start(CFG);
+      const sleeps: number[] = [];
+      deps.sleep = async (ms) => void sleeps.push(ms);
+      let tries = 0;
+      deps.cancelAll = async () => {
+        tries++;
+        throw new Error("rpc down");
+      };
+      x.book.push({ side: "buy", priceTicks: T(105), remainingLots: SIZE });
+      await e.check();
+      expect(tries).toBe(4);
+      expect(sleeps.filter((m) => m === 2_000).length).toBeGreaterThanOrEqual(3);
+      expect(e.state().grid?.haltReason).toMatch(/ \(its orders could NOT be cancelled: press Stop to cancel them\)$/);
+      expect(x.saved?.haltReason).toBe(e.state().grid?.haltReason);
+    });
+
+    it("succeeding on a retry, the reason is left as it is", async () => {
+      const { x, deps } = fakeExchange();
+      const e = new Engine(deps);
+      await e.start(CFG);
+      const cancel = deps.cancelAll;
+      let fails = 2;
+      deps.cancelAll = async (s) => (fails-- > 0 ? Promise.reject(new Error("rpc down")) : cancel(s));
+      x.book.push({ side: "buy", priceTicks: T(105), remainingLots: SIZE });
+      await e.check();
+      expect(e.state().grid?.status).toBe("halted");
+      expect(e.state().grid?.haltReason).not.toMatch(/could NOT be cancelled/);
+      expect(x.book).toEqual([]);
+    });
+
+    it("a Start that cannot go on, and a resume of a starting grid, say so too", async () => {
+      const a = fakeExchange();
+      a.deps.resolveTraderId = async () => null;
+      const cancel = a.deps.cancelAll;
+      let calls = 0;
+      // Start's own first cancel goes through; the halt's do not
+      a.deps.cancelAll = async (sym) => (calls++ === 0 ? cancel(sym) : Promise.reject(new Error("rpc down")));
+      const e = new Engine(a.deps);
+      await e.start(CFG);
+      expect(e.state().grid?.haltReason).toBe("could not find our orders on the book after placing them (trader id unknown) (its orders could NOT be cancelled: press Stop to cancel them)");
+      const g = buildGrid(CFG, MARKET, 100.3, 0) as GridState;
+      const b = fakeExchange({ saved: { ...g, status: "starting", traderId: null } });
+      b.deps.cancelAll = async () => {
+        throw new Error("rpc down");
+      };
+      const r = new Engine(b.deps);
+      await r.resume();
+      expect(r.state().grid?.haltReason).toBe("the process stopped while the grid was starting (its orders could NOT be cancelled: press Stop to cancel them)");
+      expect(b.x.saved?.status).toBe("halted");
+    });
+  });
+
+  it("while a stop is owed, a stream fill is applied and saved but its counter order is not placed", async () => {
+    const { x, deps } = fakeExchange();
+    let now = 1_000_000;
+    deps.now = () => now;
+    const e = new Engine(deps);
+    await e.start({ ...CFG, stopBelow: 88 });
+    const save = deps.save;
+    let failStopped = true;
+    deps.save = async (s, sync) => (s.status === "stopped" && failStopped ? Promise.reject(new Error("database down")) : save(s, sync));
+    // the stop's cancel goes out, its save fails: owed
+    const realCancel = deps.cancelAll;
+    deps.cancelAll = async (sym) => {
+      const slot = await realCancel(sym);
+      x.book = [{ side: "buy", priceTicks: T(99), remainingLots: SIZE }]; // one order the cancel missed (in flight)
+      return slot;
+    };
+    e.onPrice("SOL", T(87));
+    await e.idle();
+    expect(e.state().grid?.status).toBe("running");
+    deps.cancelAll = realCancel;
+    x.placed = [];
+    await e.onFill(x.fill(T(99), "owed:0"));
+    expect(e.state().grid?.e).toBe(9);
+    expect(x.saved?.e).toBe(9);
+    expect(x.placed).toEqual([]);
+    expect(x.logs.join("\n")).toMatch(/fill: buy 0\.49 @ 99; no counter order: the grid is being stopped/);
+    failStopped = false;
+    now += 30_000;
+    e.onPrice("SOL", T(87));
+    await e.idle();
+    expect(e.state().grid?.status).toBe("stopped");
+  });
+
+  it("a user's Stop whose save fails after its cancel: the next check halts saying so, not 'wrong trader id'", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(CFG);
+    const save = deps.save;
+    deps.save = async () => {
+      throw new Error("database down");
+    };
+    await expect(e.stop()).rejects.toThrow(/database down/);
+    expect(x.book).toEqual([]);
+    expect(e.state().grid?.status).toBe("running");
+    deps.save = save;
+    await e.check();
+    expect(e.state().grid).toMatchObject({ status: "halted", haltKind: "book", haltReason: "a Stop cancelled this grid's orders but could not be saved (the database was unavailable); press Stop again" });
+    expect(x.saved?.haltReason).toBe("a Stop cancelled this grid's orders but could not be saved (the database was unavailable); press Stop again");
+  });
+});

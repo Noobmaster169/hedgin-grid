@@ -154,7 +154,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
         </div>
       </section>
       <section>
-        <Label hint="Optional. If the price trades at or beyond a stop price, the bot cancels the grid's orders and closes the grid's position at market, so a price that leaves the range for good cannot keep costing you. The lower stop must be below the range, the upper stop above it, and each must come before the liquidation price on its side.">
+        <Label hint="Optional. If the price trades at or beyond a stop price, the bot cancels the grid's orders and closes the grid's position at market, so a price that leaves the range for good cannot keep costing you. The lower stop must be below the range, the upper stop above it, and each must come before the liquidation price on its side. Stop prices keep applying after a halt, except when the halt was caused by the position changing outside the grid.">
           Stop prices <span className="font-normal text-muted">(optional)</span>
         </Label>
         <div className="flex items-center gap-2">
@@ -366,7 +366,7 @@ function Running({ g: live, phase, mark, open }: { g: LiveGrid; phase: GridPhase
         <Row label="Round trips" value={String(g.roundTrips)} />
         <Row
           label="Stop prices"
-          hint="A trade at or beyond one of these stops the grid and closes its position at market. Set when the grid is created."
+          hint="A trade at or beyond one of these stops the grid and closes its position at market. Set when the grid is created. They keep applying after a halt, except when the halt was caused by the position changing outside the grid."
           value={stopBelow == null && stopAbove == null ? "None" : `${stopBelow == null ? "none" : price(stopBelow, d)} / ${stopAbove == null ? "none" : price(stopAbove, d)}`}
         />
       </dl>

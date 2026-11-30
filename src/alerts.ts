@@ -15,6 +15,8 @@ export type EventKind = Exclude<AlertKind, "halt" | "resume-failed" | "stream-do
 export interface Alert { id: string; kind: AlertKind; message: string; at: number | null; dismissible: boolean; gridId: number | null }
 
 export const STREAM_DOWN_ALERT_MS = 120_000;
+/** Ends a halted grid's reason when its cancel-all failed (stored with it): its orders may still be on the book. */
+export const CANCEL_FAILED_TAIL = " (its orders could NOT be cancelled: press Stop to cancel them)";
 /** Ends the halt alert of a grid whose orders vanished while the account's margin was low. */
 export const PHOENIX_CANCELS = " Phoenix cancels an account's orders when its equity falls below its cancel margin.";
 const SHOW_EVENTS = 20;
@@ -85,7 +87,10 @@ export class Alerts {
         out.push({ id: `resume-failed:${g.id}`, kind: "resume-failed", message: `Grid #${g.id} on ${g.symbol} could not be loaded at startup, so its orders are not being managed. Press Stop to try again, or Close position to cancel its orders and close the position.`, at: null, dismissible: false, gridId: g.id });
         continue;
       }
-      if (g.status === "halted") out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. Its orders were cancelled; the position is left open.${g.marginLowHalt ? PHOENIX_CANCELS : ""}`, at: null, dismissible: false, gridId: g.id });
+      if (g.status === "halted") {
+        const tail = g.haltReason?.endsWith(CANCEL_FAILED_TAIL) ? "Its orders may still be on the book: press Stop to cancel them. The position is left open." : "Its orders were cancelled; the position is left open.";
+        out.push({ id: `halt:${g.id}`, kind: "halt", message: `${g.symbol} grid halted: ${g.haltReason ?? "unknown reason"}. ${tail}${g.marginLowHalt ? PHOENIX_CANCELS : ""}`, at: null, dismissible: false, gridId: g.id });
+      }
     }
     out.push(...(s.guard ?? []));
     if (s.grids.some((g) => g.status === "running" || g.status === "starting") && s.stream !== "live" && s.now - s.streamSince >= STREAM_DOWN_ALERT_MS) {

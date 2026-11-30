@@ -166,4 +166,10 @@ describe("the account guard's alerts: exact texts on the worked example", () => 
     expect(halt!.message).toBe("SOL grid halted: none of the grid's orders are on the book. Its orders were cancelled; the position is left open. Phoenix cancels an account's orders when its equity falls below its cancel margin.");
     expect(halt!.message.endsWith(PHOENIX_CANCELS)).toBe(true);
   });
+
+  it("a halt whose cancel failed says its orders may still be on the book", async () => {
+    const { a } = await alertsOn();
+    const [halt] = a.list({ ...calm, grids: [{ ...running, status: "halted", haltReason: "an unexpected buy order at $105 on the book (its orders could NOT be cancelled: press Stop to cancel them)" }] });
+    expect(halt!.message).toBe("SOL grid halted: an unexpected buy order at $105 on the book (its orders could NOT be cancelled: press Stop to cancel them). Its orders may still be on the book: press Stop to cancel them. The position is left open.");
+  });
 });

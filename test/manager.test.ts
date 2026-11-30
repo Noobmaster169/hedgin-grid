@@ -308,6 +308,35 @@ describe("GridManager", () => {
     mgr.close();
   });
 
+  it("a halted grid on the stream: a trade beyond its stop closes its part and drops it, its market leaves the stream; the other market's grid is untouched", async () => {
+    const { chain, stream, mgr, alerts, store } = await setup();
+    await mgr.start(cfg("SOL", { stopBelow: 88 }));
+    await mgr.start(cfg("BTC"));
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    // Phoenix cancels SOL's orders: it halts on the empty book and keeps following its price
+    chain.markets.SOL!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(grid(mgr, "SOL")!.state.status).toBe("halted");
+    expect(stream.current.map((m) => m.symbol).sort()).toEqual(["BTC", "SOL"]);
+    const btc = JSON.stringify(await store.getGrid(grid(mgr, "BTC")!.id));
+    const btcPlaced = chain.markets.BTC!.placed.length;
+    const solId = grid(mgr, "SOL")!.id;
+    chain.markets.SOL!.price = T(87);
+    mgr.routeTrades("SOL", [{ signature: "down", slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(87), ours: false }]);
+    await flush();
+    expect(chain.markets.SOL!.position).toBe(0);
+    expect((await store.getGrid(solId))!.state).toMatchObject({ status: "stopped", stoppedBy: "stop-below" });
+    expect(mgr.live().map((g) => g.state.config.symbol)).toEqual(["BTC"]);
+    expect(stream.current.map((m) => m.symbol)).toEqual(["BTC"]);
+    expect(alerts.filter((a) => a.startsWith("stop-triggered"))).toEqual(["stop-triggered: Stop price reached: SOL traded at 87. The halted grid's position was closed: 0.49 SOL at market."]);
+    expect(JSON.stringify(await store.getGrid(grid(mgr, "BTC")!.id))).toBe(btc);
+    expect(chain.markets.BTC!.placed).toHaveLength(btcPlaced);
+    mgr.close();
+  });
+
   it("resumeAll picks up every live grid from the store and checks each", async () => {
     const first = await setup();
     await first.mgr.start(cfg("SOL"));
