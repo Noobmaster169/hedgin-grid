@@ -191,7 +191,7 @@ Futures Grid                                     [ Long ]
 - Long: full walk up (every sell closes a trip, position reaches 0 at the top, no buy above), walk down
   (position grows by one order per level), `reconcile` and `missedFills` with a non-zero opening position.
 - Engine Start: open refused (nothing placed, row ends `stopped` / `open-failed`, Start works again), open unconfirmed (startup halt,
-  close closes position − base), open then place fails (startup halt closes the opening), happy path
+  no halt position; Stop closes the opening if it landed late, nothing if it never landed), open then place fails (startup halt closes the opening), happy path
   ordering (open strictly before any limit order).
 - `startCheck` with the opening booked: a Long grid needs more budget than the same neutral grid.
 - Neutral unchanged: existing tests pass untouched.
