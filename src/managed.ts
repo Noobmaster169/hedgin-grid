@@ -81,12 +81,14 @@ export function haltedPriced(g: Grid): boolean {
 }
 
 /**
- * A halted grid with a stop price: it keeps a feed, so its periodic check reads the book's mid and its stop prices
- * apply while the stream is down (`Engine.check`), as a running grid's do.
+ * A halted grid with a stop price that can close (a book, order or startup halt): it keeps a feed, so its periodic
+ * check reads the book's mid and its stop prices apply while the stream is down (`Engine.check`), as a running
+ * grid's do. A position halt's stop only posts a note: it keeps none.
  */
 export function haltedWithStops(g: Grid): boolean {
-  const c = haltedPriced(g) ? g.engine.current()?.config : undefined;
-  return c !== undefined && (c.stopBelow !== undefined || c.stopAbove !== undefined);
+  const s = haltedPriced(g) ? g.engine.current() : null;
+  if (!s || (s.haltKind !== "book" && s.haltKind !== "order" && s.haltKind !== "startup")) return false;
+  return s.config.stopBelow !== undefined || s.config.stopAbove !== undefined;
 }
 
 export const STILL_STARTING = "the grid is still starting up; try again in a moment";

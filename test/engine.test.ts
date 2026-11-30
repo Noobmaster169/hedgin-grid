@@ -1368,6 +1368,13 @@ describe("Engine", () => {
       expect(none.x.bookMinSlots).toHaveLength(reads);
     });
 
+    it("a position halt (or one the mismatch made): the book check reads nothing", async () => {
+      const { x, e } = await halted("position");
+      const reads = x.bookMinSlots.length;
+      await e.check();
+      expect(x.bookMinSlots).toHaveLength(reads);
+    });
+
     it("a halted grid with no stop prices: nothing", async () => {
       const { x, e } = await halted("book", {});
       e.onPrice("SOL", T(1));

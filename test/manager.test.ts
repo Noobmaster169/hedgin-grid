@@ -386,6 +386,20 @@ describe("GridManager", () => {
     expect(chain.markets.SOL!.position).toBe(1049);
     expect(grid(mgr, "SOL")!.state).toMatchObject({ status: "halted", haltKind: "position" });
     expect(alerts.filter((a) => a.startsWith("stop-triggered"))).toHaveLength(1);
+    // now a position halt: its stop can only post a note, so it keeps no periodic check
+    expect(timers.live().filter((t) => t.ms === 300_000 || t.ms === 0)).toEqual([]);
+    mgr.close();
+  });
+
+  it("a position halt with stop prices keeps no feed or periodic check (its stop cannot close)", async () => {
+    const { chain, timers, mgr, stream } = await setup();
+    await mgr.start(cfg("SOL", { stopBelow: 88 }));
+    chain.move("SOL", 7);
+    mgr.connected();
+    await flush();
+    expect(grid(mgr, "SOL")!.state).toMatchObject({ status: "halted", haltKind: "position" });
+    expect(timers.live().filter((t) => t.ms === 300_000 || t.ms === 0)).toEqual([]);
+    expect(stream.sets.at(-1)).toEqual(["SOL"]);
     mgr.close();
   });
 
