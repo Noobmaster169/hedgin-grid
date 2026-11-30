@@ -742,6 +742,8 @@ export class Engine {
         this.unreported = this.unreported.filter((r) => !mine.includes(r));
         throw e;
       }
+      // a committed check has taken the book as it is: the unsaved Stop's mark has served its purpose
+      this.stopUnsaved = false;
       const places = r.actions.filter((a) => a.kind === "place").length;
       if (places && !r.actions.some((a) => a.kind === "halt")) this.log("check", `book check: placing ${places} missing order${places > 1 ? "s" : ""}`);
       await this.execute(r.actions);
