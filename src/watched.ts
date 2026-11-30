@@ -70,8 +70,9 @@ export function watchedEngine(w: AccountWatch, g: Grid): Pick<Engine, "onFill" |
 }
 
 /**
- * Trades on a halted grid's market: each one prices the grid (its engine records the price and, the grid not
- * running, acts on nothing) and the watch; then `toPage`. A throw is logged and goes no further.
+ * Trades on the market of a halted grid with no feed (one with no stop price: `haltedWithStops`): each one goes to
+ * its engine's `onPrice` (which records the price and checks the grid's stop prices; with none set it acts on
+ * nothing) and prices the watch; then `toPage`. A throw is logged and goes no further.
  */
 export function haltedTrades(w: AccountWatch, g: Grid, trades: MarketTrade[], log: (message: string) => void, toPage: () => void): void {
   try {

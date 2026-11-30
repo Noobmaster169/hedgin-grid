@@ -210,7 +210,7 @@ Which figures are whose:
 - **Liquidation price (Phoenix).** Phoenix's own liquidation price for the market's whole open position,
   from its trader view, for the whole account. Use it for a position that is open now.
 - **Initial margin, Maintenance margin (est.), Cancel margin (est.)** (Account view). The bot's are its
-  grids' Margin Phoenix reserves added up (starting, running and halted grids) plus the margin of other
+  grids' Margin Phoenix reserves (est.) added up (starting, running and halted grids) plus the margin of other
   positions, and half and three quarters of that. Phoenix's cover the whole account; resting orders on a
   market with no grid are counted by Phoenix only (the bot does not read them). The row **Margin of other
   positions (est.)** shows that part, with the markets, while there is one.
