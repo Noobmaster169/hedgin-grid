@@ -87,14 +87,17 @@ Order of steps, Long or Short only; neutral is unchanged:
 
 1. As today: settle, read market and mark, `buildGrid`, the funds and margin check (`startCheck`), cancel
    anything left on the market, read the base position, save the grid as `starting`.
-2. **Open:** one market order for the opening size, **not reduce-only**, priced at most 50 bps beyond the
-   top of book (`CLOSE_SLIPPAGE_BPS`, as the close does), with `minBaseLotsToFill = lots` so it fills
-   **whole or not at all** (as `marketCloseTx` already does). A new dep `openMarket(symbol, side, lots)`
+2. **Open:** one immediate order for the opening size, **not reduce-only**, priced at the **best ask plus
+   at most `openMaxTicks` ticks** for a buy (best bid minus that for a sell), read from the book just before
+   sending. Default 3 ticks, set in `config.json` (`openMaxTicks`, a whole number ≥ 0; 0 = the best price
+   only). Not the close's 50 bps cap: the operator wants the entry at the current price, a few ticks at most.
+   `minBaseLotsToFill = lots`, so it fills **whole or not at all** (as `marketCloseTx` already does): a book
+   too thin within those ticks means nothing is bought and Start says so. A new dep `openMarket(symbol, side, lots)`
    beside `closeMarket`, and `marketOpenTx` beside `marketCloseTx` (same order, `reduceOnly: false`).
 3. **Opening refused or failed** (not filled, nothing landed): nothing was bought and nothing was placed.
    The stored `starting` row ends as **`stopped`**, `closed: true`, with a new `stoppedBy: "open-failed"`
    and the reason in `haltReason`, and the error goes back to the page ("the opening buy of X SOL did not
-   fill within 0.5 % of the price: nothing was bought"). The operator can press Start again at once; the
+   fill within 3 ticks of the best ask ($95.003): nothing was bought. The book is too thin there; try again or use a smaller size"). The operator can press Start again at once; the
    attempt stays in the grid history (rows are never deleted). *My call*: a halted `startup` row would make
    the operator press Stop on a grid that never held anything, and opening before the first save would
    risk a position with no grid after a crash.
@@ -119,7 +122,7 @@ average price and its fee (taker), and add a `FillRecord` with a new `via: "open
 list show it as the opening buy/sell). Seq `open:<signature>`.
 
 If the fill can't be read, book it at the mark with the taker fee rate and log that the entry price is
-estimated (the grid must still run; its P&L is then approximate by the slippage).
+estimated (the grid must still run; its P&L is then off by at most a few ticks).
 
 **P&L.** `cashUsd` carries the real entry, so `totalUsd` is exact. `matchedUsd` counts each sell that
 closes the opening inventory as one level's spread (`tripSpreadUsd` measures from the level below), not
@@ -163,7 +166,7 @@ totals match the grid's `feesUsd`.
   Hints: Long "Buys X SOL at market now; sells above close it as the price rises; flat at the top."
   Short the mirror.
 - The confirm modal (`SetupModal`) shows a row **Opening order**: "Buy 0.42 SOL at market (≈ $40,
-  max 0.5 % slippage)" or "none" for neutral or a grid at its edge.
+  at most 3 ticks above the best ask)" or "none" for neutral or a grid at its edge.
 - The header badge (`GridPanel.tsx:37`, today hard-coded "Neutral") and the "Market" row show the grid's
   mode, its tooltip saying what the mode does.
 - Fills list and chart: the opening fill shows as "open".
@@ -173,15 +176,16 @@ Futures Grid                                     [ Long ]
  Mode   ( Neutral | ●Long | Short )
  Lower  90      Upper 100     Grids 10
  ...
- Opening order   Buy 0.50 SOL at market (≈ $47.50, ≤ 0.5 % slippage)
+ Opening order   Buy 0.50 SOL now at ≤ best ask + 3 ticks (≈ $47.50)
 ```
 
 ## Constraints
 
 - One grid per market per vault, as today; the opening order is the vault's own market order, through
   the delegate, like the close.
-- The opening is a taker trade: it pays the taker fee and up to 50 bps of slippage. This is the price of
-  opening "now", as the operator chose.
+- The opening is a taker trade: it pays the taker fee and at most `openMaxTicks` ticks past the best
+  price. This is the price of opening "now", as the operator chose. On a thin book a large opening may be
+  refused rather than filled at a worse price; that is intended.
 - The live bot runs from `dist` under `npm run supervise`; a deploy needs a build and a safe restart.
   Existing grids (all neutral) keep running unchanged; no saved grid, order or fill is removed.
 
@@ -200,4 +204,5 @@ Futures Grid                                     [ Long ]
 
 - Naming and file layout.
 - Exact wording of messages and hints.
+- Whether `openMaxTicks` also shows on the page (the confirm row reads it from `/api/state` or a constant).
 - Whether `marketOpenTx` and `marketCloseTx` share one function with a flag.
