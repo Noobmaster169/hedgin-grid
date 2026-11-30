@@ -1234,6 +1234,53 @@ describe("Engine", () => {
       expect(x.alerts[1]).toMatch(/^stop-triggered: Stop price reached on SOL at 113, but this grid halted/);
     });
 
+    describe("a position that changed by hand while the grid was halted", () => {
+      const UNKNOWN = /^stop-triggered: Stop price reached on SOL at 87, but your SOL position \(.+ SOL\) is not the .+ SOL this grid expects: it changed outside the grid while it was halted, so the grid's part of it is not known and the bot will not close it for you\. Close it from the Position view if you want out\.$/;
+
+      for (const [what, manual] of [["an extra 10 SOL long", 1000], ["a 5 SOL short", -500]] as const) {
+        it(`${what}: nothing is closed or cancelled, the grid stays halted as a position halt, and one alert is raised`, async () => {
+          const { x, e } = await halted("book");
+          x.position += manual;
+          const before = x.position;
+          const cancels = x.cancels;
+          e.onPrice("SOL", T(87));
+          await e.idle();
+          e.onPrice("SOL", T(86.5));
+          await e.idle();
+          e.onPrice("SOL", T(87));
+          await e.idle();
+          expect(x.closes).toEqual([]);
+          expect(x.position).toBe(before);
+          expect(x.cancels).toBe(cancels);
+          const g = e.state().grid!;
+          expect(g.status).toBe("halted");
+          expect(g.stoppedBy ?? null).toBeNull();
+          expect(g.haltKind).toBe("position");
+          expect(g.haltReason).toMatch(/changed outside the grid/);
+          expect(x.saved).toMatchObject({ status: "halted", haltKind: "position" });
+          expect(x.alerts).toHaveLength(1);
+          expect(x.alerts[0]).toMatch(UNKNOWN);
+        });
+      }
+
+      it("Stop with close on such a halted grid stops it and closes nothing, saying why", async () => {
+        const { x, e } = await halted("book");
+        x.position += 1000;
+        const r = await e.stop({ close: true });
+        expect(x.closes).toEqual([]);
+        expect(e.state().grid?.status).toBe("stopped");
+        expect(r.closed).toEqual({ nothing: expect.stringMatching(/not the one this grid expects/) });
+      });
+
+      it("Stop with close on a halted grid whose position matches still closes exactly the grid's part", async () => {
+        const { x, e } = await halted("book", { stopBelow: 88 }, 300);
+        const r = await e.stop({ close: true });
+        expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+        expect(x.position).toBe(300);
+        expect(r.closed).toMatchObject({ lots: SIZE, side: "sell" });
+      });
+    });
+
     it("a halted grid with no stop prices: nothing", async () => {
       const { x, e } = await halted("book", {});
       e.onPrice("SOL", T(1));

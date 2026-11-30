@@ -17,4 +17,9 @@ describe("closePlan (shared by the engine and the Stop modal)", () => {
   it("a part that crosses zero closes only down to flat", () => {
     expect(closePlan(-50, 100)).toEqual({ side: "buy", lots: 50 });
   });
+  it("given the position the grid expects, a position that is not it closes nothing (its part is not known)", () => {
+    expect(closePlan(1149, 100, 149)).toEqual({ nothing: expect.stringMatching(/not the one this grid expects/) });
+    expect(closePlan(-351, 100, 149)).toEqual({ nothing: expect.stringMatching(/not the one this grid expects/) });
+    expect(closePlan(149, 100, 149)).toEqual({ side: "sell", lots: 49 });
+  });
 });

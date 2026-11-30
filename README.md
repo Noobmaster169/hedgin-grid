@@ -128,7 +128,10 @@ position at market the same way (its orders were already cancelled by the halt; 
 are cancelled first) and stops the grid. If that close fails, the grid stays halted and the close is tried again
 on the next trade beyond the stop after 30 s. After a halt caused by the position changing outside the grid
 (the grid's part is then not known), the bot closes nothing: a `stop-triggered` alert, once per stop side, says
-the stop was reached and that the position is yours to close from the Position view.
+the stop was reached and that the position is yours to close from the Position view. The same holds when the
+position changed while the grid was halted (a trade you made by hand on that market): before closing, the bot
+reads the position, and if it is not the one the grid expects it closes nothing, the grid stays halted as one
+whose position changed outside it (its halt alert says so), and one `stop-triggered` alert says why.
 
 ## Budgets and what the numbers mean
 
@@ -296,8 +299,8 @@ equity falls below its cancel margin.
 Events:
 - `stop-triggered`: a stop price was reached; the grid was stopped and says whether the close went through.
   For a halted grid it says the halted grid's position was closed, or that the close failed (the grid stays
-  halted and the bot tries again), or, after a halt caused by the position changing outside the grid, that
-  the bot will not close it for you. If it says stopping failed, press **Stop**.
+  halted and the bot tries again), or, after a halt caused by the position changing outside the grid (or a
+  position that changed while it was halted), that the bot will not close it for you. If it says stopping failed, press **Stop**.
 - `close-failed`: a close at market failed; the position is still open. Close it from the Position view or
   try Stop's close again.
 - `close-unconfirmed`: a close was sent but not confirmed. It may still land: check the position before
@@ -329,7 +332,8 @@ A halted grid stays in the grids strip. It keeps its budget set aside, keeps fol
 prices" above), and counts towards `maxGrids`. A new grid on that
 market is refused until you clear it. **Details and clear** gives the same choice as Stop: close the grid's
 position at market, or keep it. After a halt caused by the position changing outside the grid, closing closes
-the whole position.
+the whole position. If the position changed by hand while the grid was halted (it is not the one the grid
+expects), closing closes nothing and says so: close it from the Position view.
 
 ## How the bot learns of fills
 

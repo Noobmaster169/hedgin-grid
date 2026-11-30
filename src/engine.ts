@@ -1,4 +1,4 @@
-import { closePlan } from "./closePlan.js";
+import { NOT_EXPECTED, closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
 import { CANCEL_FAILED_TAIL } from "./alerts.js";
@@ -454,7 +454,10 @@ export class Engine {
     }
     this.log("stop", "stopped: all orders cancelled; closing the position at market");
     const whole = g.haltKind === "position";
-    return { ok: true as const, closed: await this.close(g.config.symbol, whole ? null : g.basePositionLots) };
+    // a halted grid's part is known only while the position is the one it expects: a trade by hand during the halt is not its
+    const closed = await this.close(g.config.symbol, whole ? null : g.basePositionLots, g.status === "halted" && !whole ? expectedPosition(g) : undefined);
+    if ("nothing" in closed && closed.nothing === NOT_EXPECTED) this.log("close", `nothing closed: ${NOT_EXPECTED}`);
+    return { ok: true as const, closed };
   }
 
   /**
@@ -486,7 +489,8 @@ export class Engine {
 
   /**
    * A halted grid's stop price was reached (`onPrice`, on the queue's turn): its orders are cancelled first only when
-   * the halt's own cancel failed, then the grid's part of the position is closed at market with the same retries as
+   * the halt's own cancel failed; the position is read and, when it is not the one the grid expects (a trade by hand
+   * during the halt), nothing is closed (`unknownPart`); otherwise the grid's part is closed at market with the same retries as
    * a running grid's stop, and the grid is stored stopped. Unlike a running grid it is stopped only once the close
    * went through (or there was nothing to close): a failed close leaves it halted, its stop owed and tried again by a
    * trade beyond the stop after 30 s (150 s after a close that may still land). Never rejects.
@@ -509,12 +513,17 @@ export class Engine {
         await this.cancelAll(symbol);
         this.grid = { ...this.grid!, haltReason: g.haltReason!.slice(0, -CANCEL_FAILED_TAIL.length) };
       }
-      let c = await this.close(symbol, g.basePositionLots);
+      // the grid's part is known only while the position is the one it expects: a trade by hand during the halt is not its
+      const expected = expectedPosition(g);
+      const pos = (await this.deps.readPosition(symbol, this.txSlot)).positionLots;
+      if (pos !== expected) return await this.unknownPart(by, at, pos, expected);
+      let c = await this.close(symbol, g.basePositionLots, expected);
       for (let i = 0; i < STOP_CLOSE_RETRIES && "error" in c && !c.mayLand; i++) {
         await this.deps.sleep(RECHECK_MS);
         this.log("close", `close after the stop price failed; trying again (${i + 2} of ${STOP_CLOSE_RETRIES + 1})`);
-        c = await this.close(symbol, g.basePositionLots);
+        c = await this.close(symbol, g.basePositionLots, expected);
       }
+      if ("nothing" in c && c.nothing === NOT_EXPECTED) return await this.unknownPart(by, at, null, expected);
       if ("error" in c) {
         const wait = c.mayLand ? UNCONFIRMED_CLOSE_WAIT_MS : STOP_RETRY_MS;
         owe(wait);
@@ -541,6 +550,30 @@ export class Engine {
       this.deps.alert?.("stop-triggered", `Stop price reached on ${symbol}, but stopping the halted grid failed: ${msg(e)}. Press Stop.`);
     } finally {
       this.stopping = false;
+    }
+  }
+
+  /**
+   * A halted grid's stop price was reached but the position (`pos`, null when only the close's own read saw it) is
+   * not the `expected` one: it changed outside the grid while it was halted, so the grid's part is not known. Nothing
+   * is closed; the grid stays halted, now as a `position` halt (the page's halt alert says so and its later stop
+   * prices only note it), and one `stop-triggered` alert says so. Kept in memory even when its save fails.
+   */
+  private async unknownPart(by: "stop-below" | "stop-above", at: string, pos: number | null, expected: number): Promise<void> {
+    const g = this.grid!;
+    const symbol = g.config.symbol;
+    const reason = `${pos === null ? "the position" : `position ${pos} lots`} is not the ${expected} lots the grid expects; it changed outside the grid while the grid was halted`;
+    this.grid = { ...g, haltKind: "position", haltReason: cancelFailed(g) ? `${reason}${CANCEL_FAILED_TAIL}` : reason };
+    this.haltedStopNoted.add(by);
+    this.stopOwed = null;
+    this.stopRetryAt = 0;
+    this.log("halt", `HALT: ${reason}. Stop price reached at ${at}: nothing is closed (the grid's part of the position is not known).`);
+    const now = pos === null ? "" : ` (${this.lotsTextFor(g.market, pos)} ${symbol})`;
+    this.deps.alert?.("stop-triggered", `Stop price reached on ${symbol} at ${at}, but your ${symbol} position${now} is not the ${this.lotsTextFor(g.market, expected)} ${symbol} this grid expects: it changed outside the grid while it was halted, so the grid's part of it is not known and the bot will not close it for you. Close it from the Position view if you want out.`);
+    try {
+      await this.save();
+    } catch (e) {
+      this.log("error", `could not save the grid's new halt reason: ${msg(e)} (it stays halted in memory; nothing is closed)`);
     }
   }
 
@@ -599,12 +632,13 @@ export class Engine {
 
   /**
    * One reduce-only market order. `base` = the position held before the grid (close only the grid's part),
-   * or null to close the whole position. Reads the settled position first so the size is exact.
+   * or null to close the whole position; `expected`: the position the grid expects, when nothing is closed unless the
+   * position is that (`closePlan`). Reads the settled position first so the size is exact.
    */
-  private async close(symbol: string, base: number | null): Promise<CloseResult> {
+  private async close(symbol: string, base: number | null, expected?: number): Promise<CloseResult> {
     try {
       const pos = (await this.deps.readPosition(symbol, this.txSlot)).positionLots;
-      const plan = closePlan(pos, base);
+      const plan = closePlan(pos, base, expected);
       if ("nothing" in plan) return plan;
       const { side, lots } = plan;
       const r = await this.deps.closeMarket(symbol, side, lots);
