@@ -745,6 +745,7 @@ export class Engine {
   }
 
   private async reconcileNow() {
+    if (this.grid?.status === "halted") return this.haltedLook(this.grid);
     {
       const g = this.grid;
       if (!g || g.status !== "running" || g.traderId === null) return;
@@ -785,6 +786,18 @@ export class Engine {
       // a stop price the stream never showed a trade at (the stream was down): the book's mid reached it
       if (this.view.midTicks !== null && this.grid?.status === "running") this.onPrice(g.config.symbol, this.view.midTicks);
     }
+  }
+
+  /**
+   * A halted grid's book check: with a stop price, the book's mid is read and taken as a trade at that price
+   * (`onPrice`), so its stop prices apply while the stream is down, as a running grid's check does. Nothing else is
+   * read, placed or changed; with no stop price nothing is read.
+   */
+  private async haltedLook(g: GridState) {
+    if ((g.config.stopBelow === undefined && g.config.stopAbove === undefined) || this.stopping) return;
+    const book = await this.deps.readBook(g.config.symbol, g.traderId ?? 0, this.txSlot);
+    this.view = { ...this.view, midTicks: book.midTicks, at: this.deps.now() };
+    if (book.midTicks !== null && this.grid === g) this.onPrice(g.config.symbol, book.midTicks);
   }
 
   /**

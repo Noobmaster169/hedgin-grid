@@ -3,7 +3,7 @@ import { type CloseResult, Engine, type EngineDeps } from "./engine.js";
 import type { TxStatus } from "./chain/send.js";
 import type { MarketFeed } from "./feed.js";
 import type { GridConfig, GridState } from "./grid.js";
-import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, haltedPriced, STILL_STARTING, gridDeps, gridView, msg, starting, stateOf } from "./managed.js";
+import { type DepsHost, FOLLOWED, type Grid, type GridView, type ManagerOptions, OCCUPYING, haltedPriced, haltedWithStops, STILL_STARTING, gridDeps, gridView, msg, starting, stateOf } from "./managed.js";
 import { type Found, type RepairHost, clearOrphan, closeExtras, settleOpenTxs } from "./repair.js";
 import { type ResumeHost, closeFailed, resumeLate, resumed, retryResume } from "./resume.js";
 import type { PerpMarket } from "./phoenix/types.js";
@@ -112,7 +112,8 @@ export class GridManager {
 
   /**
    * Brings feeds and the stream in line with the grids' statuses: a starting or running grid with a row has
-   * a feed and its market on the stream; a halted one only its market on the stream (for its price); any other
+   * a feed and its market on the stream; a halted one with a stop price too (its periodic check watches the stop
+   * prices with the stream down); any other halted one only its market on the stream (for its price); any other
    * has neither. A stopped grid is dropped once its engine is
    * idle. Never throws.
    */
@@ -120,7 +121,7 @@ export class GridManager {
     for (const g of this.grids) this.watch.noteHalt(g);
     if (this.resuming || this.closed) return;
     try {
-      const want = this.grids.filter((g) => g.id !== null && !g.waiting && !g.failed && FOLLOWED.includes(this.status(g)));
+      const want = this.grids.filter((g) => g.id !== null && !g.waiting && !g.failed && (FOLLOWED.includes(this.status(g)) || haltedWithStops(g)));
       for (const g of this.grids) {
         if (g.feed && !want.includes(g)) {
           g.feed.close();
@@ -137,8 +138,8 @@ export class GridManager {
       added.forEach((g, j) => {
         g.feed = feedFor(this.watch, this.o, g, Math.round(((before + j) * this.o.bookCheckMs) / want.length), (m) => this.event(g, "error", m));
       });
-      // a halted grid keeps its market on the stream (no feed, no checks): its trades keep its price current
-      const subs = [...want, ...this.grids.filter(haltedPriced)].flatMap((g) => (g.market ? [{ symbol: g.symbol, orderbook: g.market.marketPubkey }] : []));
+      // a halted grid keeps its market on the stream (with no stop price: no feed, no checks): its trades keep its price current
+      const subs = [...want, ...this.grids.filter((g) => haltedPriced(g) && !want.includes(g))].flatMap((g) => (g.market ? [{ symbol: g.symbol, orderbook: g.market.marketPubkey }] : []));
       const key = JSON.stringify(subs);
       if (key !== this.streamKey) {
         this.streamKey = key;

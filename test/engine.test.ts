@@ -1281,6 +1281,19 @@ describe("Engine", () => {
       });
     });
 
+    it("a book check of a halted grid takes the book's mid as a trade: beyond the stop it closes the grid's part; with no stop price it reads nothing", async () => {
+      const { x, deps, e } = await halted("book");
+      deps.readBook = async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: [], midTicks: T(87), slot: x.slot() });
+      await e.check();
+      await e.idle();
+      expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
+      expect(e.state().grid).toMatchObject({ status: "stopped", stoppedBy: "stop-below" });
+      const none = await halted("book", {});
+      const reads = none.x.bookMinSlots.length;
+      await none.e.check();
+      expect(none.x.bookMinSlots).toHaveLength(reads);
+    });
+
     it("a halted grid with no stop prices: nothing", async () => {
       const { x, e } = await halted("book", {});
       e.onPrice("SOL", T(1));

@@ -123,8 +123,9 @@ tried again after 30 s, on the next trade beyond the stop or the next book check
 nothing else meanwhile, and a fill that arrives then is booked but gets no counter order.
 
 Stop prices keep applying after a halt, except when the halt was caused by the position changing outside the
-grid. A halted grid's market stays on the stream, so a trade at or beyond a stop closes the grid's part of the
-position at market the same way (its orders were already cancelled by the halt; if that cancel had failed, they
+grid. A halted grid's market stays on the stream, and a halted grid with a stop price keeps its periodic book
+check, which reads only the book's mid (as a running grid's check does, so a stop applies with the stream down).
+A trade at or beyond a stop, or that mid, closes the grid's part of the position at market the same way (its orders were already cancelled by the halt; if that cancel had failed, they
 are cancelled first) and stops the grid. If that close fails, the grid stays halted and the close is tried again
 on the next trade beyond the stop after 30 s. After a halt caused by the position changing outside the grid
 (the grid's part is then not known), the bot closes nothing: a `stop-triggered` alert, once per stop side, says
@@ -342,7 +343,8 @@ expects), closing closes nothing and says so: close it from the Position view.
   own market orders) and places the counter order within about a slot. Every fill event carries the position
   after it, so the position shown stays current without an RPC read; a position the grid can't explain
   triggers a book check about 2 s later. Adding or dropping a market rewrites the subscription on the open
-  connection. A halted grid's market stays on the stream for its price only.
+  connection. A halted grid's market stays on the stream for its price only (and, with a stop price, its
+  periodic book check reads the book's mid for its stop prices).
 - **A transaction that touches more than one Phoenix orderbook is not applied from the stream.** Its events
   do not say which market each fill belongs to, so the bot does not guess: each followed market among them
   gets a book check about 2 seconds later, which finds the fills from the position. Those fills are recorded as found by

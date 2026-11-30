@@ -80,6 +80,15 @@ export function haltedPriced(g: Grid): boolean {
   return g.id !== null && !g.waiting && !g.failed && !g.ending && g.engine.current()?.status === "halted";
 }
 
+/**
+ * A halted grid with a stop price: it keeps a feed, so its periodic check reads the book's mid and its stop prices
+ * apply while the stream is down (`Engine.check`), as a running grid's do.
+ */
+export function haltedWithStops(g: Grid): boolean {
+  const c = haltedPriced(g) ? g.engine.current()?.config : undefined;
+  return c !== undefined && (c.stopBelow !== undefined || c.stopAbove !== undefined);
+}
+
 export const STILL_STARTING = "the grid is still starting up; try again in a moment";
 
 /** Its resume is waiting or in flight, its Close position as a failed resume is, or (a Start's grid) its engine holds no state yet. */

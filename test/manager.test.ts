@@ -14,6 +14,8 @@ import type { PerpMarket } from "../src/phoenix/types.js";
 const cfg = (symbol: string, over: Partial<GridConfig> = {}): GridConfig => ({ ...CFG, symbol, ...over });
 const placesOf = (p: PlaceAction[]) => p.map((a) => `${a.side}@${a.level}`);
 const grid = (mgr: GridManager, symbol: string) => mgr.live().find((g) => g.state.config.symbol === symbol);
+/** Runs the one feed's periodic check: its first (at offset 0), or the next one (300 s after). */
+const periodic = (timers: { live(): { ms: number }[]; fire(ms: number): void }) => timers.fire(timers.live().some((t) => t.ms === 300_000) ? 300_000 : 0);
 
 describe("GridManager", () => {
   it("two grids on two markets run side by side", async () => {
@@ -336,6 +338,54 @@ describe("GridManager", () => {
     expect(alerts.filter((a) => a.startsWith("stop-triggered"))).toEqual(["stop-triggered: Stop price reached: SOL traded at 87. The halted grid's position was closed: 0.49 SOL at market."]);
     expect(JSON.stringify(await store.getGrid(grid(mgr, "BTC")!.id))).toBe(btc);
     expect(chain.markets.BTC!.placed).toHaveLength(btcPlaced);
+    mgr.close();
+  });
+
+  it("a halted grid with a stop price keeps a periodic check: with no trade from the stream, the book's mid beyond the stop closes its part", async () => {
+    const { chain, timers, mgr, alerts, store } = await setup();
+    await mgr.start(cfg("SOL", { stopBelow: 88 }));
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    chain.markets.SOL!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(grid(mgr, "SOL")!.state.status).toBe("halted");
+    const solId = grid(mgr, "SOL")!.id;
+    // the stream is down: no trade comes. The periodic check reads the book's mid
+    chain.markets.SOL!.price = T(90);
+    periodic(timers);
+    await flush();
+    expect(grid(mgr, "SOL")!.state.status).toBe("halted");
+    expect(chain.markets.SOL!.position).toBe(49);
+    chain.markets.SOL!.price = T(87);
+    periodic(timers);
+    await flush();
+    expect(chain.markets.SOL!.position).toBe(0);
+    expect((await store.getGrid(solId))!.state).toMatchObject({ status: "stopped", stoppedBy: "stop-below" });
+    expect(alerts.filter((a) => a.startsWith("stop-triggered"))).toEqual(["stop-triggered: Stop price reached: SOL traded at 87. The halted grid's position was closed: 0.49 SOL at market."]);
+    mgr.close();
+  });
+
+  it("a halted grid's periodic check closes nothing when the position changed by hand while it was halted", async () => {
+    const { chain, timers, mgr, alerts } = await setup();
+    await mgr.start(cfg("SOL", { stopBelow: 88 }));
+    mgr.routeFill("SOL", chain.fill("SOL", T(99), "s1:0"));
+    await flush();
+    chain.markets.SOL!.book = [];
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(grid(mgr, "SOL")!.state.status).toBe("halted");
+    chain.markets.SOL!.position += 1000;
+    chain.markets.SOL!.price = T(87);
+    periodic(timers);
+    await flush();
+    periodic(timers);
+    await flush();
+    expect(chain.markets.SOL!.position).toBe(1049);
+    expect(grid(mgr, "SOL")!.state).toMatchObject({ status: "halted", haltKind: "position" });
+    expect(alerts.filter((a) => a.startsWith("stop-triggered"))).toHaveLength(1);
     mgr.close();
   });
 
