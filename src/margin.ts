@@ -138,6 +138,53 @@ export function liqInsideRange(m: { liqDown: number | null; liqUp: number | null
 }
 
 /**
+ * Two of Start's rules, also the import's: (4) the budget is at least the margin the grid needs (`requiredMarginUsd`:
+ * Phoenix's initial margin for the worst side, at the higher of the mark and that side's average order price), and
+ * (5) neither budget liquidation price falls inside the grid's own range. `margin` is `gridMargin` of `g` with
+ * `budget`. Null when both hold; else why not, with the numbers.
+ */
+export function budgetProblem(g: GridState, margin: GridMargin, budget: number): string | null {
+  const { maxLeverage, baseLotsDecimals } = g.market;
+  const base = (lots: number) => lots / 10 ** baseLotsDecimals;
+  const sym = g.config.symbol;
+  if (margin.requiredMarginUsd > budget) {
+    const long = margin.requiredSide === "long";
+    const lots = long ? margin.longLots : margin.shortLots;
+    return `this grid needs ${money(margin.requiredMarginUsd)} of initial margin at ${maxLeverage}x, more than its budget of ${money(budget)}: its ${margin.requiredSide} side, ${base(lots)} ${sym} with every ${long ? "buy" : "sell"} filled, valued at ${money(margin.requiredPriceUsd)} (the higher of the mark and that side's average order price). Lower the size or raise the budget.`;
+  }
+  const { lower, upper } = g.config;
+  const fix = "Lower the size, raise the budget or narrow the range.";
+  const inside = liqInsideRange(margin, { lower, upper });
+  if (inside === "down") return `with its budget of ${money(budget)}, this grid could be liquidated near ${money(margin.liqDown!)}, inside its own range (${lower}–${upper}), if the price falls through every buy. ${fix}`;
+  if (inside === "up") return `with its budget of ${money(budget)}, this grid could be liquidated near ${money(margin.liqUp!)}, inside its own range (${lower}–${upper}), if the price rises through every sell. ${fix}`;
+  return null;
+}
+
+/**
+ * The smallest budget, to the cent, that `budgetProblem` accepts for `g` at `priceTicks`, found by trying budgets
+ * through `gridMargin` (budget left, and so both liquidation prices, grow with the budget). Null when the market's
+ * margin rules are unknown or no budget up to $1e12 does.
+ */
+export function smallestBudgetUsd(g: GridState, priceTicks: number): number | null {
+  const ok = (b: number) => budgetProblem(g, gridMargin(g, priceTicks, b), b) === null;
+  const need = gridMargin(g, priceTicks, 1).requiredMarginUsd;
+  if (!Number.isFinite(need) || g.market.maintenanceFraction === undefined) return null;
+  let hi = Math.max(0.01, Math.ceil(need * 100) / 100);
+  while (!ok(hi)) {
+    if (hi > 1e12) return null;
+    hi *= 2;
+  }
+  let lo = 0;
+  while (hi - lo > 0.005) {
+    const mid = (lo + hi) / 2;
+    if (ok(mid)) hi = mid;
+    else lo = mid;
+  }
+  const cents = Math.ceil(hi * 100) / 100;
+  return ok(cents) ? cents : Math.ceil(hi * 100 + 1) / 100;
+}
+
+/**
  * Whether the grid may start with its budget, checked before anything on the market is cancelled or
  * placed. `priceTicks` is the start mark; `equityUsd` the account's equity on Phoenix (`accountMargin`, or the
  * collateral when the bot has no equity figure); `allocatedUsd` what the other grids' budgets and the margin of the
@@ -151,7 +198,6 @@ export function startCheck(g: GridState, priceTicks: number, a: { equityUsd: num
   const margin = gridMargin(g, priceTicks, budget);
   const base = (lots: number) => lots / 10 ** baseLotsDecimals;
   const sym = g.config.symbol;
-  const fix = "Lower the size, raise the budget or narrow the range.";
   // (2) the top leverage applies up to the first tier's size only
   const worstLots = Math.max(margin.longLots, margin.shortLots);
   if (tierMaxLots !== undefined && worstLots > tierMaxLots) {
@@ -163,18 +209,11 @@ export function startCheck(g: GridState, priceTicks: number, a: { equityUsd: num
     const held = (a.outsideMarginUsd ?? 0) > 0 ? "for your grids and for the margin of your other open positions" : "for your grids";
     return { error: `the budget ${money(budget)} is more than the vault has free: the account's equity on Phoenix is about ${money(a.equityUsd)}, ${money(a.allocatedUsd)} is set aside ${held}, ${money(free)} is free. Lower the budget or add margin.` };
   }
-  // (4) Phoenix's initial margin for the worst side, at the higher of the mark and that side's average order price
-  if (margin.requiredMarginUsd > budget) {
-    const long = margin.requiredSide === "long";
-    const lots = long ? margin.longLots : margin.shortLots;
-    return { error: `this grid needs ${money(margin.requiredMarginUsd)} of initial margin at ${maxLeverage}x, more than its budget of ${money(budget)}: its ${margin.requiredSide} side, ${base(lots)} ${sym} with every ${long ? "buy" : "sell"} filled, valued at ${money(margin.requiredPriceUsd)} (the higher of the mark and that side's average order price). Lower the size or raise the budget.` };
-  }
-  // (5) the budget must carry each side to the end of the range
-  const { lower, upper, stopBelow, stopAbove } = g.config;
+  // (4) and (5): the budget covers the margin the grid needs and carries each side to the end of the range
+  const problem = budgetProblem(g, margin, budget);
+  if (problem) return { error: problem };
+  const { stopBelow, stopAbove } = g.config;
   const { liqDown, liqUp } = margin;
-  const inside = liqInsideRange(margin, { lower, upper });
-  if (inside === "down") return { error: `with its budget of ${money(budget)}, this grid could be liquidated near ${money(liqDown!)}, inside its own range (${lower}–${upper}), if the price falls through every buy. ${fix}` };
-  if (inside === "up") return { error: `with its budget of ${money(budget)}, this grid could be liquidated near ${money(liqUp!)}, inside its own range (${lower}–${upper}), if the price rises through every sell. ${fix}` };
   // (6) a stop price only protects if the price reaches it before the liquidation price
   if (stopBelow !== undefined && liqDown !== null && stopBelow <= liqDown) return { error: `the lower stop price ${stopBelow} is at or beyond this grid's budget liquidation price ${money(liqDown)}: the position would be liquidated first. Raise the stop or the budget.` };
   if (stopAbove !== undefined && liqUp !== null && stopAbove >= liqUp) return { error: `the upper stop price ${stopAbove} is at or beyond this grid's budget liquidation price ${money(liqUp)}: the position would be liquidated first. Lower the stop or raise the budget.` };

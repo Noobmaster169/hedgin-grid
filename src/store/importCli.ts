@@ -8,7 +8,7 @@ import { readGridFile } from "../gridFile.js";
 import { fetchMark, fetchPhoenixMarkets } from "../phoenix/api.js";
 import { phoenixTraderAddress } from "../phoenix/accounts.js";
 import type { PerpMarket } from "../phoenix/types.js";
-import { ImportRefused, importJson } from "./import.js";
+import { ImportRefused, budgetReport, importJson } from "./import.js";
 import { AccountLocked, DatabaseUnreachable, openStore } from "./open.js";
 import { runReset } from "./reset.js";
 
@@ -19,14 +19,16 @@ import { runReset } from "./reset.js";
  * anything answers on the page's port (the old bot); and it refuses when the account already has a grid
  * row. Exit codes: 0 done, 2 refused, 1 failed.
  *
+ * `--budget <usd>`: the margin budget of the file's grid, how much of the vault's collateral it may use. Required
+ * when the grid is running or halted: without it the CLI prints the margin the grid needs and the smallest budget
+ * Start's rules accept, and refuses; with it, it prints the grid's margin and estimated liquidation prices with
+ * that budget and refuses one Start's rules refuse (`budgetReport`). Nothing is written before those checks.
+ *
  * `--reset` prints what an earlier import (and the new bot) stored for the vault's account; `--reset
  * --yes-delete` deletes it, so the import can run again after a rollback (see `reset.ts`). Same refusals.
  */
 export async function runImportCli(root: string, args: string[] = [], out: (line: string) => void = console.log): Promise<number> {
-  const unknown = args.filter((a) => a !== "--reset" && a !== "--yes-delete");
-  if (unknown.length) throw new ImportRefused(`unknown argument ${unknown.join(" ")} (use --reset, then --reset --yes-delete)`);
-  const reset = args.includes("--reset");
-  if (args.includes("--yes-delete") && !reset) throw new ImportRefused("--yes-delete goes with --reset");
+  const { reset, yes, budgetUsd } = importArgs(args);
   // the meter of this context is never written (no usage of its own is recorded), and nothing can be sent
   const ctx = createCtx(join(root, "config.json"), join(root, ".env"), { add: async () => undefined, since: async () => [] }, () => false);
   const { config } = ctx;
@@ -35,7 +37,7 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
   if (await answers(page)) throw new ImportRefused(`something answers on ${page}: stop the running bot first (its orders stay on the book)`);
   const account = { vault, trader: phoenixTraderAddress(ctx.vault).toBase58(), signer: ctx.signer.publicKey.toBase58() };
   if (reset) {
-    await runReset(config.databaseUrl, account, { yes: args.includes("--yes-delete"), out });
+    await runReset(config.databaseUrl, account, { yes, out });
     return 0;
   }
   const dataDir = resolve(root, config.dataDir);
@@ -61,6 +63,10 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
     }
     if (!market) throw new ImportRefused(`Phoenix does not list the market ${grid.config.symbol}; nothing was written`);
     markTicks = markUsd / usdPerTick(market);
+    // the budget is checked, and its figures printed, before anything is opened or written
+    const report = budgetReport(grid, market, markTicks, budgetUsd);
+    for (const line of report.lines) out(line);
+    if (report.refusal !== null) throw new ImportRefused(report.refusal);
   }
 
   const opened = await openStore(config.databaseUrl, account, {
@@ -71,7 +77,7 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
     },
   });
   try {
-    const r = await importJson(opened.store, { accountId: opened.accountId, grid, usageLines, market, markTicks, now: Date.now() });
+    const r = await importJson(opened.store, { accountId: opened.accountId, grid, usageLines, market, markTicks, now: Date.now(), ...(budgetUsd !== undefined ? { budgetUsd } : {}) });
     if (r.gridId !== null && grid) {
       const g = (await opened.store.getGrid(r.gridId))!.state;
       const lots = (n: number) => `${n / 10 ** g.market.baseLotsDecimals} ${g.config.symbol}`;
@@ -80,14 +86,8 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
       out(`imported grid ${r.gridId}: ${g.config.symbol} ${g.status}, ${g.config.lower}–${g.config.upper} in ${g.config.levels} levels, empty level ${g.e} (started at ${g.e0}), trader id ${g.traderId}`);
       out(`  ${Object.keys(g.resting).length} resting orders, grid position ${lots(pnl.positionLots)}, ${g.roundTrips} round trips, ${r.fills} fill records`);
       out(`  grid profit ${usd(pnl.matchedUsd)}, fees ${usd(pnl.feesUsd)}, funding ${usd(pnl.fundingUsd)}, floating ${usd(pnl.floatingUsd)} at the mark below`);
-      if (r.budget) {
-        const m = r.budget.margin;
-        const price = (n: number | null) => (n === null ? "none" : usd(n));
-        out(`  margin budget ASSUMED ${usd(r.budget.budgetUsd)}: twice the grid's initial margin at the mark ${usd(markUsd)} (Phoenix's stats/latest mark price, ${Math.round(markTicks * 1e6) / 1e6} ticks)`);
-        out(`    initial margin ${usd(m.initialMarginUsd)}, budget left ${usd(m.budgetLeftUsd)}, budget liquidation prices ${price(m.liqDown)} (down) / ${price(m.liqUp)} (up)`);
-      } else {
-        out(`  margin budget ${usd(g.config.marginBudgetUsd ?? 0)} (from the file)`);
-      }
+      if (r.budget) out(`  margin budget ${usd(r.budget.budgetUsd)} (--budget), checked at Phoenix's stats/latest mark price ${usd(markUsd)}`);
+      else out(`  a stopped grid: no budget needed${g.config.marginBudgetUsd !== undefined ? ` (the file's ${usd(g.config.marginBudgetUsd)} kept)` : ""}`);
     } else {
       out("no grid imported");
     }
@@ -101,6 +101,21 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
   } finally {
     await opened.close();
   }
+}
+
+/** The command line of `npm run import-json`: `--budget <usd>`, or `--reset` (with `--yes-delete`). Throws `ImportRefused`. */
+export function importArgs(args: string[]): { reset: boolean; yes: boolean; budgetUsd: number | undefined } {
+  const at = args.indexOf("--budget");
+  const budgetArg = at >= 0 ? args[at + 1] : undefined;
+  if (at >= 0 && (budgetArg === undefined || !/^\d+(\.\d+)?$/.test(budgetArg) || !(Number(budgetArg) > 0))) throw new ImportRefused(`--budget needs a positive amount of USD, as in --budget 500 (got ${budgetArg ?? "nothing"})`);
+  const budgetUsd = budgetArg !== undefined ? Number(budgetArg) : undefined;
+  const rest = at >= 0 ? args.filter((_, i) => i !== at && i !== at + 1) : args;
+  const unknown = rest.filter((a) => a !== "--reset" && a !== "--yes-delete");
+  if (unknown.length) throw new ImportRefused(`unknown argument ${unknown.join(" ")} (use --budget <usd>; or --reset, then --reset --yes-delete)`);
+  const reset = args.includes("--reset");
+  if (reset && budgetUsd !== undefined) throw new ImportRefused("--budget goes with the import, not with --reset");
+  if (args.includes("--yes-delete") && !reset) throw new ImportRefused("--yes-delete goes with --reset");
+  return { reset, yes: args.includes("--yes-delete"), budgetUsd };
 }
 
 /** True when an HTTP server answers at `url` within 2 s. */

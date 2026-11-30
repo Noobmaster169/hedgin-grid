@@ -1,5 +1,5 @@
-import { type FillRecord, type GridState, type MarketParams, withPnlFields } from "../grid.js";
-import { type GridMargin, gridMargin } from "../margin.js";
+import { type FillRecord, type GridState, type MarketParams, usdPerTick, withPnlFields } from "../grid.js";
+import { type GridMargin, budgetProblem, gridMargin, smallestBudgetUsd } from "../margin.js";
 import type { PerpMarket } from "../phoenix/types.js";
 import { type Store, type SyncMarks, type UsageRow, fillKey, frozenMarket } from "./store.js";
 
@@ -24,8 +24,13 @@ export interface ImportOptions {
   usageLines: string[];
   /** The grid's market as Phoenix lists it now (margin rules, fees the file lacks). Unused without a grid. */
   market: PerpMarket | null;
-  /** The mark at import, in ticks: the assumed margin budget is measured at it. */
+  /** The mark at import, in ticks: the budget is checked at it. */
   markTicks: number;
+  /**
+   * The grid's margin budget (USD), the owner's `--budget`: required for a running or halted grid, checked by Start's
+   * own rules (`budgetProblem`). It replaces any budget the file had. Unused for a stopped grid (none needed).
+   */
+  budgetUsd?: number;
   now: number;
 }
 
@@ -38,7 +43,7 @@ export interface ImportResult {
   skippedLines: number;
   /** Why the usage was not (all) written; the grid stays imported. */
   usageError: string | null;
-  /** The budget the import assumed (the grid had none), the mark it used and the grid's margin with it. */
+  /** A live grid's budget as given, the mark it was checked at and the grid's margin with it; null for a stopped grid. */
   budget: { budgetUsd: number; markTicks: number; margin: GridMargin } | null;
 }
 
@@ -47,7 +52,7 @@ const NO_MARKS = { checkedSlot: 0, txSlot: 0, fillSlot: 0 };
 
 export async function importJson(store: Store, o: ImportOptions): Promise<ImportResult> {
   // everything is checked before anything is written
-  const prepared = o.grid ? prepareGrid(o.grid, o.market, o.markTicks) : null;
+  const prepared = o.grid ? prepareGrid(o.grid, o.market, o.markTicks, o.budgetUsd) : null;
   const usage = usageRowsFrom(o.usageLines);
   const grids = await store.listGrids(o.accountId, { limit: 1 });
   if (grids.length) throw new ImportRefused(`the account already has ${grids.length} grid in the database (id ${grids[0]!.id}): the import has run before, or the new bot has started a grid. Nothing was imported.`);
@@ -74,14 +79,16 @@ export async function importJson(store: Store, o: ImportOptions): Promise<Import
   return { gridId, fills: prepared?.state.fills.length ?? 0, usageRows: written, usageMinutes: usage.minutes, skippedLines: usage.skipped, usageError, budget: prepared?.budget ?? null };
 }
 
+const LIVE = ["running", "halted"];
+const usd = (n: number) => `$${n.toFixed(2)}`;
+
 /**
- * The file's grid as the store keeps it: P&L fields rebuilt (`withPnlFields`), a `seq` on every fill
- * record (its stream seq where the file's `appliedSeqs` give it, else the store's fallback, `fillKey`, set
- * once so the engine and the store agree on it), the
- * market frozen with the margin rules and fees the file lacks taken from the current market, and a margin
- * budget of twice its initial margin at the mark when it has none. Throws `ImportRefused`.
+ * The file's grid as the store keeps it, before its budget: P&L fields rebuilt (`withPnlFields`), a `seq` on every
+ * fill record (its stream seq where the file's `appliedSeqs` give it, else the store's fallback, `fillKey`, set once
+ * so the engine and the store agree on it), and the market frozen with the margin rules and fees the file lacks
+ * taken from the current market. Throws `ImportRefused`.
  */
-export function prepareGrid(file: GridState, market: PerpMarket | null, markTicks: number): { state: GridState; budget: ImportResult["budget"] } {
+export function importedState(file: GridState, market: PerpMarket | null): GridState {
   const sym = file.config?.symbol;
   if (file.status === "starting" || (file.status === "running" && file.traderId === null)) {
     throw new ImportRefused(`the ${sym} grid in grid.json was caught while it was starting (running, no trader id): start the old bot again and let it finish, or stop the grid there, then import.`);
@@ -96,8 +103,8 @@ export function prepareGrid(file: GridState, market: PerpMarket | null, markTick
   const pick = <K extends keyof MarketParams>(k: K): MarketParams[K] => (own[k] ?? market[k as keyof PerpMarket]) as MarketParams[K];
   const merged: MarketParams = { tickSize: market.tickSize, baseLotsDecimals: market.baseLotsDecimals, makerFee: pick("makerFee"), takerFee: pick("takerFee"), maxLeverage: pick("maxLeverage"), maintenanceFraction: pick("maintenanceFraction") };
   const m = frozenMarket(merged);
-  if (!(m.maxLeverage! > 0) || !(m.maintenanceFraction! >= 0)) throw new ImportRefused(`${sym}: margin rules unknown (no max leverage or maintenance margin for this market), so the grid's margin budget can't be worked out`);
-  const s0 = withPnlFields({
+  if (!(m.maxLeverage! > 0) || !(m.maintenanceFraction! >= 0)) throw new ImportRefused(`${sym}: margin rules unknown (no max leverage or maintenance margin for this market), so the grid's margin budget can't be checked`);
+  return withPnlFields({
     ...file,
     market: m,
     fills: withSeqs(file.fills ?? [], file.appliedSeqs ?? []),
@@ -105,11 +112,62 @@ export function prepareGrid(file: GridState, market: PerpMarket | null, markTick
     haltKind: file.haltKind ?? null,
     basePositionLots: file.basePositionLots ?? 0,
   });
-  if (s0.config.marginBudgetUsd !== undefined) return { state: s0, budget: null };
+}
+
+/**
+ * What `npm run import-json` prints of a live grid's budget, and why it refuses one (null: it imports). Without
+ * `budgetUsd`: the grid, the margin it needs and the smallest budget Start's rules accept (`smallestBudgetUsd`), and
+ * a refusal. With it: the budget beside the grid's margin needed, the margin Phoenix reserves, its budget left and
+ * both `Est. liq. price (this grid's budget)` figures beside its range, all `gridMargin`'s at the mark; refused when
+ * `budgetProblem` (Start's rules) refuses it. `state`: the grid with that budget. A stopped grid needs none (no
+ * lines). Throws `ImportRefused` as `importedState` does.
+ */
+export function budgetReport(file: GridState, market: PerpMarket | null, markTicks: number, budgetUsd: number | undefined): { lines: string[]; refusal: string | null; state: GridState | null } {
+  if (file.status === "stopped") return { lines: [], refusal: null, state: null };
+  const s0 = importedState(file, market);
+  const { symbol: sym, lower, upper, levels } = s0.config;
   if (!(markTicks > 0) || !Number.isFinite(markTicks)) throw new ImportRefused(`no usable mark for ${sym} (${markTicks} ticks)`);
-  const budgetUsd = Math.ceil(gridMargin(s0, markTicks, 1).initialMarginUsd * 2);
+  const head = `  ${sym} ${s0.status}, range ${lower}–${upper} in ${levels} levels, mark ${usd(markTicks * usdPerTick(s0.market))}`;
+  if (budgetUsd === undefined) {
+    const need = gridMargin(s0, markTicks, 1).requiredMarginUsd;
+    const least = smallestBudgetUsd(s0, markTicks);
+    return {
+      lines: [
+        head,
+        `  margin needed ${usd(need)}; the smallest budget the margin check accepts: ${least === null ? "none" : usd(least)}`,
+        "  --budget <usd> is how much of the vault's Phoenix collateral this grid may use: Start's checks apply to it, it is set aside for the grid, and only the rest is free for other grids. It cannot be changed later.",
+      ],
+      refusal: `--budget is required for a ${s0.status} grid: run npm run import-json -- --budget <usd> (see docs/cutover.md, step 4). Nothing was written.`,
+      state: null,
+    };
+  }
+  if (!(budgetUsd > 0) || !Number.isFinite(budgetUsd)) return { lines: [head], refusal: `--budget must be a positive amount of USD (got ${budgetUsd}). Nothing was written.`, state: null };
   const state = { ...s0, config: { ...s0.config, marginBudgetUsd: budgetUsd } };
-  return { state, budget: { budgetUsd, markTicks, margin: gridMargin(state, markTicks, budgetUsd) } };
+  const m = gridMargin(state, markTicks, budgetUsd);
+  const liq = (n: number | null) => (n === null ? "none" : usd(n));
+  const problem = budgetProblem(state, m, budgetUsd);
+  return {
+    lines: [
+      head,
+      `  budget ${usd(budgetUsd)}: margin needed ${usd(m.requiredMarginUsd)}, margin Phoenix reserves (est.) ${usd(m.initialMarginUsd)}, budget left ${usd(m.budgetLeftUsd)}`,
+      `  Est. liq. price (this grid's budget): ${liq(m.liqDown)} / ${liq(m.liqUp)}, beside the range ${lower}–${upper}`,
+    ],
+    refusal: problem === null ? null : `--budget ${usd(budgetUsd)} is refused: ${problem} Nothing was written.`,
+    state,
+  };
+}
+
+/**
+ * The file's grid as the store keeps it (`importedState`), with its budget: a running or halted grid takes
+ * `budgetUsd`, which Start's rules must accept at `markTicks` (`budgetReport`); a stopped one keeps what it had.
+ * Throws `ImportRefused`.
+ */
+export function prepareGrid(file: GridState, market: PerpMarket | null, markTicks: number, budgetUsd?: number): { state: GridState; budget: ImportResult["budget"] } {
+  if (!LIVE.includes(file.status)) return { state: importedState(file, market), budget: null };
+  if (budgetUsd === undefined) throw new ImportRefused(`the ${file.config?.symbol} grid in grid.json is ${file.status}: give it a margin budget with --budget <usd> (how much of the vault's collateral it may use). Nothing was written.`);
+  const r = budgetReport(file, market, markTicks, budgetUsd);
+  if (r.refusal !== null || !r.state) throw new ImportRefused(r.refusal ?? "no budget");
+  return { state: r.state, budget: { budgetUsd, markTicks, margin: gridMargin(r.state, markTicks, budgetUsd) } };
 }
 
 /**

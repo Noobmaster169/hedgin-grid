@@ -84,22 +84,39 @@ later version: stop the bot (`kill -TERM`, as in step 2), `git switch --detach f
 
 ## 4. Import
 
+The old bot treated the whole vault as this grid's margin; the new one asks how much of it this grid may use.
+If this is your only grid, give it the vault's whole Phoenix collateral (the snapshot from step 1 shows it), rounded down to a dollar. A smaller budget frees the rest for other grids and moves this grid's estimated liquidation prices closer. The budget cannot be changed later: to change it, stop the grid and start a new one.
+
+The collateral in the snapshot:
+
 ```
-npm run import-json
+node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(Math.floor(Number(s.collateralBalance.ui)))' data/cutover-phoenix-before.json
 ```
 
-It refuses (exit 2, `import refused: …`) when anything answers on the page's port, when a bot of the new
-version holds the vault, or when the database already has a grid or RPC usage. It reads Phoenix's public
-API for the market and its mark price. A good run prints, for example:
+Then, with that figure:
+
+```
+npm run import-json -- --budget <usd>
+```
+
+Without `--budget` (for a running or halted grid) it prints the grid, the margin it needs and the smallest
+budget the margin check accepts, and refuses (exit 2) having written nothing. It also refuses (exit 2, nothing
+written) a budget below the margin the grid needs, or one whose estimated liquidation price falls inside the
+grid's range: the same two rules Start applies. It refuses as well when anything answers on the page's port,
+when a bot of the new version holds the vault, or when the database already has a grid or RPC usage. It reads
+Phoenix's public API for the market and its mark price. A good run prints, for example (a 0.49 SOL an order
+grid, one buy filled at $133.50, the mark at $137.42, no fees; the figures are `src/margin.ts`'s):
 
 ```
 read …/data/grid.json: a running SOL grid
 read …/data/rpc-usage.jsonl: 2875 lines
+  SOL running, range 120–150 in 20 levels, mark $137.42
+  budget $1000.00: margin needed $27.93, margin Phoenix reserves (est.) $26.93, budget left $1001.92
+  Est. liq. price (this grid's budget): none / $340.67, beside the range 120–150
 imported grid 1: SOL running, 120–150 in 20 levels, empty level 9 (started at 10), trader id 4242
-  20 resting orders, grid position 0.5 SOL, 14 round trips, 61 fill records
-  grid profit $3.10, fees $0.42, funding -$0.05, floating -$0.80 at the mark below
-  margin budget ASSUMED $46.00: twice the grid's initial margin at the mark $137.42 (Phoenix's stats/latest mark price, 13742 ticks)
-    initial margin $22.63, budget left $47.83, budget liquidation prices $91.20 (down) / none (up)
+  20 resting orders, grid position 0.49 SOL, 0 round trips, 1 fill records
+  grid profit $0.00, fees $0.00, funding $0.00, floating $1.92 at the mark below
+  margin budget $1000.00 (--budget), checked at Phoenix's stats/latest mark price $137.42
 RPC usage: 2875 minutes, 38112 rows written, 0 lines skipped (unreadable)
 done. grid.json and rpc-usage.jsonl were only read; nothing in data/ changed.
 ```
@@ -107,16 +124,15 @@ done. grid.json and rpc-usage.jsonl were only read; nothing in data/ changed.
 Check against the snapshot: the level, the trader id, the number of orders and the round trips are the
 ones in `data/cutover-state-before.json`; the grid profit and fees are what the old page showed.
 
-The old grid never had a margin budget. The import gives it twice the initial margin Phoenix reserves for
-it at the current mark, rounded up to a dollar, and prints that figure. The budget changes nothing on
-the book. It is set aside for the grid: new grids can only take what is free, the account's equity that no
-grid's budget holds (see the README's "Budgets and what the numbers mean"). The budget liquidation prices it
-prints are the page's `Est. liq. price (this grid's budget)`: where the grid would be liquidated if its budget
-were all it had. They are the bot's estimate: while every grid stays inside its own estimated prices, the
-budgets fit the account and you hold no position outside your grids, Phoenix's real liquidation should be at
-or beyond them. That rests on the bot's reading of Phoenix's margin rules, which `scripts/check-margin.ts`
-compares with Phoenix's own figures; Phoenix's figures are the ones that count.
-After the start, `/api/state` shows the figure as `grid.config.marginBudgetUsd`.
+The budget changes nothing on the book. It is set aside for the grid: new grids can only take what is free,
+the account's equity that no grid's budget (and no other position's margin) holds (see the README's "Budgets
+and what the numbers mean"). The liquidation prices it prints are the page's `Est. liq. price (this grid's
+budget)`: where the grid would be liquidated if its budget were all it had. They are the bot's estimate: while
+every grid stays inside its own estimated prices, the budgets fit the account and any position outside your
+grids stays within the margin set aside for it, Phoenix's real liquidation should be at or beyond them. That
+rests on the bot's reading of Phoenix's margin rules, which `npm run check-margin` compares with Phoenix's own
+figures (step 6); Phoenix's figures are the ones that count. After the start, `/api/state` shows the budget as
+`grid.config.marginBudgetUsd`.
 
 If the last line says `RPC usage import FAILED` (exit 1), the grid is imported and only the usage history
 is short. It cannot be completed later: a second import is refused once the grid exists. The RPC page then
@@ -213,6 +229,8 @@ account row stays. Read the counts of the first command before running the secon
 | import: `the database already holds RPC usage` | the import ran, or the new bot ran, before | as above: after a rollback, reset first |
 | import: `… was caught while it was starting (running, no trader id)` | the old bot was stopped in the middle of a Start | roll back (step 7), let the old bot finish the Start or stop the grid there, then start again from step 1 |
 | import: `cannot read Phoenix's market data: …; nothing was written` | Phoenix's API is unreachable or answered with an error or an unexpected shape | try again in a minute. If it stays down, the old bot cannot start either (it reads the same API at startup): wait for it, the orders wait on the book |
+| import: `--budget is required for a running grid` | no `--budget` was given; nothing was written | step 4: the lines above it show the margin the grid needs and the smallest budget accepted |
+| import: `--budget $… is refused: this grid needs $… of initial margin` or `… could be liquidated near $…, inside its own range` | the budget is below what the grid needs, or too small to carry it to the ends of its range; nothing was written | a larger budget (up to the vault's collateral). If even the whole collateral is refused, the vault cannot carry this grid: roll back (step 7) and stop or resize it on the old bot |
 | import: `margin rules unknown`, `Phoenix does not list the market` | Phoenix's API did not give what the import needs | try again in a minute. Nothing was written |
 | import: `tick size or lot size changed since the grid started` | Phoenix changed the market's ticks or lots | the grid's levels no longer mean the same prices: do not import. Roll back and stop the grid on the old bot |
 | import: `Invalid config: databaseUrl: missing` / `cannot reach the database` | `.env` has no `DATABASE_URL`, or Postgres is down | step 3. Check `psql` connects |

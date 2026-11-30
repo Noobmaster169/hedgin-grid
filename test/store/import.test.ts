@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, it } from "vitest";
 import type { GridState } from "../../src/grid.js";
-import { gridMargin } from "../../src/margin.js";
+import { budgetProblem, gridMargin } from "../../src/margin.js";
 import { Meter } from "../../src/meter.js";
 import type { PerpMarket } from "../../src/phoenix/types.js";
-import { ImportRefused, importJson } from "../../src/store/import.js";
+import { ImportRefused, budgetReport, importJson } from "../../src/store/import.js";
 import { MemoryStore } from "../../src/store/memoryStore.js";
 import { type Db, migrate, openDb } from "../../src/store/pg.js";
 import { PgStore } from "../../src/store/pgStore.js";
@@ -95,8 +95,8 @@ for (const [name, make] of stores) {
       const accountId = await store.ensureAccount({ vault: "vault", trader: "trader", signer: "signer" });
       return { store, accountId };
     };
-    const run = (store: Store, accountId: number, grid: GridState | null, usageLines: string[] = [], market: PerpMarket = CURRENT) =>
-      importJson(store, { accountId, grid, usageLines, market, markTicks: MARK, now: NOW });
+    const run = (store: Store, accountId: number, grid: GridState | null, usageLines: string[] = [], market: PerpMarket = CURRENT, budgetUsd: number | null = 50) =>
+      importJson(store, { accountId, grid, usageLines, market, markTicks: MARK, now: NOW, ...(budgetUsd !== null ? { budgetUsd } : {}) });
 
     it("the live grid's file imports to one running grid with its resting orders and fills", async () => {
       const { store, accountId } = await fresh();
@@ -178,22 +178,44 @@ for (const [name, make] of stores) {
       expect((await b.store.getGrid(halted.gridId!))!.state).toMatchObject({ status: "halted", haltKind: "position", resting: {} });
     });
 
-    it("the assumed budget is twice the initial margin at the mark, rounded up to a dollar", async () => {
+    it("a live grid needs a budget: without one nothing is written", async () => {
       const { store, accountId } = await fresh();
-      const r = await run(store, accountId, oldFile());
-      const g = (await store.getGrid(r.gridId!))!.state;
-      // worst side 98 lots (two buys) = 0.98 SOL × $100 ÷ 25 = $3.92; twice that is $7.84
-      expect(gridMargin(g, MARK, 1).initialMarginUsd).toBeCloseTo(3.92, 9);
-      expect(g.config.marginBudgetUsd).toBe(8);
-      expect(r.budget).toEqual({ budgetUsd: 8, markTicks: MARK, margin: gridMargin(g, MARK, 8) });
+      await expect(run(store, accountId, oldFile(), USAGE, CURRENT, null)).rejects.toThrow(/the SOL grid in grid\.json is running: give it a margin budget with --budget/);
+      await expect(run(store, accountId, oldFile({ status: "halted", haltKind: "book", haltReason: "x" }), [], CURRENT, null)).rejects.toThrow(ImportRefused);
+      expect(await store.listGrids(accountId, { limit: 10 })).toEqual([]);
+      expect(await store.usageSince(0)).toEqual([]);
+      // a stopped grid needs none
+      expect((await run(store, accountId, oldFile({ status: "stopped", stoppedBy: "user" }), [], CURRENT, null)).budget).toBeNull();
     });
 
-    it("a budget the file already has is kept", async () => {
+    it("a budget below the margin the grid needs is refused, by Start's own rule, and nothing is written", async () => {
       const { store, accountId } = await fresh();
+      // the short side: 0.98 SOL at the sells' average $101.50 / 25 = $3.98
+      await expect(run(store, accountId, oldFile(), USAGE, CURRENT, 3.5)).rejects.toThrow("--budget $3.50 is refused: this grid needs $3.98 of initial margin at 25x, more than its budget of $3.50");
+      expect(await store.listGrids(accountId, { limit: 10 })).toEqual([]);
+      expect(await store.usageSince(0)).toEqual([]);
+    });
+
+    it("a budget whose estimated liquidation price falls inside the range is refused, by Start's own rule", async () => {
+      const { store, accountId } = await fresh();
+      // at 1000x the margin needed is $0.10, but $1 (with the round trip's $0.49 and $0.01 of fees) carries the two
+      // buys only to (96.53 - 1.48) / (0.98 x 0.98) = $98.97
+      await expect(run(store, accountId, oldFile(), [], { ...CURRENT, maxLeverage: 1000 }, 1)).rejects.toThrow("--budget $1.00 is refused: with its budget of $1.00, this grid could be liquidated near $98.97, inside its own range (98–102), if the price falls through every buy.");
+      expect(await store.listGrids(accountId, { limit: 10 })).toEqual([]);
+    });
+
+    it("a budget that passes is the grid's: imported with its margin at the mark", async () => {
+      const { store, accountId } = await fresh();
+      const r = await run(store, accountId, oldFile(), [], CURRENT, 40);
+      const g = (await store.getGrid(r.gridId!))!.state;
+      expect(g.config.marginBudgetUsd).toBe(40);
+      expect(r.budget).toEqual({ budgetUsd: 40, markTicks: MARK, margin: gridMargin(g, MARK, 40) });
+      expect(budgetProblem(g, gridMargin(g, MARK, 40), 40)).toBeNull();
+      // whatever budget the file had, the one given is the grid's
+      const b = await fresh();
       const f = oldFile();
-      const r = await run(store, accountId, { ...f, config: { ...f.config, marginBudgetUsd: 300 } });
-      expect((await store.getGrid(r.gridId!))!.state.config.marginBudgetUsd).toBe(300);
-      expect(r.budget).toBeNull();
+      const s = await run(b.store, b.accountId, { ...f, config: { ...f.config, marginBudgetUsd: 300 } }, [], CURRENT, 40);
+      expect((await b.store.getGrid(s.gridId!))!.state.config.marginBudgetUsd).toBe(40);
     });
 
     it("a market without margin rules is refused", async () => {
@@ -302,7 +324,7 @@ describe("after an import", () => {
   for (const [name, make] of stores) {
     it.skipIf(!make)(`a grid file of the current version, holding inventory, resumes on ${name} placing and cancelling nothing, and refuses a replay of its fill`, async () => {
       const h = await setup({ store: await make!() });
-      const r = await importJson(h.store, { accountId: h.accountId, grid: currentFile(), usageLines: [], market: { ...SOL }, markTicks: MARK, now: NOW });
+      const r = await importJson(h.store, { accountId: h.accountId, grid: currentFile(), usageLines: [], market: { ...SOL }, markTicks: MARK, now: NOW, budgetUsd: 50 });
       const sol = h.chain.markets.SOL!;
       sol.book = Object.values(currentFile().resting).map((o) => ({ side: o.side, priceTicks: o.priceTicks, remainingLots: o.remainingLots }));
       sol.position = 49;
@@ -325,7 +347,7 @@ describe("after an import", () => {
 
   it("the manager resumes the imported grid running and places nothing", async () => {
     const h = await setup();
-    const r = await importJson(h.store, { accountId: h.accountId, grid: oldFile(), usageLines: [], market: { ...SOL }, markTicks: MARK, now: NOW });
+    const r = await importJson(h.store, { accountId: h.accountId, grid: oldFile(), usageLines: [], market: { ...SOL }, markTicks: MARK, now: NOW, budgetUsd: 50 });
     // the chain shows what the old bot left: its four orders, no position
     const sol = h.chain.markets.SOL!;
     sol.book = Object.values(oldFile().resting).map((o) => ({ side: o.side, priceTicks: o.priceTicks, remainingLots: o.remainingLots }));
@@ -337,5 +359,37 @@ describe("after an import", () => {
     expect(sol.cancels).toBe(0);
     expect(sol.logs.join("\n")).not.toMatch(/HALT/);
     h.mgr.close();
+  });
+});
+
+describe("budgetReport (what npm run import-json prints of the budget)", () => {
+  it("without --budget: the grid, the margin it needs, the smallest budget the margin check accepts, and what --budget means; refused", () => {
+    const r = budgetReport(oldFile(), CURRENT, MARK, undefined);
+    expect(r.refusal).toMatch(/^--budget is required for a running grid/);
+    expect(r.lines).toEqual([
+      "  SOL running, range 98–102 in 4 levels, mark $100.00",
+      "  margin needed $3.98; the smallest budget the margin check accepts: $3.98",
+      "  --budget <usd> is how much of the vault's Phoenix collateral this grid may use: Start's checks apply to it, it is set aside for the grid, and only the rest is free for other grids. It cannot be changed later.",
+    ]);
+    // at 1000x the liquidation rule asks for more than the margin needed
+    expect(budgetReport(oldFile(), { ...CURRENT, maxLeverage: 1000 }, MARK, undefined).lines[1]).toBe("  margin needed $0.10; the smallest budget the margin check accepts: $2.01");
+  });
+
+  it("with --budget: the budget, the mark, margin needed, the margin Phoenix reserves, budget left and both estimated liquidation prices beside the range", () => {
+    const r = budgetReport(oldFile(), CURRENT, MARK, 40);
+    const m = gridMargin(r.state!, MARK, 40);
+    expect(r.refusal).toBeNull();
+    // budget left: $40 + the round trip's $0.49 − its $0.01 of fees; every figure is gridMargin's at the mark
+    expect([m.requiredMarginUsd, m.initialMarginUsd, m.budgetLeftUsd, m.liqDown, m.liqUp].map((v) => v!.toFixed(2))).toEqual(["3.98", "3.92", "40.48", "58.36", "140.01"]);
+    expect(r.lines).toEqual([
+      "  SOL running, range 98–102 in 4 levels, mark $100.00",
+      "  budget $40.00: margin needed $3.98, margin Phoenix reserves (est.) $3.92, budget left $40.48",
+      "  Est. liq. price (this grid's budget): $58.36 / $140.01, beside the range 98–102",
+    ]);
+    expect(budgetReport(oldFile(), CURRENT, MARK, 3.5).refusal).toMatch(/^--budget \$3\.50 is refused: this grid needs \$3\.98/);
+  });
+
+  it("a stopped grid needs no budget", () => {
+    expect(budgetReport(oldFile({ status: "stopped" }), CURRENT, MARK, undefined)).toEqual({ lines: [], refusal: null, state: null });
   });
 });
