@@ -170,7 +170,7 @@ export function fakeChain() {
           return { ok: false, error: out.kind === "failed" ? out.error : "dry run", mayLand: out.kind === "failed" && out.mayLand === true };
         },
         takerFill: async () => null,
-        readBook: async (s, _id, minSlot) => (own(s), x.bookReads++, x.minSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: x.price, slot }),
+        readBook: async (s, _id, minSlot) => (own(s), x.bookReads++, x.minSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: x.price, top: { bidTicks: x.price - 1, askTicks: x.price + 1 }, slot }),
         sleep: async () => undefined,
       };
     },

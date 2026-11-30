@@ -63,10 +63,10 @@ async function readOrderbook(conn: Connection, orderbook: PublicKey): Promise<Bu
 }
 
 /** Our orders, the book mid (ticks) and the slot read at, from one full read at `minContextSlot` or later. */
-export async function readBook(conn: Connection, orderbook: PublicKey, traderId: number, minContextSlot = 0): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }> {
+export async function readBook(conn: Connection, orderbook: PublicKey, traderId: number, minContextSlot = 0): Promise<{ orders: OurOrder[]; midTicks: number | null; top: { bidTicks: number; askTicks: number } | null; slot: number }> {
   const { context, value } = await conn.getAccountInfoAndContext(orderbook, { commitment: "confirmed", ...(minContextSlot ? { minContextSlot } : {}) });
   if (!value) throw new Error(`orderbook ${orderbook.toBase58()} not found`);
-  return { orders: ourOrders(value.data, traderId), midTicks: bookMidTicks(value.data), slot: context.slot };
+  return { orders: ourOrders(value.data, traderId), midTicks: bookMidTicks(value.data), top: bookTopTicks(value.data), slot: context.slot };
 }
 
 /**

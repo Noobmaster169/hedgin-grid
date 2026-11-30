@@ -30,8 +30,11 @@ export interface EngineDeps {
   takerFill(symbol: string, signature: string): Promise<{ side: Side; lots: number; quoteUsd: number; feeUsd?: number } | null>;
   /** Funding paid (−) or received (+) on the market since `sinceMs`; null when it can't be read. */
   funding?(symbol: string, sinceMs: number): Promise<number | null>;
-  /** Our orders, read from a node at `minSlot` or later; `slot` is the slot it was read at. */
-  readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; slot: number }>;
+  /**
+   * Our orders, read from a node at `minSlot` or later; `slot` is the slot it was read at. `top`: the best bid and
+   * ask (null when a side is empty; absent: not known), which a halted grid's check needs before it uses the mid.
+   */
+  readBook(symbol: string, traderId: number, minSlot: number): Promise<{ orders: OurOrder[]; midTicks: number | null; top?: { bidTicks: number; askTicks: number } | null; slot: number }>;
   /** The settled position, read at `minSlot` or later, and the slot it was read at. */
   readPosition(symbol: string, minSlot: number): Promise<{ positionLots: number; collateralUsd: number; slot: number }>;
   /** What the other grids' budgets hold now (USD; halted grids' included), so a new grid's budget must fit the rest of the equity. Default 0. */
@@ -79,6 +82,8 @@ const STOP_CLOSE_RETRIES = 3;
 const STOP_RETRY_MS = 30_000;
 /** After a halted grid's close was sent but not confirmed: by then it has landed or can no longer land. */
 const UNCONFIRMED_CLOSE_WAIT_MS = 150_000;
+/** A halted grid's check uses the book's mid for its stop prices only when the spread is at most this share of it. */
+const HALTED_MAX_SPREAD = 0.01;
 /** Further attempts at a halt's cancel-all when the first one fails, 2 s apart. */
 const HALT_CANCEL_RETRIES = 3;
 /** Why a running grid halts on an empty book after a Stop that cancelled its orders but could not be stored. */
@@ -809,13 +814,21 @@ export class Engine {
   /**
    * A halted grid's book check: with a stop price that can close (`closesAtStop`), the book's mid is read and taken
    * as a trade at that price (`onPrice`), so its stop prices apply while the stream is down, as a running grid's
-   * check does. Nothing else is read, placed or changed; otherwise nothing is read.
+   * check does; but only when the book has both sides and a spread of at most 1 % of the mid (otherwise this period
+   * is skipped, with a log line). Nothing else is read, placed or changed; otherwise nothing is read.
    */
   private async haltedLook(g: GridState) {
     if ((g.config.stopBelow === undefined && g.config.stopAbove === undefined) || !closesAtStop(g) || this.stopping) return;
     const book = await this.deps.readBook(g.config.symbol, g.traderId ?? 0, this.txSlot);
     this.view = { ...this.view, midTicks: book.midTicks, at: this.deps.now() };
-    if (book.midTicks !== null && this.grid === g) this.onPrice(g.config.symbol, book.midTicks);
+    const mid = book.midTicks;
+    const top = book.top;
+    if (mid === null || !top || top.askTicks - top.bidTicks > HALTED_MAX_SPREAD * mid) {
+      const why = mid === null || !top ? "the book has no bid or no ask" : `its spread ${this.price(top.bidTicks)}–${this.price(top.askTicks)} is over ${HALTED_MAX_SPREAD * 100} % of the mid`;
+      this.log("check", `book check: the book's mid is not used for the halted grid's stop prices this time: ${why}`);
+      return;
+    }
+    if (this.grid === g) this.onPrice(g.config.symbol, mid);
   }
 
   /**

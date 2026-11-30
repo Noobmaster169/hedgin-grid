@@ -80,7 +80,7 @@ export function fakeExchange(opts: { saved?: GridState | null; sync?: SyncMarks;
       slot += 1;
       return slot;
     },
-    readBook: async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), slot }),
+    readBook: async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: T(100), top: { bidTicks: T(100) - 1, askTicks: T(100) + 1 }, slot }),
     readPosition: async (_s, minSlot) => (x.positionMinSlots.push(minSlot), { positionLots: x.position, collateralUsd: 1000, slot }),
     save: async (s, sync) => {
       x.order.push("save");

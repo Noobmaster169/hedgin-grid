@@ -1357,7 +1357,7 @@ describe("Engine", () => {
 
     it("a book check of a halted grid takes the book's mid as a trade: beyond the stop it closes the grid's part; with no stop price it reads nothing", async () => {
       const { x, deps, e } = await halted("book");
-      deps.readBook = async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: [], midTicks: T(87), slot: x.slot() });
+      deps.readBook = async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: [], midTicks: T(87), top: { bidTicks: T(86.99), askTicks: T(87.01) }, slot: x.slot() });
       await e.check();
       await e.idle();
       expect(x.closes).toEqual([`SOL sell ${SIZE}`]);
@@ -1366,6 +1366,28 @@ describe("Engine", () => {
       const reads = none.x.bookMinSlots.length;
       await none.e.check();
       expect(none.x.bookMinSlots).toHaveLength(reads);
+    });
+
+    it("a halted grid's book check skips a mid from a one-sided book or a spread over 1 % of it (a log line, no alert); a running grid's check is unchanged", async () => {
+      const { x, deps, e } = await halted("book");
+      for (const top of [null, { bidTicks: T(80), askTicks: T(94) }]) {
+        deps.readBook = async (_s, _id, minSlot) => (x.bookMinSlots.push(minSlot), { orders: [], midTicks: T(87), top, slot: x.slot() });
+        await e.check();
+        await e.idle();
+      }
+      expect(x.closes).toEqual([]);
+      expect(x.alerts).toEqual([]);
+      expect(e.state().grid?.status).toBe("halted");
+      expect(x.logs.filter((l) => /the book's mid is not used/.test(l))).toHaveLength(2);
+      // a running grid: its check takes the mid as before, whatever the spread
+      const f = fakeExchange();
+      const r = new Engine(f.deps);
+      await r.start({ ...CFG, stopBelow: 88 });
+      const read = f.deps.readBook;
+      f.deps.readBook = async (s, id, m) => ({ ...(await read(s, id, m)), midTicks: T(87), top: null });
+      await r.check();
+      await r.idle();
+      expect(r.state().grid).toMatchObject({ status: "stopped", stoppedBy: "stop-below" });
     });
 
     it("a position halt (or one the mismatch made): the book check reads nothing", async () => {
