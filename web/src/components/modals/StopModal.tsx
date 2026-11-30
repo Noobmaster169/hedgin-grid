@@ -16,11 +16,13 @@ export function StopModal({ open, onClose, grid, mark, onDone, traderView, halte
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<{ closed?: CloseResult; error?: string } | null>(null);
   const whole = g.haltKind === "position";
-  // a halted grid stops its book checks, so its last read can be old: prefer Phoenix's live view then
+  // decided from the grid's status, not from which modal was opened: the bot decides the same way
+  const isHalted = g.status === "halted";
+  // a halted grid's book check reads no position, so its last read can be old: prefer Phoenix's live view then
   const live = traderView ? Math.round((traderView.position?.size ?? 0) * 10 ** g.market.baseLotsDecimals) : null;
-  const pos = halted && live !== null ? live : (grid.view.positionLots ?? live);
+  const pos = isHalted && live !== null ? live : (grid.view.positionLots ?? live);
   // a halted grid's part is known only while the position is what it was when it halted (the bot's rule, src/engine.ts stopNow)
-  const plan = pos === null ? null : closePlan(pos, whole ? null : g.basePositionLots, halted && !whole ? haltedPosition(g) : undefined);
+  const plan = pos === null ? null : closePlan(pos, whole ? null : g.basePositionLots, isHalted && !whole ? haltedPosition(g) : undefined);
   const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed, g.market, g.config.symbol);
   const finish = () => {
     setResult(null);
