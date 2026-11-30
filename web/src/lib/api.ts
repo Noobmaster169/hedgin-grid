@@ -21,6 +21,8 @@ export interface GridStateJson {
   status: "starting" | "running" | "stopped" | "halted";
   haltReason: string | null;
   haltKind: "position" | "order" | "book" | "startup" | null;
+  /** A halted grid: the position its halting check read (`src/grid.ts` `haltedPosition`); absent when none was stored. */
+  haltPositionLots?: number | null;
   traderId: number | null;
   startedAt: number;
   basePositionLots: number;

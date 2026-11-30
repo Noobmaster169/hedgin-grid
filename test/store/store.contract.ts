@@ -55,6 +55,16 @@ export function storeContract(make: () => Promise<Store>): void {
     expect(await store.getGrid(id + 1000)).toBeNull();
   });
 
+  it("a halted grid keeps the position its halting check read across a reload (a restart); none stored stays absent", async () => {
+    const id = await store.createGrid(account, { ...grid(), status: "running" as const, traderId: 7 }, SYNC);
+    await store.saveGrid(id, { ...grid(), status: "halted", traderId: 7, haltKind: "book", haltReason: "none of our orders are on the book", haltPositionLots: -49 }, SYNC);
+    const [row] = await store.loadGrids(account, ["halted"]);
+    expect(row!.state.haltPositionLots).toBe(-49);
+    expect((await store.getGrid(id))!.state.haltPositionLots).toBe(-49);
+    const other = await store.createGrid(account, { ...grid({ ...CFG, symbol: "BTC" }), status: "running" as const, traderId: 8 }, SYNC);
+    expect((await store.getGrid(other))!.state.haltPositionLots ?? null).toBeNull();
+  });
+
   it("saveGrid stores a fill once however many times the state carrying it is saved", async () => {
     const id = await store.createGrid(account, grid(), SYNC);
     const s = fill(grid(), "sigA:0", "buy", 9900, 50, T0 + 1);

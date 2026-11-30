@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { closePlan } from "../../../../src/closePlan.js";
-import { expectedPosition } from "../../../../src/grid.js";
+import { haltedPosition } from "../../../../src/grid.js";
 import type { TraderView } from "../../hooks/useTraderView";
 import { type CloseResult, type LiveGrid, api } from "../../lib/api";
 import { Dialog } from "../Dialog";
@@ -19,8 +19,8 @@ export function StopModal({ open, onClose, grid, mark, onDone, traderView, halte
   // a halted grid stops its book checks, so its last read can be old: prefer Phoenix's live view then
   const live = traderView ? Math.round((traderView.position?.size ?? 0) * 10 ** g.market.baseLotsDecimals) : null;
   const pos = halted && live !== null ? live : (grid.view.positionLots ?? live);
-  // a halted grid's part is known only while the position is the one it expects (the bot's rule, src/engine.ts stopNow)
-  const plan = pos === null ? null : closePlan(pos, whole ? null : g.basePositionLots, halted && !whole ? expectedPosition(g) : undefined);
+  // a halted grid's part is known only while the position is what it was when it halted (the bot's rule, src/engine.ts stopNow)
+  const plan = pos === null ? null : closePlan(pos, whole ? null : g.basePositionLots, halted && !whole ? haltedPosition(g) : undefined);
   const outcome = result?.error ? { text: result.error, bad: true } : closeOutcome(result?.closed, g.market, g.config.symbol);
   const finish = () => {
     setResult(null);

@@ -123,16 +123,19 @@ tried again after 30 s, on the next trade beyond the stop or the next book check
 nothing else meanwhile, and a fill that arrives then is booked but gets no counter order.
 
 Stop prices keep applying after a halt, except when the halt was caused by the position changing outside the
-grid. A halted grid's market stays on the stream, and a halted grid with a stop price keeps its periodic book
-check, which reads only the book's mid (as a running grid's check does, so a stop applies with the stream down).
-A trade at or beyond a stop, or that mid, closes the grid's part of the position at market the same way (its orders were already cancelled by the halt; if that cancel had failed, they
-are cancelled first) and stops the grid. If that close fails, the grid stays halted and the close is tried again
+grid. A halted grid's market stays on the stream, and a halted grid whose stop can close (a book, order or
+startup halt) with a stop price keeps its periodic book check, which reads only the book's mid (so a stop applies
+with the stream down); it uses that mid only when the book has both sides and a spread of at most 1 % of it. The
+halt stores the position its check read. A trade at or beyond a stop, or that mid, closes the grid's part (that
+position less the one held before the grid) at market (its orders were already cancelled by the halt; if that
+cancel had failed, they are cancelled first) and stops the grid; a position already back where it was before
+the grid has nothing to close, and the grid is stopped. If that close fails, the grid stays halted and the close is tried again
 on the next trade beyond the stop after 30 s. After a halt caused by the position changing outside the grid
 (the grid's part is then not known), the bot closes nothing: a `stop-triggered` alert, once per stop side, says
 the stop was reached and that the position is yours to close from the Position view. The same holds when the
-position changed while the grid was halted (a trade you made by hand on that market): before closing, the bot
-reads the position, and if it is not the one the grid expects it closes nothing, the grid stays halted as one
-whose position changed outside it (its halt alert says so), and one `stop-triggered` alert says why.
+position is no longer what it was when the grid halted (a trade by hand, or fills that landed after the halt):
+the bot closes nothing, the grid stays halted as a position halt (its halt alert gives both figures), and one
+`stop-triggered` alert says the position is not what it was when the grid halted and that nothing was closed.
 
 ## Budgets and what the numbers mean
 
@@ -333,8 +336,8 @@ A halted grid stays in the grids strip. It keeps its budget set aside, keeps fol
 prices" above), and counts towards `maxGrids`. A new grid on that
 market is refused until you clear it. **Details and clear** gives the same choice as Stop: close the grid's
 position at market, or keep it. After a halt caused by the position changing outside the grid, closing closes
-the whole position. If the position changed by hand while the grid was halted (it is not the one the grid
-expects), closing closes nothing and says so: close it from the Position view.
+the whole position. If the position is no longer what it was when the grid halted, closing closes nothing and
+says so (the preview shows it): close it from the Position view.
 
 ## How the bot learns of fills
 
@@ -343,8 +346,8 @@ expects), closing closes nothing and says so: close it from the Position view.
   own market orders) and places the counter order within about a slot. Every fill event carries the position
   after it, so the position shown stays current without an RPC read; a position the grid can't explain
   triggers a book check about 2 s later. Adding or dropping a market rewrites the subscription on the open
-  connection. A halted grid's market stays on the stream for its price only (and, with a stop price, its
-  periodic book check reads the book's mid for its stop prices).
+  connection. A halted grid's market stays on the stream for its price only (and, with a stop price that can
+  close, its periodic book check reads the book's mid for its stop prices).
 - **A transaction that touches more than one Phoenix orderbook is not applied from the stream.** Its events
   do not say which market each fill belongs to, so the bot does not guess: each followed market among them
   gets a book check about 2 seconds later, which finds the fills from the position. Those fills are recorded as found by

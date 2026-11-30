@@ -93,6 +93,7 @@ erDiagram
         numeric funding_usd
         boolean closed "inventory closed at stop"
         text halt_kind "position, order, book, startup"
+        bigint halt_position_lots "position the halting check read"
         text halt_reason
         text stopped_by "user, stop-below, stop-above"
         bigint checked_slot
@@ -233,7 +234,7 @@ Start on the same market is a new row. This is today's `GridState` minus its thr
 | Layout | `level_ticks`, `size_lots`, `e0` | computed once by `buildGrid` |
 | Where it is | `e`, `status`, `trader_id`, `base_position_lots` | `e` moves with every full fill |
 | Money | `round_trips`, `spread_usd`, `cash_usd`, `fees_usd`, `funding_usd`, `closed` | the P&L inputs; total = spread − fees + funding + floating |
-| Why it ended | `halt_kind`, `halt_reason`, `stopped_by`, `stopped_at` | |
+| Why it ended | `halt_kind`, `halt_reason`, `halt_position_lots`, `stopped_by`, `stopped_at` | `halt_position_lots` (migration 002): the position a book, order or startup halt read; a halted grid's stop closes it less the base, and nothing when the position is no longer it. Null before migration 002 or when not read: the position the grid expects stands in |
 | Sync marks | `checked_slot`, `tx_slot`, `fill_slot`, `last_look_at` | before the multi-grid version these lived in memory and were lost on restart. `fill_slot` is the slot of the last stream fill applied (0 before any) |
 
 - **One live grid per account and market**: a unique index on `(account_id, symbol)` where `status`

@@ -65,6 +65,12 @@ export interface GridState {
   /** The market's position when the grid started (Stop leaves positions open); reconcile measures from it. */
   basePositionLots: number;
   haltKind: HaltKind | null;
+  /**
+   * A halted grid: the market's position the halting check read (null or absent when none was read, or the grid
+   * halted before this was stored). Its stop, and Stop's close, close this less the base, and nothing when the
+   * position is no longer it (`haltedPosition`).
+   */
+  haltPositionLots?: number | null;
   /** The last 500 fills, newest last. */
   fills: FillRecord[];
   /**
@@ -275,6 +281,14 @@ export function partialsFound(before: GridState, after: GridState, t: number): {
 export type PositionFields = Pick<GridState, "sizeLots" | "e0" | "e" | "basePositionLots"> & { resting?: GridState["resting"] };
 /** What a grid's P&L needs (a full state, or a list row's summary). */
 export type PnlFields = PositionFields & Pick<GridState, "market" | "spreadUsd" | "cashUsd" | "feesUsd" | "fundingUsd" | "closed">;
+
+/**
+ * The position a halted grid's close compares with: the one its halting check read, or, when none was stored, the
+ * one the grid expects (`expectedPosition`). The bot and the page's Stop modal both use it.
+ */
+export function haltedPosition(s: PositionFields & { haltPositionLots?: number | null }): number {
+  return s.haltPositionLots ?? expectedPosition(s);
+}
 
 /** The position a pure grid holds: its base, one order per level the empty level moved, and partial fills. */
 export function expectedPosition(s: PositionFields): number {
