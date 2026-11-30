@@ -55,8 +55,13 @@ export interface BotState {
    * `collateralUsd`/`at`: the last account read (null before the first). `allocatedUsd`: what the grids' budgets
    * hold now (each budget left, halted grids' included); `freeUsd` = equity − allocated (src/margin.ts `accountMargin`).
    */
-  /** `equityUsd` (null before the first read), `cancelMarginUsd`, `maintenanceMarginUsd`: the bot's estimates over its own grids. */
-  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; at: number | null };
+  /**
+   * `equityUsd` (null before the first read, and while a position outside the grids cannot be priced; `freeUsd` too),
+   * `cancelMarginUsd`, `maintenanceMarginUsd`: the bot's estimates. `outsideMarginUsd`: the initial margin of the
+   * positions on markets with no grid (part of `allocatedUsd`); `outside`: those positions, `priced` false when the
+   * bot could not read Phoenix's mark for one. Both absent from bots older than this.
+   */
+  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; outsideMarginUsd?: number; outside?: { symbol: string; lots: number; priced: boolean }[]; at: number | null };
   /** Every live and halted grid, oldest first. */
   grids: LiveGrid[];
   alerts: Alert[];

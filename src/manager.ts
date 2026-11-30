@@ -67,9 +67,8 @@ export class GridManager {
       ...this.o,
       chain: (gridId, market) => this.o.engineDeps(g.symbol, gridId, market),
       marketOf: () => this.marketOf(g),
-      // a grid's Start: what the others' budgets hold, of the account's equity, from one set of numbers
-      othersAllocated: () => this.watch.totals(g).allocatedUsd,
-      equity: () => this.watch.equity(),
+      // a grid's Start: what the others' budgets and the positions outside the grids hold, of the account's equity, from one set of numbers
+      funds: (symbol, markUsd) => this.watch.funds(g, symbol, markUsd),
       ...(this.o.fetchFunding ? { funding: (s: string, since: number) => this.watch.fundingSince(s, since) } : {}),
       event: (kind, message, t) => this.event(g, kind, message, t),
       raise: (kind, message) => this.raise(kind, message, g),
@@ -95,9 +94,15 @@ export class GridManager {
     void this.o.alerts.raise(kind, message, Date.now(), g.id ?? undefined).then(() => this.o.hub.changed());
   }
 
-  /** The account's totals now (`accountMargin` on the newest read; `read`: false before the first, collateral then 0). */
-  accountTotals(): { margin: AccountMargin; read: boolean } {
-    return { margin: this.watch.totals(), read: this.o.account.last() !== null };
+  /**
+   * The account's totals now (`accountMargin` on the newest read; `read`: false before the first, collateral then 0),
+   * and the positions outside the grids (`priced`: false when Phoenix's mark for it could not be read).
+   */
+  accountTotals(): { margin: AccountMargin; read: boolean; outside: { symbol: string; lots: number; priced: boolean }[] } {
+    const margin = this.watch.totals();
+    const unpriced = new Set(margin.outsideUnpriced);
+    const outside = this.watch.outside().map((p) => ({ symbol: p.symbol, lots: p.lots, priced: !unpriced.has(p.symbol) }));
+    return { margin, read: this.o.account.last() !== null, outside };
   }
 
   /** What the starting, running and halted grids' budgets hold now: each one's budget left (`accountMargin`). */

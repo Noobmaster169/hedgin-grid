@@ -120,7 +120,7 @@ export default function App() {
 
   return (
     <div className="flex min-h-dvh flex-col lg:h-dvh lg:overflow-hidden">
-      <Header symbol={symbol} market={market} stats={stats.get(symbol)} decimals={decimals} account={state?.account ?? null} totalPnlUsd={totals?.totalPnlUsd ?? null} rpcProjected={rpcProjected} botMid={botMid} stream={state?.live?.stream ?? "off"} push={push} onPickMarket={() => setModal("market")} onAccount={() => setModal("account")} onRpc={() => setModal("rpc")} />
+      <Header symbol={symbol} market={market} stats={stats.get(symbol)} decimals={decimals} account={state?.account ?? null} bookCheckSeconds={state?.bookCheckSeconds ?? 0} totalPnlUsd={totals?.totalPnlUsd ?? null} rpcProjected={rpcProjected} botMid={botMid} stream={state?.live?.stream ?? "off"} push={push} onPickMarket={() => setModal("market")} onAccount={() => setModal("account")} onRpc={() => setModal("rpc")} />
       <AlertBar
         alerts={state?.alerts ?? []}
         symbolOf={symbolOf}

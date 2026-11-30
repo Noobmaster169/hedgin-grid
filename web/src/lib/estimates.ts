@@ -2,7 +2,7 @@
 // The grid, its order size and every margin and liquidation figure come from the bot's own buildGrid and
 // gridMargin (the numbers Start enforces); only the fee-per-trip figures are worked out here.
 import { buildGrid, notionalUsd, usdPerTick } from "../../../src/grid.js";
-import { fitsFree, gridMargin } from "../../../src/margin.js";
+import { fitsFree, gridMargin, liqInsideRange } from "../../../src/margin.js";
 import { usd } from "./format.js";
 
 export interface Estimate {
@@ -86,7 +86,7 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
     pctPerTripMax: pctAt(L),
     liqDown: m.liqDown,
     liqUp: m.liqUp,
-    liqInsideRange: (m.liqDown !== null && m.liqDown > L) || (m.liqUp !== null && m.liqUp < U),
+    liqInsideRange: liqInsideRange(m, { lower: L, upper: U }) !== null,
     initialMarginUsd: m.initialMarginUsd,
     requiredMarginUsd: m.requiredMarginUsd,
     maxLongBase: base(m.longLots),
@@ -101,13 +101,13 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
  * Whether the vault has the investment free: Available is the account's equity that no grid's budget holds, a
  * halted grid's included (the bot's `account.freeUsd`); a budget fits it to the cent (`fitsFree`, as Start checks). Null = fine, no investment typed yet, or the vault not read yet (Start checks it then).
  */
-export function fundsProblem(investment: number, account: { equityUsd: number | null; allocatedUsd: number; freeUsd: number | null }): string | null {
+export function fundsProblem(investment: number, account: { equityUsd: number | null; allocatedUsd: number; freeUsd: number | null; outsideMarginUsd?: number }): string | null {
   if (!Number.isFinite(investment)) return null;
   // before the bot has read the vault, Start reads it and checks the budget itself
   if (account.freeUsd === null || account.equityUsd === null) return null;
   // the bot's own test, to the cent: a budget typed as the free amount shown fits
   if (fitsFree(investment, account.freeUsd)) return null;
-  const held = `${usd(account.allocatedUsd)} of the account's ${usd(account.equityUsd)} equity is set aside for your grids.`;
+  const held = `${usd(account.allocatedUsd)} of the account's ${usd(account.equityUsd)} equity is set aside for your grids${(account.outsideMarginUsd ?? 0) > 0 ? " and for the margin of your other open positions" : ""}.`;
   if (account.freeUsd <= 0) return `Nothing is free: ${held}`;
   return `Investment is more than the ${usd(account.freeUsd)} that is free. ${held}`;
 }

@@ -51,21 +51,20 @@ export function compareWithPhoenix(state: unknown, phoenixView: unknown): CheckR
     const symbol = obj(grid.config).symbol;
     return typeof symbol === "string" && LIVE.has(String(grid.status)) ? [{ symbol, initialMarginUsd: botNum(obj(g.margin).initialMarginUsd) }] : [];
   });
-  const gridSymbols = new Set(grids.map((g) => g.symbol));
   const positions = (Array.isArray(p.positions) ? p.positions : []).map(obj);
-  // a market with no grid where Phoenix holds a position or reserves margin for orders: the bot does not count it
-  const outside = positions.filter((x) => typeof x.symbol === "string" && !gridSymbols.has(x.symbol) && [x.positionSize, x.initialMargin, x.limitOrderMargin].some((v) => (ui(v) ?? 0) !== 0)).map((x) => String(x.symbol));
+  // a position on a market with no grid that the bot reports it could not price: it is in none of the bot's account figures
+  const unpriced = (Array.isArray(a.outside) ? a.outside : []).map(obj).filter((x) => x.priced === false && typeof x.symbol === "string").map((x) => String(x.symbol));
 
   const rows: CheckRow[] = [];
   const compare = (what: string, bot: number | null, phoenix: number | null, tol: { pct: number; abs: number }, o: { outsideCounts?: boolean; note?: string } = {}) => {
-    const informational = o.outsideCounts === true && outside.length > 0;
-    const notes = [o.note, informational ? `Phoenix also counts ${outside.join(", ")}, which no grid trades: this row is shown only` : undefined].filter(Boolean);
+    const informational = o.outsideCounts === true && unpriced.length > 0;
+    const notes = [o.note, informational ? `the bot could not price your ${unpriced.join(", ")} position (no grid trades it): this row is shown only` : undefined].filter(Boolean);
     const ok = informational || (bot !== null && phoenix !== null && within(bot, phoenix, tol.pct, tol.abs));
     rows.push({ what, bot, phoenix, diffPct: diffPct(bot, phoenix), ok, informational, ...(notes.length ? { note: notes.join("; ") } : {}) });
   };
 
   compare("Collateral", botNum(a.collateralUsd), ui(p.collateralBalance), COLLATERAL);
-  compare("Equity", botNum(a.equityUsd), ui(p.portfolioValue), MARGIN, { outsideCounts: true, note: "the bot counts only your grids' markets" });
+  compare("Equity", botNum(a.equityUsd), ui(p.portfolioValue), MARGIN, { outsideCounts: true });
   compare("Initial margin", botNum(a.initialMarginUsd), ui(p.initialMargin), MARGIN, { outsideCounts: true });
   compare("Maintenance margin", botNum(a.maintenanceMarginUsd), ui(p.maintenanceMargin), MARGIN, { outsideCounts: true });
   compare("Cancel margin", botNum(a.cancelMarginUsd), ui(p.cancelMargin), MARGIN, { outsideCounts: true });

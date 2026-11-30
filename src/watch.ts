@@ -1,7 +1,7 @@
 import { type Alert, guardAlert } from "./alerts.js";
 import { type GridState, gridPnl } from "./grid.js";
 import { type Grid, stateOf } from "./managed.js";
-import { type AccountMargin, type PricedGrid, accountMargin, guard as guardFn } from "./margin.js";
+import { type AccountMargin, type OutsidePosition, type PricedGrid, accountMargin, guard as guardFn } from "./margin.js";
 import type { FundingRow, Store } from "./store/store.js";
 import type { WriteQueue } from "./store/writeQueue.js";
 
@@ -23,6 +23,12 @@ export const MARGIN_LOW_HALT_MS = 60_000;
 export const HOLD_MAX_MS = 60_000;
 /** A trade that moves a grid's total P&L by more than this share of its budget since the guard last ran runs it again. */
 const GUARD_MOVE = 0.01;
+/** Phoenix's mark prices (for positions outside the grids) are read at most this often. */
+export const MARKS_EVERY_MS = 30_000;
+/** A failed read of the marks is logged at most this often. */
+const MARKS_LOG_EVERY_MS = 600_000;
+/** Start waits at most this long for a read of the marks in flight. */
+const MARKS_WAIT_MS = 5_000;
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 /**
@@ -51,6 +57,8 @@ export class AccountWatch {
   private lowAt: number | null = null;
   private lowNow = false;
   private funding: { inflight: Promise<void> | null; askedAt: number; ok: boolean; loggedAt: number } = { inflight: null, askedAt: Number.NEGATIVE_INFINITY, ok: false, loggedAt: Number.NEGATIVE_INFINITY };
+  /** Phoenix's mark prices by symbol (USD), the last good read; the read in flight, when it was asked for and last logged. */
+  private marks: { map: Map<string, number>; inflight: Promise<void> | null; askedAt: number; loggedAt: number } = { map: new Map(), inflight: null, askedAt: Number.NEGATIVE_INFINITY, loggedAt: Number.NEGATIVE_INFINITY };
 
   constructor(
     private readonly o: {
@@ -61,6 +69,10 @@ export class AccountWatch {
       grids(): Watched[];
       /** The newest collateral read, null before the first. */
       collateral(): number | null;
+      /** The positions of the newest read on markets with no starting, running or halted grid, priced at `marks` (USD by symbol). */
+      outside(marks: ReadonlyMap<string, number>): OutsidePosition[];
+      /** Phoenix's mark price of every market (USD by symbol); absent: positions outside the grids are never priced. */
+      fetchMarks?(): Promise<Map<string, number>>;
       /** The markets the store knows: funding of any other is not stored. */
       symbols(): string[];
       /** The account's funding events at or after `sinceMs` (Phoenix's funding history); absent: funding is not read. */
@@ -83,12 +95,61 @@ export class AccountWatch {
 
   /** The account's totals now (`accountMargin`), on the newest read (collateral 0 before it); `except`: one grid left out. */
   totals(except?: object): AccountMargin {
-    return accountMargin(this.o.grids().filter((w) => w.key !== except), this.o.collateral() ?? 0);
+    return accountMargin(this.o.grids().filter((w) => w.key !== except), this.o.collateral() ?? 0, this.outside());
   }
 
-  /** The account's equity on Phoenix as the bot works it out, null before the first account read. */
-  equity(): number | null {
-    return this.o.collateral() === null ? null : this.totals().equityUsd;
+  /** The newest read's positions outside the grids, at the last marks read. */
+  outside(): OutsidePosition[] {
+    return this.o.outside(this.marks.map);
+  }
+
+  /**
+   * After an account read (and when a grid leaves): Phoenix's marks are read again, off every grid's path, when the
+   * read shows a position outside the grids and the last read of them is 30 s old or more. The guard runs again
+   * once they are in. A failure keeps the last marks and is logged at most once in 10 minutes. Never throws.
+   */
+  refreshMarks(): void {
+    try {
+      const k = this.marks;
+      if (!this.o.fetchMarks || k.inflight || this.now() - k.askedAt < MARKS_EVERY_MS || this.outside().length === 0) return;
+      k.askedAt = this.now();
+      k.inflight = this.o
+        .fetchMarks()
+        .then((map) => {
+          k.map = map;
+          this.run();
+          this.o.changed();
+        })
+        .catch((e: unknown) => {
+          if (this.now() - k.loggedAt < MARKS_LOG_EVERY_MS) return;
+          k.loggedAt = this.now();
+          this.error(`could not read Phoenix's mark prices (a position outside your grids keeps its last price, or none): ${msg(e)}`);
+        })
+        .finally(() => {
+          k.inflight = null;
+        });
+    } catch (e) {
+      this.error(`could not read Phoenix's mark prices: ${msg(e)}`);
+    }
+  }
+
+  /**
+   * For a Start of grid `except` on `symbol` at `markUsd`: the account's totals with every other grid, a position
+   * already held on `symbol` valued at that mark (it is outside every grid until the Start is stored), once a read of
+   * the marks in flight has ended (waited for at most 5 s; nothing is waited for when none is in flight).
+   * `equityUsd` null before the first account read.
+   */
+  async funds(except: object, symbol: string, markUsd: number): Promise<{ equityUsd: number | null; allocatedUsd: number; outsideMarginUsd: number; unpriced: string[] }> {
+    const p = this.marks.inflight;
+    if (p) {
+      let t: NodeJS.Timeout | undefined;
+      await Promise.race([p, new Promise((r) => (t = setTimeout(r, MARKS_WAIT_MS)))]);
+      clearTimeout(t);
+    }
+    const marks = new Map(this.marks.map).set(symbol, markUsd);
+    const collateral = this.o.collateral();
+    const a = accountMargin(this.o.grids().filter((w) => w.key !== except), collateral ?? 0, this.o.outside(marks));
+    return { equityUsd: collateral === null ? null : a.equityUsd, allocatedUsd: a.allocatedUsd, outsideMarginUsd: a.outsideMarginUsd, unpriced: a.outsideUnpriced };
   }
 
   /** The guard's alerts as of its last run. */
@@ -144,7 +205,7 @@ export class AccountWatch {
     if (collateralUsd === null || this.held()) return;
     try {
       const grids = this.o.grids();
-      const a = accountMargin(grids, collateralUsd);
+      const a = accountMargin(grids, collateralUsd, this.outside());
       const findings = (this.o.guard ?? guardFn)(a, grids);
       const now = this.now();
       const out: Alert[] = [];
@@ -241,6 +302,8 @@ export class AccountWatch {
   stopped(g: Grid): void {
     const s = g.engine.current();
     if (s) this.snapshot(g.id, s, this.markOf(g));
+    // a position it kept is now outside the grids: priced at Phoenix's mark from here on
+    this.refreshMarks();
   }
 
   /**

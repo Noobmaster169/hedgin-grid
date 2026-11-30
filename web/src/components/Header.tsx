@@ -4,7 +4,8 @@ import { useRecentVolume } from "../hooks/useRecentVolume";
 import type { BotState, Market } from "../lib/api";
 import { pct, price, usd } from "../lib/format";
 import { fundingCountdown, fundingOver, openInterestUsd } from "../lib/perps";
-import { FREE_HINT, SET_ASIDE_HINT } from "../lib/wording";
+import { accountFresh, outsideUnpriced } from "../lib/gridsView";
+import { FREE_HINT, OUTSIDE_UNPRICED, SET_ASIDE_HINT } from "../lib/wording";
 import { TokenLogo } from "./TokenLogo";
 
 /** Market bar as on hedgin's perps screen: logo and symbol, mark with 24h change, then the market's details. */
@@ -14,13 +15,15 @@ const STREAM = {
   offline: { label: "Fill stream down, retrying", dot: "bg-danger" },
 } as const;
 
-export function Header({ symbol, market, stats, decimals, account, totalPnlUsd, rpcProjected, botMid, stream, push, onPickMarket, onAccount, onRpc }: {
+export function Header({ symbol, market, stats, decimals, account, bookCheckSeconds, totalPnlUsd, rpcProjected, botMid, stream, push, onPickMarket, onAccount, onRpc }: {
   symbol: string;
   market: Market | undefined;
   stats: MarketStats | undefined;
   decimals: number;
   /** The bot's account totals (null before the first state) and its grids' total P&L. */
   account: BotState["account"] | null;
+  /** How often the bot reads the account: figures older than two of these are shown dimmed, with their age. */
+  bookCheckSeconds: number;
   totalPnlUsd: number | null;
   rpcProjected: number | null;
   /** The bot's book mid from its last check; null unless a grid runs on this market. */
@@ -37,6 +40,13 @@ export function Header({ symbol, market, stats, decimals, account, totalPnlUsd, 
   const fTone = stats ? (stats.fundingRate >= 0 ? "text-up" : "text-down") : "";
   const diff = stats && ch !== null ? stats.mark - stats.prevDayMark : null;
   const recent = useRecentVolume(symbol);
+  // the setup form's rule: a read older than two book checks (or none yet) is not current
+  const read = accountFresh(account, bookCheckSeconds, Date.now());
+  const stale = account !== null && !read.fresh;
+  const asOf = stale ? `as of ${read.age ?? "no read yet"}` : null;
+  const titled = (hint: string) => (asOf ? `${asOf}. ${hint}` : hint);
+  const dim = stale ? "opacity-50" : "";
+  const unpriced = outsideUnpriced(account);
   return (
     <header className="flex flex-wrap items-center gap-x-6 gap-y-2 border-b border-border bg-surface px-4 py-2">
       <button
@@ -101,9 +111,9 @@ export function Header({ symbol, market, stats, decimals, account, totalPnlUsd, 
           title="The account: the bot's figures beside Phoenix's"
           className="flex items-center gap-4 rounded px-2 py-0.5 text-left hover:bg-secondary"
         >
-          <AccountItem label="Collateral" className="hidden xl:flex">{usd(account?.collateralUsd)}</AccountItem>
-          <AccountItem label="Set aside" title={SET_ASIDE_HINT} className="hidden xl:flex">{usd(account?.allocatedUsd)}</AccountItem>
-          <AccountItem label="Free" title={FREE_HINT}>{usd(account?.freeUsd)}</AccountItem>
+          <AccountItem label="Collateral" title={asOf ?? undefined} className={`hidden xl:flex ${dim}`}>{usd(account?.collateralUsd)}</AccountItem>
+          <AccountItem label="Set aside" title={titled(SET_ASIDE_HINT)} className={`hidden xl:flex ${dim}`}>{usd(account?.allocatedUsd)}</AccountItem>
+          <AccountItem label="Free" title={unpriced ? `${OUTSIDE_UNPRICED} ${FREE_HINT}` : titled(FREE_HINT)} className={`flex ${dim}`}>{unpriced ? "--" : usd(account?.freeUsd)}</AccountItem>
           <AccountItem label="P&L">
             <span className={totalPnlUsd === null ? "" : totalPnlUsd > 0 ? "text-up" : totalPnlUsd < 0 ? "text-down" : ""}>{totalPnlUsd === null ? "--" : `${totalPnlUsd > 0 ? "+" : ""}${usd(totalPnlUsd)}`}</span>
           </AccountItem>

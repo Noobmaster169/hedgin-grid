@@ -34,7 +34,6 @@ describe("compareWithPhoenix", () => {
     expect(r.rows.every((x) => x.ok)).toBe(true);
     expect(row(r, "Collateral")).toMatchObject({ bot: 1000, phoenix: 1000.01, ok: true });
     expect(row(r, "Initial margin").diffPct).toBeCloseTo(((47.8 - 47.85) / 47.85) * 100, 9);
-    expect(row(r, "Equity").note).toContain("the bot counts only your grids' markets");
   });
 
   it("initial margin 5% off: not ok, and that row is the one that fails", () => {
@@ -57,9 +56,21 @@ describe("compareWithPhoenix", () => {
     expect(row(compareWithPhoenix(state({ account: { collateralUsd: 4 } }), phoenix({ collateralBalance: ui("4.1") })), "Collateral").ok).toBe(false);
   });
 
-  it("a position on a market with no grid: the equity and account margin rows are informational and ok, collateral and the grid's own row still count", () => {
+  it("a position on a market with no grid is counted by the bot now: the equity and account margin rows are compared as any other", () => {
     const btc = { symbol: "BTC", positionSize: ui("0.01"), initialMargin: ui("20"), maintenanceMargin: ui("10"), limitOrderMargin: ui("0"), unrealizedPnl: ui("-30"), discountedUnrealizedPnl: ui("-30"), liquidationPrice: ui("1000") };
-    const r = compareWithPhoenix(state(), phoenix({ portfolioValue: ui("982.40"), initialMargin: ui("67.85"), maintenanceMargin: ui("33.92"), cancelMargin: ui("50.88"), positions: [sol, btc] }));
+    const view = phoenix({ portfolioValue: ui("982.40"), initialMargin: ui("67.85"), maintenanceMargin: ui("33.92"), cancelMargin: ui("50.88"), positions: [sol, btc] });
+    const counted = { equityUsd: 982.5, initialMarginUsd: 67.8, maintenanceMarginUsd: 33.9, cancelMarginUsd: 50.85, outsideMarginUsd: 20, outside: [{ symbol: "BTC", lots: 1, priced: true }] };
+    const r = compareWithPhoenix(state({ account: counted }), view);
+    expect(r.ok).toBe(true);
+    for (const what of ["Equity", "Initial margin", "Maintenance margin", "Cancel margin"]) expect(row(r, what)).toMatchObject({ ok: true, informational: false });
+    // a bot that left it out fails those rows
+    const blind = compareWithPhoenix(state(), view);
+    expect(blind.rows.filter((x) => !x.ok).map((x) => x.what)).toEqual(["Equity", "Initial margin", "Maintenance margin", "Cancel margin"]);
+  });
+
+  it("while the bot reports an outside position it cannot price, the equity and account margin rows are shown only", () => {
+    const btc = { symbol: "BTC", positionSize: ui("0.01"), initialMargin: ui("20"), maintenanceMargin: ui("10"), limitOrderMargin: ui("0"), unrealizedPnl: ui("-30"), discountedUnrealizedPnl: ui("-30"), liquidationPrice: ui("1000") };
+    const r = compareWithPhoenix(state({ account: { equityUsd: null, outside: [{ symbol: "BTC", lots: 1, priced: false }] } }), phoenix({ portfolioValue: ui("982.40"), initialMargin: ui("67.85"), positions: [sol, btc] }));
     expect(r.ok).toBe(true);
     for (const what of ["Equity", "Initial margin", "Maintenance margin", "Cancel margin"]) {
       expect(row(r, what)).toMatchObject({ ok: true, informational: true });
@@ -67,20 +78,6 @@ describe("compareWithPhoenix", () => {
     }
     expect(row(r, "Collateral").informational).toBe(false);
     expect(row(r, "SOL initial margin").informational).toBe(false);
-    // the collateral still fails on its own
-    expect(compareWithPhoenix(state(), phoenix({ collateralBalance: ui("900"), positions: [sol, btc] })).ok).toBe(false);
-  });
-
-  it("a market with no grid and no position (an empty entry) does not make the rows informational", () => {
-    const flat = { symbol: "ETH", positionSize: ui(""), initialMargin: ui("0"), maintenanceMargin: ui("0"), limitOrderMargin: ui("0"), unrealizedPnl: ui("0"), discountedUnrealizedPnl: ui("0"), liquidationPrice: ui("") };
-    const r = compareWithPhoenix(state({ account: { initialMarginUsd: 60 } }), phoenix({ positions: [sol, flat] }));
-    expect(row(r, "Initial margin")).toMatchObject({ ok: false, informational: false });
-  });
-
-  it("resting orders on a market with no grid make the rows informational too", () => {
-    const orders = { symbol: "ETH", positionSize: ui(""), initialMargin: ui("0"), maintenanceMargin: ui("0"), limitOrderMargin: ui("15"), unrealizedPnl: ui("0"), discountedUnrealizedPnl: ui("0"), liquidationPrice: ui("") };
-    const r = compareWithPhoenix(state(), phoenix({ initialMargin: ui("62.85"), positions: [sol, orders] }));
-    expect(row(r, "Initial margin")).toMatchObject({ ok: true, informational: true });
   });
 
   it("a missing Phoenix field: that row fails, named, with phoenix null", () => {

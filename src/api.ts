@@ -28,11 +28,13 @@ export interface LiveGrid { id: number; grid: GridJson; pnl: GridPnl | null; mar
 export interface BotState {
   /**
    * The account's totals (`accountMargin`, the manager's: Start checks against the same): `freeUsd` and `equityUsd`
-   * null before the first account read. `allocatedUsd` is the grids' budgets left (halted ones' included), `freeUsd` the equity
-   * none of them holds. `equityUsd`, `cancelMarginUsd` and `maintenanceMarginUsd` are the bot's estimates over its
-   * grids' markets, beside Phoenix's own figures.
+   * null before the first account read, and while a position outside the grids cannot be priced. `allocatedUsd` is
+   * the grids' budgets left (halted ones' included) plus `outsideMarginUsd`, the initial margin of the positions on
+   * markets with no grid; `freeUsd` the equity none of them holds. `outside`: those positions (`priced`: false when
+   * Phoenix's mark for it could not be read). `equityUsd`, `cancelMarginUsd` and `maintenanceMarginUsd` are the
+   * bot's estimates, beside Phoenix's own figures.
    */
-  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; at: number | null };
+  account: { vault: string; trader: string; collateralUsd: number | null; allocatedUsd: number; freeUsd: number | null; initialMarginUsd: number; equityUsd: number | null; cancelMarginUsd: number; maintenanceMarginUsd: number; outsideMarginUsd: number; outside: { symbol: string; lots: number; priced: boolean }[]; at: number | null };
   /** Every live and halted grid, oldest first. */
   grids: LiveGrid[];
   alerts: Alert[];
@@ -106,10 +108,11 @@ export function botState(src: ApiSources): BotState {
   const grids = pushedAll(src, views);
   const collateralUsd = src.account.last()?.collateralUsd ?? null;
   // the manager's own numbers (Start checks against the same); before the first read only what doesn't depend on it is shown
-  const { margin: t, read } = src.manager.accountTotals();
-  const known = read && collateralUsd !== null;
+  const { margin: t, read, outside } = src.manager.accountTotals();
+  // a position outside the grids with no price: its gain or loss is in neither, so neither is known
+  const known = read && collateralUsd !== null && t.outsideUnpriced.length === 0;
   return {
-    account: { vault: src.vault, trader: src.trader, collateralUsd, allocatedUsd: t.allocatedUsd, freeUsd: known ? t.freeUsd : null, initialMarginUsd: t.initialMarginUsd, equityUsd: known ? t.equityUsd : null, cancelMarginUsd: t.cancelMarginUsd, maintenanceMarginUsd: t.maintenanceMarginUsd, at: src.account.lastAt() },
+    account: { vault: src.vault, trader: src.trader, collateralUsd, allocatedUsd: t.allocatedUsd, freeUsd: known ? t.freeUsd : null, initialMarginUsd: t.initialMarginUsd, equityUsd: known ? t.equityUsd : null, cancelMarginUsd: t.cancelMarginUsd, maintenanceMarginUsd: t.maintenanceMarginUsd, outsideMarginUsd: t.outsideMarginUsd, outside, at: src.account.lastAt() },
     grids,
     alerts: alertList(src, views),
     live: src.hub.live(),

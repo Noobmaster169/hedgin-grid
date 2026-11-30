@@ -5,7 +5,7 @@ import { PublicKey } from "@solana/web3.js";
 import { AccountReader, keepAccountRead } from "./account.js";
 import { readAccount, readBook, readMark, readRawTx, readTop, resolveTraderId } from "./book.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { fetchFundingEvents, fetchPhoenixMarkets } from "./phoenix/api.js";
+import { fetchFundingEvents, fetchMarks, fetchPhoenixMarkets } from "./phoenix/api.js";
 import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
 import { type TxTag, createCtx, placeResult, txLogOf } from "./ctx.js";
@@ -189,6 +189,8 @@ async function main() {
   const grids = new GridManager({ store: store(), accountId, markets: () => markets, maxGrids: config.maxGrids, engineDeps, stream, account, hub, bookCheckMs: config.bookCheckSeconds * 1000, alerts, writes,
     // Phoenix's own funding history (its public API, not Triton): stored per market and hour, summed per grid
     fetchFunding: (since) => fetchFundingEvents(vault, since),
+    // Phoenix's public mark prices, read only while a position is held on a market with no grid
+    fetchMarks: () => fetchMarks(),
   });
   manager = grids;
   const sources: ApiSources = { manager: grids, store: store(), accountId, account, hub, alerts, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, maxGrids: config.maxGrids };

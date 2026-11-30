@@ -4,7 +4,7 @@ import { Alerts } from "../src/alerts.js";
 import type { GridConfig } from "../src/grid.js";
 import { accountMargin, gridMargin } from "../src/margin.js";
 import { CFG, T } from "./fakeExchange.js";
-import { flush, setup } from "./fakeChain.js";
+import { BTC, ETH, SOL, flush, setup } from "./fakeChain.js";
 import { type GridView } from "../src/manager.js";
 import { SUMMARY_FIELDS } from "../src/store/store.js";
 import type { FillRecord } from "../src/grid.js";
@@ -23,7 +23,7 @@ describe("the API's sources", () => {
     const { src, mgr } = await api();
     expect(Object.keys(botState(src)).sort()).toEqual(["account", "alerts", "bookCheckSeconds", "grids", "live", "maxGrids"]);
     // before anything was read: no collateral, nothing allocated
-    expect(botState(src).account).toEqual({ vault: "V", trader: "TR", collateralUsd: null, allocatedUsd: 0, freeUsd: null, initialMarginUsd: 0, equityUsd: null, cancelMarginUsd: 0, maintenanceMarginUsd: 0, at: null });
+    expect(botState(src).account).toEqual({ vault: "V", trader: "TR", collateralUsd: null, allocatedUsd: 0, freeUsd: null, initialMarginUsd: 0, equityUsd: null, cancelMarginUsd: 0, maintenanceMarginUsd: 0, outsideMarginUsd: 0, outside: [], at: null });
     await mgr.start(cfg("SOL"));
     const s = botState(src) as unknown as Record<string, unknown>;
     for (const old of ["grid", "pnl", "view", "fills", "vault", "trader", "sync", "markTicks", "id", "tradesSymbol"]) expect(s).not.toHaveProperty(old);
@@ -50,12 +50,33 @@ describe("the API's sources", () => {
     expect(s.alerts.map((x) => [x.kind, x.gridId])).toEqual([["halt", btc.id]]);
     const im = a!.margin!.initialMarginUsd + b!.margin!.initialMarginUsd;
     const floating = s.grids.reduce((x, g) => x + g.pnl!.floatingUsd, 0);
-    expect(s.account).toEqual({ vault: "V", trader: "TR", collateralUsd: 3000, allocatedUsd: mgr.allocated(), freeUsd: 3000 - mgr.allocated(), initialMarginUsd: im, equityUsd: 3000 + floating, cancelMarginUsd: 0.75 * im, maintenanceMarginUsd: 0.5 * im, at: expect.any(Number) });
+    expect(s.account).toEqual({ vault: "V", trader: "TR", collateralUsd: 3000, allocatedUsd: mgr.allocated(), freeUsd: 3000 - mgr.allocated(), initialMarginUsd: im, equityUsd: 3000 + floating, cancelMarginUsd: 0.75 * im, maintenanceMarginUsd: 0.5 * im, outsideMarginUsd: 0, outside: [], at: expect.any(Number) });
     expect(s.account.allocatedUsd).toBeGreaterThan(0);
     // the account's totals are margin.ts's, over the grids pushed at their marks
     const views = mgr.live();
-    expect(s.account).toMatchObject(accountMargin(views.map((v) => ({ g: v.state, priceTicks: v.markTicks, position: { lots: 0, virtualQuoteUsd: 0 } })), 3000));
+    const { outsideUnpriced, ...totals } = accountMargin(views.map((v) => ({ g: v.state, priceTicks: v.markTicks, position: { lots: 0, virtualQuoteUsd: 0 } })), 3000);
+    expect(outsideUnpriced).toEqual([]);
+    expect(s.account).toMatchObject(totals);
     mgr.close();
+  });
+
+  it("a position outside the grids is in the push: priced, its margin is set aside; with no price, equity and free are null", async () => {
+    const h = await setup({ markets: () => [SOL, BTC, ETH], extra: { fetchMarks: async () => new Map([["ETH", 80]]) } });
+    const alerts = new Alerts(h.store, h.accountId, () => undefined);
+    const src: ApiSources = { manager: h.mgr, store: h.store, accountId: h.accountId, account: h.account, hub: h.hub, alerts, vault: "V", trader: "TR", bookCheckSeconds: 300, maxGrids: 5, now: () => 0 };
+    h.chain.markets.ETH!.price = T(100);
+    h.chain.move("ETH", 1000);
+    await h.account.read(0);
+    await flush();
+    expect(botState(src).account).toMatchObject({ collateralUsd: 3000, equityUsd: expect.closeTo(2800, 6), outsideMarginUsd: expect.closeTo(32, 6), allocatedUsd: expect.closeTo(32, 6), freeUsd: expect.closeTo(2768, 6), outside: [{ symbol: "ETH", lots: 1000, priced: true }] });
+    const blind = await setup({ markets: () => [SOL, BTC, ETH], extra: { fetchMarks: async () => new Map() } });
+    const src2: ApiSources = { ...src, manager: blind.mgr, account: blind.account, hub: blind.hub, store: blind.store, accountId: blind.accountId };
+    blind.chain.move("ETH", 1000);
+    await blind.account.read(0);
+    await flush();
+    expect(botState(src2).account).toMatchObject({ collateralUsd: 3000, equityUsd: null, freeUsd: null, outsideMarginUsd: 0, outside: [{ symbol: "ETH", lots: 1000, priced: false }] });
+    h.mgr.close();
+    blind.mgr.close();
   });
 
   it("before the first account read: free collateral and equity are null, the margins are still the grids'", async () => {

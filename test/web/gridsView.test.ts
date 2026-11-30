@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Alert, BotState, LiveGrid } from "../../web/src/lib/api.js";
-import { accountTotals, available, gridFor, gridPhase, stripChips } from "../../web/src/lib/gridsView.js";
+import { accountFresh, accountTotals, available, gridFor, gridPhase, stripChips } from "../../web/src/lib/gridsView.js";
 
 const MARGIN = { longLots: 0, shortLots: 0, initialMarginUsd: 4, positionMaintenanceUsd: 0, requiredMarginUsd: 5, requiredSide: "long" as const, requiredPriceUsd: 70, budgetLeftUsd: 90, liqDown: 50, liqUp: 95, leverage: 2 };
 const PNL = { matchedUsd: 1, feesUsd: 0.1, fundingUsd: 0, floatingUsd: 0, totalUsd: 0.9, positionLots: 0 };
@@ -78,6 +78,21 @@ describe("available (the setup form's free collateral)", () => {
   it("an old figure is shown with its age and blocks nothing: the bot reads the vault again at Start", () => {
     expect(available(300, acct(NOW - 12 * 60_000), 30, NOW)).toEqual({ text: "$299.50 · 12 min ago", fresh: false, problem: null });
     expect(available(300, acct(NOW - 61_000), 30, NOW).text).toBe("$299.50 · 1 min ago");
+  });
+
+  it("a position outside the grids that cannot be valued: -- with the reason, and Create is not blocked (the bot refuses with its own)", () => {
+    const a = { ...acct(NOW - 1_000, null), collateralUsd: 1000, outside: [{ symbol: "ETH", lots: 1000, priced: false }] };
+    expect(available(5000, a, 30, NOW)).toEqual({ text: "--", fresh: false, problem: null, note: "A position outside your grids cannot be valued right now." });
+    // priced, its margin set aside: the funds line says so
+    const priced = { ...acct(NOW - 1_000), outsideMarginUsd: 32, outside: [{ symbol: "ETH", lots: 1000, priced: true }] };
+    expect(available(300, priced, 30, NOW).problem).toBe("Investment is more than the $299.50 that is free. $700.50 of the account's $1,000.00 equity is set aside for your grids and for the margin of your other open positions.");
+  });
+
+  it("accountFresh is the one rule for the form and the header: under two book checks old", () => {
+    expect(accountFresh({ at: NOW - 60_000 }, 30, NOW)).toEqual({ fresh: true, ageMs: 60_000, age: "1 min ago" });
+    expect(accountFresh({ at: NOW - 61_000 }, 30, NOW)).toMatchObject({ fresh: false, age: "1 min ago" });
+    expect(accountFresh({ at: null }, 30, NOW)).toEqual({ fresh: false, ageMs: null, age: null });
+    expect(accountFresh(null, 30, NOW).fresh).toBe(false);
   });
 
   it("no figure yet shows -- and blocks nothing", () => {

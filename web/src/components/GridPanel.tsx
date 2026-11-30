@@ -129,6 +129,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
           </span>
           <span className={`num ${funds ? "text-danger" : avail.fresh ? "" : "text-muted"}`}>{avail.text}</span>
         </div>
+        {avail.note && <p className="mt-1 text-[12px] text-muted">{avail.note}</p>}
       </section>
       <section>
         <div className="mb-2 flex items-center justify-between">

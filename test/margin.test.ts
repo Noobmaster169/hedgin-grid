@@ -148,7 +148,7 @@ describe("startCheck", () => {
     const r = startCheck(g, T(100.3), { equityUsd: 2500, allocatedUsd: 1000 });
     expect(r).toEqual({ error: expect.stringContaining("$2000.00") });
     const msg = (r as { error: string }).error;
-    expect(msg).toContain("the vault's equity on Phoenix is about $2500.00, $1000.00 is set aside for your grids, $1500.00 is free");
+    expect(msg).toContain("the account's equity on Phoenix is about $2500.00, $1000.00 is set aside for your grids, $1500.00 is free");
   });
 
   it("refuses when the worst side's initial margin exceeds the budget", () => {
@@ -410,5 +410,61 @@ describe("guard", () => {
     const broke = [{ g: { ...g, feesUsd: 5000 }, priceTicks: T(100.3), position: FLAT }]; // budget left 2000 − 5000 < 0, but nothing held
     expect(gridMargin(broke[0]!.g, T(100.3), 2000).budgetLeftUsd).toBeLessThan(0);
     expect(guard(accountMargin(broke, 10_000), broke).filter((f) => f.kind === "grid-over-budget")).toEqual([]);
+  });
+});
+
+describe("positions outside the grids", () => {
+  // a 10 SOL long on a market with no grid, bought at $100 (virtual quote −1000), now at $80: −$200
+  const OUT = { symbol: "SOL", market: M, lots: 1000, virtualQuoteUsd: -1000, priceTicks: T(80) };
+
+  it("the reviewer's probe: collateral $1,000 and a 10 SOL long $200 under water outside any grid → equity $800, its initial margin set aside, a $1,000 budget refused with the numbers", () => {
+    const a = accountMargin([], 1000, [OUT]);
+    expect(a.equityUsd).toBeCloseTo(800, 9);
+    expect(a.outsideMarginUsd).toBeCloseTo((10 * 80) / 25, 9); // 32
+    expect(a.allocatedUsd).toBeCloseTo(32, 9);
+    expect(a.freeUsd).toBeCloseTo(768, 9);
+    expect(a.initialMarginUsd).toBeCloseTo(32, 9);
+    expect(a.cancelMarginUsd).toBeCloseTo(24, 9);
+    expect(a.maintenanceMarginUsd).toBeCloseTo(16, 9);
+    expect(a.outsideUnpriced).toEqual([]);
+    const r = startCheck(grid({ marginBudgetUsd: 1000 }), T(100.3), { equityUsd: a.equityUsd, allocatedUsd: a.allocatedUsd, outsideMarginUsd: a.outsideMarginUsd });
+    expect(r).toEqual({ error: "the budget $1000.00 is more than the vault has free: the account's equity on Phoenix is about $800.00, $32.00 is set aside for your grids and for the margin of your other open positions, $768.00 is free. Lower the budget or add margin." });
+  });
+
+  it("with no outside position, the totals are as before and the outside fields are empty", () => {
+    const grids = [{ g: down, priceTicks: T(88), position: DOWN_POS }];
+    expect(accountMargin(grids, 2500, [])).toEqual({ ...accountMargin(grids, 2500), outsideMarginUsd: 0, outsideUnpriced: [] });
+    expect(accountMargin(grids, 2500)).toMatchObject({ outsideMarginUsd: 0, outsideUnpriced: [] });
+  });
+
+  it("an outside position with no price (or no margin rules) is listed as unpriced and adds nothing it cannot know; the guard raises no over-allocated from it", () => {
+    const a = accountMargin([], 1000, [{ ...OUT, priceTicks: null }, { ...OUT, symbol: "ETH", market: { tickSize: 100, baseLotsDecimals: 2 } }, { ...OUT, symbol: "asset 9", market: null }]);
+    expect(a.outsideUnpriced).toEqual(["SOL", "ETH", "asset 9"]);
+    expect([a.equityUsd, a.allocatedUsd, a.outsideMarginUsd, a.initialMarginUsd]).toEqual([1000, 0, 0, 0]);
+    // budgets above the equity, but an unpriced position: the shortfall is a number the bot does not know
+    const grids = [{ g, priceTicks: T(100.3), position: FLAT }];
+    const short = accountMargin(grids, 1500, [{ ...OUT, priceTicks: null }]);
+    expect(short.freeUsd).toBeLessThan(0);
+    expect(guard(short, grids).some((f) => f.kind === "over-allocated")).toBe(false);
+    expect(guard(accountMargin(grids, 1500), grids).some((f) => f.kind === "over-allocated")).toBe(true);
+  });
+
+  it("a short outside position: unrealised = virtual quote + lots × price, margin on its size", () => {
+    // 5 SOL short sold at $100 (virtual quote +500), now at $90: +$50
+    const a = accountMargin([], 1000, [{ ...OUT, lots: -500, virtualQuoteUsd: 500, priceTicks: T(90) }]);
+    expect(a.equityUsd).toBeCloseTo(1050, 9);
+    expect(a.outsideMarginUsd).toBeCloseTo((5 * 90) / 25, 9); // 18
+    expect(a.freeUsd).toBeCloseTo(1032, 9);
+  });
+
+  it("conservation: the grids' fills and prices still leave free unchanged; the outside position's own price move changes free by its P&L change minus its margin change", () => {
+    const at = (gs: { g: GridState; p: number; pos: { lots: number; virtualQuoteUsd: number } }[], outPrice: number) =>
+      accountMargin(gs.map((x) => ({ g: x.g, priceTicks: T(x.p), position: x.pos })), 5000, [{ ...OUT, priceTicks: T(outPrice) }]);
+    const base = at([{ g, p: 100.3, pos: FLAT }], 80);
+    // the grid fills ten buys and the price moves to 88: free is where it was
+    expect(at([{ g: down, p: 88, pos: DOWN_POS }], 80).freeUsd).toBeCloseTo(base.freeUsd, 9);
+    // the outside position moves from 80 to 70: P&L −100, its margin 32 → 28 (−4): free −96
+    const moved = at([{ g: down, p: 88, pos: DOWN_POS }], 70);
+    expect(moved.freeUsd - base.freeUsd).toBeCloseTo(-100 - (28 - 32), 9);
   });
 });

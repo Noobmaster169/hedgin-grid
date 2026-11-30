@@ -583,7 +583,7 @@ describe("Engine", () => {
     deps.readPosition = async () => ({ positionLots: 0, collateralUsd: 5, slot: x.slot() });
     const r = await new Engine(deps).start(CFG);
     // no equity from the manager: the collateral it read stands in
-    expect(r).toEqual({ error: expect.stringContaining("the vault's equity on Phoenix is about $5.00, $0.00 is set aside for your grids, $5.00 is free") });
+    expect(r).toEqual({ error: expect.stringContaining("the account's equity on Phoenix is about $5.00, $0.00 is set aside for your grids, $5.00 is free") });
     expect(x.placed).toHaveLength(0);
     expect(x.cancels).toBe(0);
     expect(x.saved).toBeNull();
@@ -593,7 +593,7 @@ describe("Engine", () => {
     const { deps } = fakeExchange(); // $1,000 of collateral
     deps.allocated = () => 300;
     deps.equity = () => 1200; // a long in profit: $900 free
-    expect(await new Engine(deps).start({ ...CFG, marginBudgetUsd: 950 })).toEqual({ error: expect.stringContaining("the vault's equity on Phoenix is about $1200.00, $300.00 is set aside for your grids, $900.00 is free") });
+    expect(await new Engine(deps).start({ ...CFG, marginBudgetUsd: 950 })).toEqual({ error: expect.stringContaining("the account's equity on Phoenix is about $1200.00, $300.00 is set aside for your grids, $900.00 is free") });
     const { deps: d2 } = fakeExchange();
     d2.allocated = () => 300;
     d2.equity = () => null; // not read yet: the $1,000 read at Start, $700 free

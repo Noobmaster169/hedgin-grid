@@ -121,12 +121,23 @@ export async function fetchFundingEvents(vault: string, sinceMs: number, fetchFn
 
 const statsLatest = z.object({ markets: z.array(z.object({ symbol: z.string(), mark_price: num }).passthrough()) });
 
-/** One market's mark price (USD) in Phoenix's `GET /v1/markets/stats/latest`; null when it is not there. Pure. */
-export function parseMark(raw: unknown, symbol: string): number | null {
+/** Every market's mark price (USD) in Phoenix's `GET /v1/markets/stats/latest`, a zero one left out; null for a shape it doesn't know. Pure. */
+export function parseMarks(raw: unknown): Map<string, number> | null {
   const r = statsLatest.safeParse(raw);
   if (!r.success) return null;
-  const mark = r.data.markets.find((m) => m.symbol === symbol)?.mark_price;
-  return mark !== undefined && mark > 0 ? mark : null;
+  return new Map(r.data.markets.filter((m) => m.mark_price > 0).map((m) => [m.symbol, m.mark_price]));
+}
+
+/** One market's mark price (USD) in Phoenix's `GET /v1/markets/stats/latest`; null when it is not there. Pure. */
+export function parseMark(raw: unknown, symbol: string): number | null {
+  return parseMarks(raw)?.get(symbol) ?? null;
+}
+
+/** Every market's mark price (USD), by symbol, from one call to Phoenix's public API; throws when it can't be read. */
+export async function fetchMarks(fetchFn: typeof fetch = fetch): Promise<Map<string, number>> {
+  const marks = parseMarks(await getJson(`${PHOENIX_API}/v1/markets/stats/latest`, fetchFn));
+  if (!marks) throw new Error("Phoenix's market stats have an unexpected shape");
+  return marks;
 }
 
 /** The market's mark price (USD) from Phoenix's public API; throws when it can't be read. */

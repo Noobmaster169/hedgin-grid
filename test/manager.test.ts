@@ -1445,3 +1445,191 @@ describe("the account watch", () => {
 });
 
 const gridPnlOf = (mgr: GridManager, ticks: number) => gridPnl(mgr.live()[0]!.state, ticks);
+
+describe("positions outside the grids", () => {
+  /** Phoenix's marks as the fake API gives them; `calls` counts the reads; `fail` makes the next ones throw. */
+  const marks = (m: Record<string, number>) => {
+    const f = { m: { ...m }, calls: 0, fail: false as boolean, fetch: async () => {
+      f.calls++;
+      if (f.fail) throw new Error("phoenix down");
+      return new Map(Object.entries(f.m));
+    } };
+    return f;
+  };
+  const clock = () => {
+    const c = { t: 1_700_000_000_000, now: () => c.t };
+    return c;
+  };
+  const ALL = () => [SOL, BTC, ETH];
+  /** A 10 ETH long opened at $100 outside any grid (Phoenix's virtual quote −$1,000). */
+  const outsideLong = (chain: ReturnType<typeof fakeChain>) => {
+    chain.markets.ETH!.price = T(100);
+    chain.move("ETH", 1000);
+  };
+
+  it("the reviewer's probe: collateral $1,000 and a 10 ETH long $200 under water outside any grid: equity $800, its margin set aside, a $1,000 grid refused with the numbers", async () => {
+    const chain = fakeChain();
+    chain.collateral = 1000;
+    outsideLong(chain);
+    const mk = marks({ ETH: 80, SOL: 100.3, BTC: 100.3 });
+    const { mgr, account } = await setup({ chain, markets: ALL, extra: { fetchMarks: mk.fetch } });
+    await account.read(0);
+    await flush();
+    const { margin } = mgr.accountTotals();
+    expect(margin.equityUsd).toBeCloseTo(800, 6);
+    expect(margin.outsideMarginUsd).toBeCloseTo(32, 6);
+    expect(margin.allocatedUsd).toBeCloseTo(32, 6);
+    expect(margin.freeUsd).toBeCloseTo(768, 6);
+    expect(mgr.accountTotals().outside).toEqual([{ symbol: "ETH", lots: 1000, priced: true }]);
+    chain.now += 2_000;
+    expect(await mgr.start(cfg("SOL", { marginBudgetUsd: 1000 }))).toEqual({ error: "the budget $1000.00 is more than the vault has free: the account's equity on Phoenix is about $800.00, $32.00 is set aside for your grids and for the margin of your other open positions, $768.00 is free. Lower the budget or add margin." });
+    expect(chain.markets.SOL!.placed).toEqual([]);
+    expect(chain.markets.SOL!.cancels).toBe(0);
+    expect(await mgr.start(cfg("SOL", { marginBudgetUsd: 700 }))).toEqual({ ok: true, id: expect.any(Number) });
+    mgr.close();
+  });
+
+  it("the guard counts the outside position too, in its own words", async () => {
+    const chain = fakeChain();
+    chain.collateral = 1500;
+    outsideLong(chain);
+    const mk = marks({ ETH: 80 });
+    const clk = clock();
+    const { mgr } = await setup({ chain, markets: ALL, extra: { fetchMarks: mk.fetch, now: clk.now } });
+    await mgr.start(cfg("SOL", { marginBudgetUsd: 1000 })); // equity 1300, set aside 1032: fits
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    expect(mgr.guardAlerts()).toEqual([]);
+    mk.m.ETH = 50; // −$500: equity 1000, set aside 1000 + 20
+    chain.now += 2_000;
+    clk.t += 31_000;
+    mgr.connected();
+    await flush();
+    await flush();
+    expect(mgr.guardAlerts()).toEqual([expect.objectContaining({ id: "over-allocated", message: "Your grids' budgets and your other positions' margin no longer fit your account: $1020.00 is set aside but the account's equity on Phoenix is about $1000.00 ($20.00 short). Add margin, stop a grid or reduce a position." })]);
+    mgr.close();
+  });
+
+  it("a position kept after Stop is counted the moment its grid is dropped: equity does not change, and free does not jump up by its loss", async () => {
+    const chain = fakeChain();
+    const mk = marks({});
+    const { mgr } = await setup({ chain, extra: { fetchMarks: mk.fetch } });
+    const sol = (await mgr.start(cfg("SOL"))) as { id: number };
+    let n = 0;
+    for (const p of [99, 98, 97, 96, 95]) mgr.routeFill("SOL", chain.fill("SOL", T(p), `k${++n}:0`));
+    await flush();
+    chain.markets.SOL!.price = T(90);
+    mgr.routeTrades("SOL", [{ signature: "p90", slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(90), ours: false }]);
+    chain.now += 2_000;
+    mgr.connected();
+    await flush();
+    const before = mgr.accountTotals().margin;
+    expect(mk.calls).toBe(0); // no outside position yet: Phoenix's marks are not read
+    mk.m.SOL = 90;
+    expect(await mgr.stop(sol.id, {})).toEqual({ ok: true });
+    await flush();
+    expect(mgr.live()).toEqual([]);
+    expect(mk.calls).toBe(1);
+    const after = mgr.accountTotals().margin;
+    // 2.45 SOL long bought at an average of 97, now 90: −$17.15
+    const loss = -2.45 * 7;
+    expect(before.equityUsd).toBeCloseTo(3000 + loss, 6);
+    expect(after.equityUsd).toBeCloseTo(before.equityUsd, 6);
+    expect(after.outsideMarginUsd).toBeCloseTo((2.45 * 90) / 25, 6);
+    expect(after.freeUsd).toBeCloseTo(3000 + loss - (2.45 * 90) / 25, 6);
+    mgr.close();
+  });
+
+  it("an outside position with no mark: equity and free unknown, Start refused with the reason, no over-allocated alert from a number the bot cannot know; a failed read is logged at most once in 10 minutes", async () => {
+    const chain = fakeChain();
+    chain.collateral = 500;
+    outsideLong(chain);
+    const mk = marks({ ETH: 80 });
+    mk.fail = true;
+    const clk = clock();
+    const { mgr, account, printed } = await setup({ chain, markets: ALL, extra: { fetchMarks: mk.fetch, now: clk.now } });
+    await account.read(0);
+    await flush();
+    expect(mgr.accountTotals().margin.outsideUnpriced).toEqual(["ETH"]);
+    expect(mgr.accountTotals().outside).toEqual([{ symbol: "ETH", lots: 1000, priced: false }]);
+    chain.now += 2_000;
+    clk.t += 31_000;
+    expect(await mgr.start(cfg("SOL", { marginBudgetUsd: 400 }))).toEqual({ error: "cannot value your open ETH position right now (Phoenix's prices could not be read), so the bot cannot tell how much is free; try again in a moment" });
+    expect(chain.markets.SOL!.cancels).toBe(0);
+    expect(mgr.guardAlerts()).toEqual([]);
+    expect(printed.filter((l) => l.includes("could not read Phoenix's mark prices"))).toHaveLength(1);
+    // Phoenix answers again: the next read past 30 s prices it
+    mk.fail = false;
+    clk.t += 31_000;
+    chain.now += 2_000;
+    await account.read(0);
+    await flush();
+    expect(mgr.accountTotals().margin.outsideUnpriced).toEqual([]);
+    expect(mgr.accountTotals().margin.equityUsd).toBeCloseTo(300, 6);
+    mgr.close();
+  });
+
+  it("Phoenix's marks are read only while an outside position exists, at most once every 30 s", async () => {
+    const chain = fakeChain();
+    const mk = marks({ ETH: 100 });
+    const clk = clock();
+    const { mgr, account } = await setup({ chain, markets: ALL, extra: { fetchMarks: mk.fetch, now: clk.now } });
+    await mgr.start(cfg("SOL"));
+    for (let i = 0; i < 3; i++) {
+      chain.now += 2_000;
+      clk.t += 40_000;
+      await account.read(0);
+      await flush();
+    }
+    expect(mk.calls).toBe(0);
+    outsideLong(chain);
+    chain.now += 2_000;
+    await account.read(0);
+    await flush();
+    expect(mk.calls).toBe(1);
+    for (let i = 0; i < 3; i++) {
+      chain.now += 2_000;
+      clk.t += 9_000;
+      await account.read(0);
+      await flush();
+    }
+    expect(mk.calls).toBe(1);
+    chain.now += 2_000;
+    clk.t += 4_000;
+    await account.read(0);
+    await flush();
+    expect(mk.calls).toBe(2);
+    mgr.close();
+  });
+
+  it("conservation with an outside position: the grid's fills and price moves leave free unchanged; the outside position's move changes free by its P&L change minus its margin change", async () => {
+    const chain = fakeChain();
+    outsideLong(chain);
+    const mk = marks({ ETH: 100 });
+    const clk = clock();
+    const { mgr } = await setup({ chain, markets: ALL, extra: { fetchMarks: mk.fetch, now: clk.now } });
+    await mgr.start(cfg("SOL"));
+    const x = chain.markets.SOL!;
+    let n = 0;
+    const at = async (usd: number) => {
+      x.price = T(usd);
+      mgr.routeTrades("SOL", [{ signature: `c${++n}`, slot: chain.slot(), takerSide: "sell", lots: 1, priceTicks: T(usd), ours: false }]);
+      chain.now += 2_000;
+      clk.t += 31_000;
+      mgr.connected();
+      await flush();
+      return mgr.accountTotals().margin;
+    };
+    const free0 = (await at(100)).freeUsd;
+    expect(free0).toBeCloseTo(3000 - 1000 - 40, 6);
+    for (const p of [99, 98, 97]) {
+      mgr.routeFill("SOL", chain.fill("SOL", T(p), `c${++n}:0`));
+      await flush();
+    }
+    for (const p of [96, 102, 88]) expect((await at(p)).freeUsd).toBeCloseTo(free0, 6);
+    mk.m.ETH = 90; // −$100, its margin $40 → $36
+    expect((await at(88)).freeUsd - free0).toBeCloseTo(-100 + 4, 6);
+    mgr.close();
+  });
+});

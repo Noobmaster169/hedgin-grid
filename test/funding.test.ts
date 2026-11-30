@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fetchFundingEvents, fetchMark, fundingEvents, parseMark, parsePhoenixMarkets } from "../src/phoenix/api.js";
+import { fetchFundingEvents, fetchMark, fetchMarks, fundingEvents, parseMark, parseMarks, parsePhoenixMarkets } from "../src/phoenix/api.js";
 
 const ev = (timestamp: string, symbol: string, fundingPayment: string) => ({ timestamp, symbol, fundingPayment, fundingRatePercentage: "0.001", positionSize: "1", positionSide: "Long" });
 const SINCE = Date.parse("2026-11-28T10:30:00Z");
@@ -84,5 +84,16 @@ describe("parseMark", () => {
     expect(await fetchMark("SOL", fetchFn)).toBe(137.42);
     expect(urls).toEqual(["https://perp-api.phoenix.trade/v1/markets/stats/latest"]);
     await expect(fetchMark("ETH", fetchFn)).rejects.toThrow(/no mark price for ETH/);
+  });
+
+  it("parseMarks reads every market's mark price (a zero one left out); fetchMarks is one call to the stats endpoint and throws on a shape it doesn't know", async () => {
+    expect([...parseMarks({ markets: [...sample.markets, { symbol: "ETH", mark_price: 0 }] })!]).toEqual([["SOL", 137.42], ["BTC", 91234.5]]);
+    expect(parseMarks({ data: [] })).toBeNull();
+    const urls: string[] = [];
+    const fetchFn = (async (url: string) => (urls.push(url), new Response(JSON.stringify(sample)))) as unknown as typeof fetch;
+    expect(await fetchMarks(fetchFn)).toEqual(new Map([["SOL", 137.42], ["BTC", 91234.5]]));
+    expect(urls).toEqual(["https://perp-api.phoenix.trade/v1/markets/stats/latest"]);
+    const bad = (async () => new Response(JSON.stringify({ data: [] }))) as unknown as typeof fetch;
+    await expect(fetchMarks(bad)).rejects.toThrow(/unexpected shape/);
   });
 });

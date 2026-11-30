@@ -1,7 +1,9 @@
 import type { AccountSnapshot } from "./account.js";
 import type { Engine } from "./engine.js";
 import { MarketFeed } from "./feed.js";
+import { usdPerTick } from "./grid.js";
 import { type Grid, type ManagerOptions, OCCUPYING, stateOf } from "./managed.js";
+import type { OutsidePosition } from "./margin.js";
 import type { PerpMarket } from "./phoenix/types.js";
 import type { MarketTrade } from "./stream.js";
 import { AccountWatch, type Watched } from "./watch.js";
@@ -21,6 +23,29 @@ export function watched(grids: Grid[], account: AccountSnapshot | null, markets:
     const m = markets.find((x) => x.symbol === g.symbol) ?? g.market;
     const position = account && m ? (account.positions.get(m.assetId) ?? { lots: 0, virtualQuoteUsd: 0 }) : null;
     return [{ key: g, id: g.id, symbol: g.symbol, g: s, priceTicks: g.failed ? null : g.engine.state().markTicks, position }];
+  });
+}
+
+/**
+ * The positions of `account` on markets with no starting, running or halted grid among `grids` (a stopped grid
+ * not yet dropped holds none): each with its market's params when `markets` knows it, priced at Phoenix's mark in
+ * `marks` converted to the market's ticks as Start converts its mark. None before the first read.
+ */
+export function outsidePositions(grids: Grid[], account: AccountSnapshot | null, markets: PerpMarket[], marks: ReadonlyMap<string, number>): OutsidePosition[] {
+  if (!account) return [];
+  const held = new Set(
+    grids.flatMap((g) => {
+      const s = stateOf(g);
+      const m = markets.find((x) => x.symbol === g.symbol) ?? g.market;
+      return s && OCCUPYING.includes(s.status) && m ? [m.assetId] : [];
+    }),
+  );
+  return [...account.positions].flatMap(([assetId, p]) => {
+    if (held.has(assetId) || p.lots === 0) return [];
+    const m = markets.find((x) => x.assetId === assetId) ?? null;
+    const mark = m ? marks.get(m.symbol) : undefined;
+    const priceTicks = m && mark !== undefined && mark > 0 ? Math.round(mark / usdPerTick(m)) : null;
+    return [{ symbol: m?.symbol ?? `asset ${assetId}`, market: m, lots: p.lots, virtualQuoteUsd: p.virtualQuoteUsd, priceTicks }];
   });
 }
 
@@ -66,11 +91,15 @@ export function accountWatch(o: ManagerOptions, grids: () => Grid[], print: (lin
     ...o,
     grids: () => watched(grids(), o.account.last(), o.markets()),
     collateral: () => o.account.last()?.collateralUsd ?? null,
+    outside: (marks) => outsidePositions(grids(), o.account.last(), o.markets(), marks),
     symbols: () => o.markets().map((m) => m.symbol),
     changed: () => o.hub.changed(),
     print,
   });
-  o.account.onRead((a) => w.run(a.collateralUsd));
+  o.account.onRead((a) => {
+    w.refreshMarks();
+    w.run(a.collateralUsd);
+  });
   return w;
 }
 

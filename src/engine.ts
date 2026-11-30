@@ -37,6 +37,13 @@ export interface EngineDeps {
   allocated?(): number;
   /** The account's equity on Phoenix (USD), what `allocated` is taken from; absent or null: the collateral read at Start. */
   equity?(): number | null;
+  /**
+   * For a Start on `symbol` at `markUsd` (a position already held there is valued at it): the account's equity, what
+   * the other grids' budgets and the positions on markets with no grid hold of it (`outsideMarginUsd` of that), and
+   * the symbols of outside positions that cannot be priced now (Start is then refused: free is not known). Absent:
+   * `equity` and `allocated` are used, with no outside position.
+   */
+  funds?(symbol: string, markUsd: number): Promise<{ equityUsd: number | null; allocatedUsd: number; outsideMarginUsd: number; unpriced: string[] }>;
   /** Asks for a book check soon (main runs one about 2 s later; repeated asks collapse into one). */
   requestCheck(): void;
   /** Something the operator must see: shown in red on the page until dismissed. */
@@ -319,7 +326,12 @@ export class Engine {
       if ("error" in built) return built;
       // refused before anything on the market is touched
       const { collateralUsd } = await this.deps.readPosition(cfg.symbol, this.txSlot);
-      const check = startCheck(built, Math.round(mark / usdPerTick(market)), { equityUsd: this.deps.equity?.() ?? collateralUsd, allocatedUsd: this.deps.allocated?.() ?? 0 });
+      const funds = this.deps.funds ? await this.deps.funds(cfg.symbol, mark) : { equityUsd: this.deps.equity?.() ?? null, allocatedUsd: this.deps.allocated?.() ?? 0, outsideMarginUsd: 0, unpriced: [] };
+      const { unpriced } = funds;
+      if (unpriced.length) {
+        return { error: `cannot value your open ${unpriced.length > 1 ? `${unpriced.slice(0, -1).join(", ")} and ${unpriced.at(-1)} positions` : `${unpriced[0]} position`} right now (Phoenix's prices could not be read), so the bot cannot tell how much is free; try again in a moment` };
+      }
+      const check = startCheck(built, Math.round(mark / usdPerTick(market)), { equityUsd: funds.equityUsd ?? collateralUsd, allocatedUsd: funds.allocatedUsd, outsideMarginUsd: funds.outsideMarginUsd });
       if ("error" in check) return check;
       // clear anything left on the market (an earlier grid whose cancel failed), then measure from today's position
       await this.cancelAll(cfg.symbol);

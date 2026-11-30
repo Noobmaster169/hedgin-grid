@@ -24,7 +24,7 @@ export type GridNote = "resuming" | "resume-failed" | "view-error";
 /** `markTicks`: the price its P&L is marked at (null before one, or for a failed resume). `marginLowHalt`: see `Grid`. */
 export interface GridView { id: number; state: GridState; pnl: GridPnl | null; margin: GridMargin | null; view: EngineView; log: { t: number; kind: LogKind; msg: string }[]; resumeFailed: boolean; markTicks: number | null; note?: GridNote; marginLowHalt?: true }
 /** What `main` builds for one market: everything of `EngineDeps` that reaches the chain. The manager adds the rest. */
-export type ChainDeps = Omit<EngineDeps, "save" | "load" | "readPosition" | "allocated" | "requestCheck" | "log" | "alert" | "missedFills" | "changed" | "funding">;
+export type ChainDeps = Omit<EngineDeps, "save" | "load" | "readPosition" | "allocated" | "funds" | "requestCheck" | "log" | "alert" | "missedFills" | "changed" | "funding">;
 
 /** One grid the manager runs: its engine for its whole life, and its feed while it starts or runs. */
 export interface Grid {
@@ -129,10 +129,8 @@ export interface DepsHost {
   /** The grid's chain deps, from `main`: `gridId()` its row id, `market()` its market as the manager resolves it. */
   chain(gridId: () => number | null, market: () => PerpMarket): ChainDeps;
   marketOf(): PerpMarket;
-  /** What the other grids' budgets hold now. */
-  othersAllocated(): number;
-  /** The account's equity on Phoenix as the bot works it out; null before the first account read. */
-  equity(): number | null;
+  /** For a Start: the account's funds as `EngineDeps.funds` gives them. */
+  funds: NonNullable<EngineDeps["funds"]>;
   /** The grid's funding since its start, from the stored rows (`AccountWatch.fundingSince`); absent: funding is not read. */
   funding?(symbol: string, sinceMs: number): Promise<number | null>;
   event(kind: string, message: string, t?: number): void;
@@ -168,9 +166,8 @@ export function gridDeps(h: DepsHost, g: Grid): EngineDeps {
       const a = await account.read(minSlot);
       return { positionLots: a.positions.get(assetId)?.lots ?? 0, collateralUsd: a.collateralUsd, slot: a.slot };
     },
-    // a grid's Start is checked against what the other grids hold
-    allocated: () => h.othersAllocated(),
-    equity: () => h.equity(),
+    // a grid's Start is checked against what the other grids and the positions outside them hold
+    funds: (s, markUsd) => (mine(s), h.funds(s, markUsd)),
     ...(h.funding ? { funding: h.funding } : {}),
     requestCheck: () => g.feed?.checkSoon(),
     log: (l) => h.event(l.kind, l.msg, l.t),
@@ -216,6 +213,8 @@ export interface ManagerOptions {
   print?(line: string): void;
   /** The account's funding events at or after `sinceMs`, from Phoenix's funding history; absent: funding is not read. */
   fetchFunding?(sinceMs: number): Promise<FundingRow[]>;
+  /** Phoenix's mark price of every market (USD by symbol), for positions outside the grids; absent: those are never priced. */
+  fetchMarks?(): Promise<Map<string, number>>;
   /** The account guard (`margin.ts`'s by default; a test may replace it). */
   guard?: typeof guard;
   /** The clock of the account watch: funding reads, snapshots, the guard's alerts (Date.now by default). */

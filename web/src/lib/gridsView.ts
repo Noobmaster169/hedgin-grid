@@ -3,6 +3,7 @@
 import type { BotState, LiveGrid } from "./api.js";
 import { fundsProblem } from "./estimates.js";
 import { usd } from "./format.js";
+import { OUTSIDE_UNPRICED } from "./wording.js";
 
 /** The live or halted grid of a market (one per market), never a stopped one. */
 export function gridFor(state: BotState | null, symbol: string): LiveGrid | null {
@@ -40,15 +41,33 @@ export function accountTotals(state: BotState): { totalPnlUsd: number | null; bu
 }
 
 /**
- * The setup form's Available: the account's equity no grid's budget holds (a halted grid's included), and whether Create may be blocked on it. The figure is
- * fresh while its read is under two book-check intervals old: then an investment above it blocks Create. Older
- * (or none yet) it is shown with its age and blocks nothing: the bot reads the vault again at Start and checks.
+ * Whether the bot's account figures are fresh: read under two book-check intervals ago. `ageMs`: how old the read
+ * is (null before the first). The one rule the setup form and the header use.
  */
-export function available(investment: number, account: BotState["account"] | null, bookCheckSeconds: number, now: number): { text: string; fresh: boolean; problem: string | null } {
-  if (!account || account.freeUsd === null || account.equityUsd === null || account.at === null) return { text: "--", fresh: false, problem: null };
+export function accountFresh(account: Pick<BotState["account"], "at"> | null, bookCheckSeconds: number, now: number): { fresh: boolean; ageMs: number | null; age: string | null } {
+  if (!account || account.at === null) return { fresh: false, ageMs: null, age: null };
   const ageMs = Math.max(0, now - account.at);
-  if (ageMs <= 2 * bookCheckSeconds * 1000) return { text: usd(account.freeUsd), fresh: true, problem: fundsProblem(investment, account) };
-  return { text: `${usd(account.freeUsd)} · ${ago(ageMs)}`, fresh: false, problem: null };
+  return { fresh: ageMs <= 2 * bookCheckSeconds * 1000, ageMs, age: ago(ageMs) };
+}
+
+/** Some position outside the grids has no price: the bot's equity and free are not known (`OUTSIDE_UNPRICED`). */
+export function outsideUnpriced(account: BotState["account"] | null): boolean {
+  return account?.outside?.some((o) => !o.priced) ?? false;
+}
+
+/**
+ * The setup form's Available: the account's equity no grid's budget and no other position's margin holds (a halted
+ * grid's included), and whether Create may be blocked on it. The figure is fresh while its read is under two
+ * book-check intervals old (`accountFresh`): then an investment above it blocks Create. Older (or none yet) it is
+ * shown with its age and blocks nothing: the bot reads the vault again at Start and checks. While a position outside
+ * the grids cannot be valued it is `--` with `note` saying so, and blocks nothing: the bot refuses with its reason.
+ */
+export function available(investment: number, account: BotState["account"] | null, bookCheckSeconds: number, now: number): { text: string; fresh: boolean; problem: string | null; note?: string } {
+  if (outsideUnpriced(account)) return { text: "--", fresh: false, problem: null, note: OUTSIDE_UNPRICED };
+  if (!account || account.freeUsd === null || account.equityUsd === null || account.at === null) return { text: "--", fresh: false, problem: null };
+  const f = accountFresh(account, bookCheckSeconds, now);
+  if (f.fresh) return { text: usd(account.freeUsd), fresh: true, problem: fundsProblem(investment, account) };
+  return { text: `${usd(account.freeUsd)} · ${f.age}`, fresh: false, problem: null };
 }
 
 /** "40 s ago", "12 min ago", "3 h ago", "2 d ago". */
