@@ -37,6 +37,13 @@ function readTf(): Timeframe {
   return "15m";
 }
 
+function readShowFills(): boolean {
+  try {
+    return localStorage.getItem("pg:showFills") !== "0";
+  } catch {}
+  return true;
+}
+
 export interface Handles { lower: number; upper: number; onChange(lower: number, upper: number): void }
 
 /** Mark-price candles with the grid drawn on top: level lines, fill markers and, while setting up, draggable bounds. */
@@ -55,6 +62,7 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
   linesRef.current = lines;
   const framedFor = useRef("");
   const [tf, setTf] = useState<Timeframe>(readTf);
+  const [showFills, setShowFills] = useState(readShowFills);
   // true once the user has dragged the chart off auto-fit; "Reset view" or a double-click brings it back
   const [free, setFree] = useState(false);
   const shown = useRef<readonly { time: number; open: number; high: number; low: number; close: number; volume?: number }[]>([]);
@@ -224,14 +232,23 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
 
   useEffect(() => {
     // markers only on bars that exist, and only for this chart's market
+    // "Show Fills" unticked: no markers at all
     const first = candles[0]?.time ?? 0;
-    markerApi.current?.setMarkers(markers.filter((m) => m.time >= first).map((m) => ({ ...m, time: m.time as Time })));
-  }, [markers, candles]);
+    const shownMarkers = showFills ? markers.filter((m) => m.time >= first) : [];
+    markerApi.current?.setMarkers(shownMarkers.map((m) => ({ ...m, time: m.time as Time })));
+  }, [markers, candles, showFills]);
 
   const pick = (t: Timeframe) => {
     setTf(t);
     try {
       localStorage.setItem("pg:tf", t);
+    } catch {}
+  };
+
+  const toggleFills = (on: boolean) => {
+    setShowFills(on);
+    try {
+      localStorage.setItem("pg:showFills", on ? "1" : "0");
     } catch {}
   };
 
@@ -254,7 +271,13 @@ export function Chart({ symbol, precision, lines, markers, handles }: { symbol: 
             ⟲ Reset view
           </button>
         )}
-        {handles && <span className="ml-auto hidden text-[12px] text-faint sm:inline">Drag Upper Price / Lower Price to set the range</span>}
+        <div className="ml-auto flex items-center gap-3">
+          {handles && <span className="hidden text-[12px] text-faint sm:inline">Drag Upper Price / Lower Price to set the range</span>}
+          <label className="flex cursor-pointer select-none items-center gap-1.5 text-[12px] text-muted hover:text-foreground" title="Show buy/sell fill arrows on the chart">
+            <input type="checkbox" checked={showFills} onChange={(e) => toggleFills(e.target.checked)} className="size-3.5 cursor-pointer accent-[var(--color-accent)]" />
+            Show Fills
+          </label>
+        </div>
       </div>
       <div ref={el} className="relative min-h-0 flex-1" />
       {(loading || error) && (
