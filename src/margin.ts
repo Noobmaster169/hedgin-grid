@@ -309,6 +309,17 @@ export function accountMargin(grids: PricedGrid[], collateralUsd: number, outsid
   };
 }
 
+/**
+ * The largest budget `g` can take, alone on the account with no other position, that leaves `accountMargin`'s free at
+ * $0: free = equity − budget left, and budget left = budget − fees + funding + cash + inventory × price = budget + the
+ * grid's net P&L (`gridPnl(g, priceTicks).totalUsd`), so the budget is `equityUsd` − that net P&L, both at
+ * `priceTicks`. Not the collateral − net P&L: equity holds Phoenix's unrealised P&L of the position too. The fees and
+ * funding are the grid's own figures (what the bot books), so free is $0 whatever Phoenix charged.
+ */
+export function largestBudgetUsd(g: GridState, priceTicks: number, equityUsd: number): number {
+  return equityUsd - gridPnl(g, priceTicks).totalUsd;
+}
+
 /** `margin-low` when the account's equity is below this many times its cancel margin. */
 export const MARGIN_LOW_FACTOR = 1.25;
 

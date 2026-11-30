@@ -2,13 +2,15 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { ConfigError } from "../config.js";
+import { PHOENIX_API } from "../constants.js";
 import { createCtx } from "../ctx.js";
 import { gridPnl, usdPerTick } from "../grid.js";
 import { readGridFile } from "../gridFile.js";
-import { fetchMark, fetchPhoenixMarkets } from "../phoenix/api.js";
+import { fetchFundingEvents, fetchMark, fetchPhoenixMarkets } from "../phoenix/api.js";
+import { getJson } from "../phoenix/http.js";
 import { phoenixTraderAddress } from "../phoenix/accounts.js";
 import type { PerpMarket } from "../phoenix/types.js";
-import { ImportRefused, budgetReport, importJson } from "./import.js";
+import { type ImportAccount, ImportRefused, budgetReport, importJson } from "./import.js";
 import { AccountLocked, DatabaseUnreachable, openStore } from "./open.js";
 import { runReset } from "./reset.js";
 
@@ -22,7 +24,9 @@ import { runReset } from "./reset.js";
  * `--budget <usd>`: the margin budget of the file's grid, how much of the vault's collateral it may use. Required
  * when the grid is running or halted: without it the CLI prints the margin the grid needs and the smallest budget
  * Start's rules accept, and refuses; with it, it prints the grid's margin and estimated liquidation prices with
- * that budget and refuses one Start's rules refuse (`budgetReport`). Nothing is written before those checks.
+ * that budget and refuses one Start's rules refuse (`budgetReport`). Nothing is written before those checks. Either
+ * way it prints the grid's net P&L so far and the largest sensible budget (the account's equity − that P&L), read
+ * from Phoenix's public trader view and funding history (`importAccount`), or its formula when they can't be read.
  *
  * `--reset` prints what an earlier import (and the new bot) stored for the vault's account; `--reset
  * --yes-delete` deletes it, so the import can run again after a rollback (see `reset.ts`). Same refusals.
@@ -51,6 +55,7 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
   let market: PerpMarket | null = null;
   let markUsd = Number.NaN;
   let markTicks = Number.NaN;
+  let accountRead: ImportAccount | null | undefined;
   if (grid) {
     // Phoenix's public API, as the service reads it at startup
     let markets: PerpMarket[];
@@ -63,8 +68,9 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
     }
     if (!market) throw new ImportRefused(`Phoenix does not list the market ${grid.config.symbol}; nothing was written`);
     markTicks = markUsd / usdPerTick(market);
+    if (grid.status !== "stopped") accountRead = await importAccount(account.trader, vault, grid.config.symbol, grid.startedAt);
     // the budget is checked, and its figures printed, before anything is opened or written
-    const report = budgetReport(grid, market, markTicks, budgetUsd);
+    const report = budgetReport(grid, market, markTicks, budgetUsd, accountRead);
     for (const line of report.lines) out(line);
     if (report.refusal !== null) throw new ImportRefused(report.refusal);
   }
@@ -77,7 +83,7 @@ export async function runImportCli(root: string, args: string[] = [], out: (line
     },
   });
   try {
-    const r = await importJson(opened.store, { accountId: opened.accountId, grid, usageLines, market, markTicks, now: Date.now(), ...(budgetUsd !== undefined ? { budgetUsd } : {}) });
+    const r = await importJson(opened.store, { accountId: opened.accountId, grid, usageLines, market, markTicks, now: Date.now(), ...(budgetUsd !== undefined ? { budgetUsd } : {}), ...(accountRead !== undefined ? { account: accountRead } : {}) });
     if (r.gridId !== null && grid) {
       const g = (await opened.store.getGrid(r.gridId))!.state;
       const lots = (n: number) => `${n / 10 ** g.market.baseLotsDecimals} ${g.config.symbol}`;
@@ -116,6 +122,38 @@ export function importArgs(args: string[]): { reset: boolean; yes: boolean; budg
   if (reset && budgetUsd !== undefined) throw new ImportRefused("--budget goes with the import, not with --reset");
   if (args.includes("--yes-delete") && !reset) throw new ImportRefused("--yes-delete goes with --reset");
   return { reset, yes: args.includes("--yes-delete"), budgetUsd };
+}
+
+/**
+ * What the import needs of the account for the largest sensible budget, from Phoenix's public API (no RPC): the
+ * equity (`portfolioValue` of the trader view, the figure `npm run check-margin` compares the bot's equity with), the
+ * markets other than `symbol` holding a position, and the funding of `symbol` since `sinceMs` (the grid's start) as
+ * the bot sums it, null when the funding history can't be read. Null when the trader view can't be read. Never throws.
+ */
+export async function importAccount(trader: string, vault: string, symbol: string, sinceMs: number, fetchFn: typeof fetch = fetch): Promise<ImportAccount | null> {
+  const ui = (v: unknown): number | null => {
+    const t = v && typeof v === "object" ? (v as { ui?: unknown }).ui : undefined;
+    if (typeof t !== "string") return null;
+    const n = t.trim() === "" ? 0 : Number(t);
+    return Number.isFinite(n) ? n : null;
+  };
+  let view: { portfolioValue?: unknown; positions?: unknown };
+  try {
+    view = ((await getJson(`${PHOENIX_API}/v1/view/trader/${trader}`, fetchFn)) ?? {}) as typeof view;
+  } catch {
+    return null;
+  }
+  const equityUsd = ui(view.portfolioValue);
+  if (equityUsd === null) return null;
+  const positions = Array.isArray(view.positions) ? (view.positions as { symbol?: unknown; positionSize?: unknown }[]) : [];
+  const others = positions.filter((p) => typeof p.symbol === "string" && p.symbol !== symbol && (ui(p.positionSize) ?? 1) !== 0).map((p) => String(p.symbol));
+  let fundingUsd: number | null = null;
+  try {
+    fundingUsd = (await fetchFundingEvents(vault, sinceMs, fetchFn)).filter((f) => f.symbol === symbol && f.at >= sinceMs).reduce((sum, f) => sum + f.paymentUsd, 0);
+  } catch {
+    fundingUsd = null;
+  }
+  return { equityUsd, fundingUsd, others };
 }
 
 /** True when an HTTP server answers at `url` within 2 s. */

@@ -439,7 +439,9 @@ itself.
 The previous version kept one grid in `data/grid.json`. `npm run import-json -- --budget <usd>` copies it and
 `data/rpc-usage.jsonl` into the database once, with the bot stopped. The budget is required for a running or
 halted grid (the old bot had none) and is checked by Start's own rules; without it the import prints the
-smallest budget it accepts and writes nothing; `npm run import-json -- --reset` (then
+smallest budget it accepts and the largest sensible one (the account's equity on Phoenix − the grid's net P&L so
+far, which leaves Free at $0; the whole collateral would not, as it already holds the grid's realised profit) and
+writes nothing; `npm run import-json -- --reset` (then
 `-- --reset --yes-delete`) clears the vault's records for a cutover after a rollback. The whole procedure,
 with what to check at each step and how to go back: [docs/cutover.md](docs/cutover.md).
 

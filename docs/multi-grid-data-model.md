@@ -491,7 +491,9 @@ A one-off import, run once with the bot stopped (its orders stay on the book):
 An imported grid's `cash_usd` and `fees_usd` are carried over as totals: they cannot be re-derived from
 its imported `fill` rows, because the file keeps only its last 500 fills. A running or halted grid gets the
 margin budget the owner gives with `--budget <usd>`, refused (nothing written) when it is below the margin the grid
-needs or puts its estimated liquidation price inside its range: Start's own rules.
+needs or puts its estimated liquidation price inside its range: Start's own rules. The import prints the largest
+sensible budget, the account's equity − the grid's net P&L so far (Free is then $0), and stores the market's
+funding since the grid started, both read from Phoenix's public API.
 
 The bot then starts against the database, loads the grid with the status it was imported with, and its
 first book check confirms the import against the chain. `import-json --reset` (a dry count) and

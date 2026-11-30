@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, it } from "vitest";
 import type { GridState } from "../../src/grid.js";
-import { budgetProblem, gridMargin } from "../../src/margin.js";
+import { accountMargin, budgetProblem, gridMargin, guard, largestBudgetUsd } from "../../src/margin.js";
 import { Meter } from "../../src/meter.js";
 import type { PerpMarket } from "../../src/phoenix/types.js";
-import { ImportRefused, budgetReport, importJson } from "../../src/store/import.js";
+import { ImportRefused, budgetReport, importJson, prepareGrid } from "../../src/store/import.js";
 import { MemoryStore } from "../../src/store/memoryStore.js";
 import { type Db, migrate, openDb } from "../../src/store/pg.js";
 import { PgStore } from "../../src/store/pgStore.js";
@@ -390,6 +390,83 @@ describe("budgetReport (what npm run import-json prints of the budget)", () => {
   });
 
   it("a stopped grid needs no budget", () => {
-    expect(budgetReport(oldFile({ status: "stopped" }), CURRENT, MARK, undefined)).toEqual({ lines: [], refusal: null, state: null });
+    expect(budgetReport(oldFile({ status: "stopped" }), CURRENT, MARK, undefined)).toEqual({ lines: [], refusal: null, state: null, largestUsd: null });
+  });
+
+  describe("the largest sensible budget: the account's equity − the grid's net P&L as the bot books it", () => {
+    /** Ten round trips of $0.49 (realised profit $4.90 before fees), back at its starting level: no position. */
+    const profitable = () => oldFile({ roundTrips: 10, spreadUsd: 4.9 });
+    /** The same with one buy at $99 still held: 0.49 SOL long, Phoenix's virtual quote −$48.51. */
+    const holding = () =>
+      oldFile({
+        roundTrips: 10,
+        spreadUsd: 4.9,
+        e: 1,
+        resting: {
+          0: { side: "buy", priceTicks: 9800, remainingLots: 49, counter: false },
+          2: { side: "sell", priceTicks: 10000, remainingLots: 49, counter: true },
+          3: { side: "sell", priceTicks: 10100, remainingLots: 49, counter: false },
+          4: { side: "sell", priceTicks: 10200, remainingLots: 49, counter: false },
+        },
+      });
+
+    for (const [what, file, position] of [
+      ["a flat grid", profitable, { lots: 0, virtualQuoteUsd: 0 }],
+      ["a grid holding inventory", holding, { lots: 49, virtualQuoteUsd: -48.51 }],
+    ] as const) {
+      it(`${what} imported with it: Free is $0 to the cent and there is no over-allocated finding, funding included`, async () => {
+        // the vault's collateral holds the realised profit, net of the real fees and funding
+        const collateralUsd = 1004.6;
+        const equityUsd = collateralUsd + position.virtualQuoteUsd + (position.lots / 100) * 100;
+        const account = { equityUsd, fundingUsd: -0.25, others: [] };
+        const r = budgetReport(file(), CURRENT, MARK, undefined, account);
+        const largest = r.largestUsd!;
+        expect(largest).toBeGreaterThan(0);
+        const { state } = prepareGrid(file(), CURRENT, MARK, largest, account);
+        expect(state.fundingUsd).toBe(-0.25);
+        const store = new MemoryStore();
+        const acc = await store.ensureAccount({ vault: "v", trader: "t", signer: "s" });
+        const imp = await importJson(store, { accountId: acc, grid: file(), usageLines: [], market: CURRENT, markTicks: MARK, budgetUsd: largest, account, now: NOW });
+        const g = (await store.getGrid(imp.gridId!))!.state;
+        const a = accountMargin([{ g, priceTicks: MARK, position }], collateralUsd);
+        expect(a.freeUsd).toBeGreaterThanOrEqual(0);
+        expect(a.freeUsd).toBeLessThan(0.01);
+        expect(guard(a, [{ g, priceTicks: MARK, position }]).map((f) => f.kind)).not.toContain("over-allocated");
+        // the old advice, the whole collateral, is short by the grid's net P&L
+        const old = { ...g, config: { ...g.config, marginBudgetUsd: collateralUsd } };
+        if (position.lots === 0) expect(guard(accountMargin([{ g: old, priceTicks: MARK, position }], collateralUsd), [{ g: old, priceTicks: MARK, position }]).map((f) => f.kind)).toContain("over-allocated");
+      });
+    }
+
+    it("is equity − gridPnl's total at the same price", () => {
+      const s = prepareGrid(profitable(), CURRENT, MARK, 100).state;
+      const a = accountMargin([{ g: s, priceTicks: MARK, position: { lots: 0, virtualQuoteUsd: 0 } }], 1000);
+      expect(largestBudgetUsd(s, MARK, 1000)).toBeCloseTo(100 + a.freeUsd, 9);
+    });
+
+    it("the report prints the net P&L, the largest budget and its formula; a budget above it is imported with a warning of what the page will show", () => {
+      const account = { equityUsd: 1004.6, fundingUsd: -0.25, others: [] };
+      const without = budgetReport(profitable(), CURRENT, MARK, undefined, account);
+      const largest = without.largestUsd!;
+      expect(without.lines).toContain(`  the largest budget that leaves Free at $0 (this the only grid and no other position): $${largest.toFixed(2)} = the account's equity on Phoenix $1004.60 − the grid's net P&L so far`);
+      expect(without.lines.some((l) => /^ {2}the grid's net P&L so far, as the bot books it: \$[\d.]+ \(matched \$4\.90 − fees \$[\d.]+ \+ funding −\$0\.25 \+ floating [−$\d.]+ at the mark\)$/.test(l))).toBe(true);
+      const over = budgetReport(profitable(), CURRENT, MARK, 1004, account);
+      expect(over.refusal).toBeNull();
+      expect(over.lines.at(-1)).toMatch(/^ {2}note: --budget \$1004\.00 is \$[\d.]+ above that: once the bot runs, the page shows Free at about −\$[\d.]+ with an over-allocated alert, and new grids are refused, until the account's equity grows by that much/);
+      expect(budgetReport(profitable(), CURRENT, MARK, Math.floor(largest), account).lines.some((l) => l.startsWith("  note:"))).toBe(false);
+    });
+
+    it("with no account figures (Phoenix's trader view unreadable): the net P&L and the formula, without funding", () => {
+      const r = budgetReport(profitable(), CURRENT, MARK, undefined, null);
+      expect(r.largestUsd).toBeNull();
+      expect(r.lines).toContain("  the largest budget that leaves Free at $0 (this the only grid and no other position) = the account's equity on Phoenix (portfolioValue in its trader view) − the grid's net P&L above; funding since the grid started is not in it (the bot reads it once it runs)");
+    });
+
+    it("with other positions on the account: the formula only, naming them", () => {
+      const r = budgetReport(profitable(), CURRENT, MARK, undefined, { equityUsd: 1004.6, fundingUsd: 0, others: ["BTC"] });
+      expect(r.largestUsd).toBeNull();
+      expect(r.lines.some((l) => /you also hold BTC: its margin is set aside too, so the largest budget is less than the account's equity on Phoenix \(\$1004\.60\) − the grid's net P&L/.test(l))).toBe(true);
+    });
   });
 });
+
