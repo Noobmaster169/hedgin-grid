@@ -79,8 +79,9 @@ Look for: `psql` connects and prints `Did not find any relations.` (a `pg_wrappe
 migrates it). `npm run build` ends without errors. `config.json` keeps `"port": 8788`.
 
 The checkout is now detached at that commit. Later commits on `feat/multi-grid` do not move it. To run a
-later version: stop the bot (`kill -TERM`, as in step 2), `git switch --detach feat/multi-grid` again,
-`npm ci && npm run build`, and start it (step 5). No import: the database already holds the grid.
+later version: stop the supervisor (`kill -TERM "$(cat data/supervise.pid)"`, see step 5), `git switch --detach
+feat/multi-grid` again, `npm ci && npm run build`, and start it (step 5). No import: the database already holds
+the grid.
 
 ## 4. Import
 
@@ -141,11 +142,19 @@ misses part of the history from before the cutover. Trading is not affected. Go 
 ## 5. Start the new bot
 
 ```
-setsid nohup node dist/main.js >> data/service.log 2>&1 < /dev/null &
+setsid nohup npm run supervise >> data/supervise.log 2>&1 < /dev/null &
 sleep 15; tail -n 40 data/service.log
 ```
 
+`npm run supervise` runs the bot and starts it again whenever it exits on its own (a crash, a database outage
+that cost it the vault's lock, the database unreachable at startup), waiting 5 s and up to 60 s between tries; it
+stops for good when the bot was asked to stop or refused to start for a reason a restart cannot fix (its
+configuration, the vault's access, another process on the vault), and writes one line to `data/service.log` each
+time it starts the bot, with why. To stop the bot, stop the supervisor: `kill -TERM "$(cat data/supervise.pid)"`
+(it passes the signal to the bot, which leaves its orders on the book, and exits once the bot has).
+
 Look for, after the start time:
+- `[supervise] started the bot (pid …): first start`
 - `perps-grid on http://127.0.0.1:8788`
 - `[start] SOL #<grid id>: resumed SOL grid at level <the level of the snapshot>` (the grid id the import printed)
 - no line with `HALT` and none with `[error]`
@@ -180,8 +189,8 @@ Keep `data/grid.json`, `data/grid.before-cutover.json` and `data/rpc-usage.jsonl
 The old version's `data/grid.json` is untouched, so rolling back is starting the old version again:
 
 ```
-pgrep -af "node dist/main.js"; kill -TERM <pid>      # stop the new bot; its orders stay on the book
-sleep 6; pgrep -af "node dist/main.js"               # must print nothing
+kill -TERM "$(cat data/supervise.pid)"              # stop the supervisor and the new bot; its orders stay on the book
+sleep 8; pgrep -af "supervise.sh|node dist/main.js"  # must print nothing
 git switch --detach "$(cat data/cutover-old-commit)"  # the commit the old bot ran from (step 1)
 npm ci && npm run build
 setsid nohup node dist/main.js >> data/service.log 2>&1 < /dev/null &
@@ -235,7 +244,9 @@ account row stays. Read the counts of the first command before running the secon
 | import: `tick size or lot size changed since the grid started` | Phoenix changed the market's ticks or lots | the grid's levels no longer mean the same prices: do not import. Roll back and stop the grid on the old bot |
 | import: `Invalid config: databaseUrl: missing` / `cannot reach the database` | `.env` has no `DATABASE_URL`, or Postgres is down | step 3. Check `psql` connects |
 | bot exits at startup: `another perps-grid process is trading vault …` (exit 2) | a second process holds the vault's lock | `pgrep -af "node dist/main.js"`: leave one running |
-| bot exits at startup: `cannot reach the database (DATABASE_URL): …` (exit 2) | Postgres is down or the URL is wrong | fix the URL or start Postgres, start again. The orders wait on the book |
+| bot exits at startup: `cannot reach the database (DATABASE_URL): …` (exit 3), and `[supervise] … the database could not be reached (exit 3); starting it again in … s` | Postgres is down or the URL is wrong | the supervisor keeps trying (every 60 s at most). Fix the URL (then stop the supervisor and start it again) or start Postgres. The orders wait on the book |
+| `lost the lock on vault …: exiting, so that two processes never trade it` | the database went away while the bot ran (the lock lives in it) | nothing, if it runs under the supervisor: it starts the bot again, which picks every grid up. The orders wait on the book meanwhile |
+| `[supervise] the bot exited 2 …` after `another perps-grid process is trading vault …`, with no other bot running (`pgrep -af "node dist/main.js"` shows none) | Postgres still holds the lock for the old bot's dead connection | wait a minute and start the supervisor again (step 5), or restart Postgres |
 | bot exits at startup: `Cannot trade vault …: …` (exit 2) | the delegation expired, lost the Phoenix permission, or the vault has no Phoenix trader | renew the delegation, start again. Rolling back does not help: the old bot checks the same |
 | `HALT: position … is not a whole number of grid orders` or `… is beyond the grid's range` | the position does not match the grid: a trade outside the grid, a liquidation, or a `grid.json` older than the chain | the grid has cancelled its orders and left the position. Fix forward on the page: **Details and clear**, then keep or close the position |
 | `HALT: none of our orders are on the book (wrong trader id?)` | the book check found none of the grid's orders | compare the trader id with the snapshot and Phoenix's view. The orders are cancelled; clear the grid on the page |

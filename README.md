@@ -54,15 +54,24 @@ startup, and exits with the reason if one is missing. Add collateral with `delta
 ## Run
 
 ```
-npm start                      # http://127.0.0.1:<port> (config.json "port", default 8787)
+setsid nohup npm run supervise >> data/supervise.log 2>&1 < /dev/null &
+                               # http://127.0.0.1:<port> (config.json "port", default 8787)
                                # from your computer: ssh -L <port>:localhost:<port> <host>
 ```
+
+`npm run supervise` (`scripts/supervise.sh`) runs the bot (`node dist/main.js`, its output in
+`data/service.log`) and starts it again whenever it exits on its own, after 5 s and up to 60 s between tries; it
+stops when the bot was asked to stop (exit 0) or refused to start for a reason a restart cannot fix (exit 2: its
+configuration, the vault's access, another process on the vault). Stop it with
+`kill -TERM "$(cat data/supervise.pid)"`: it passes the signal to the bot and exits once the bot has.
+`npm start` runs the bot alone, with no restart.
 
 **One bot process per vault.** At startup the bot takes a lock on the vault in Postgres. A second process for
 the same vault exits (code 2) with `another perps-grid process is trading vault <vault>`. Nothing is sent to
 the chain while the lock is not held. If the bot loses its connection and with it the lock, it tries to take
-the lock back every 2 s for 30 s; if it cannot, it exits (code 1) and leaves its orders on the book. The next
-process to start picks every grid up.
+the lock back every 2 s for 30 s; if it cannot, it exits (code 1), saying so, and leaves its orders on the
+book; the supervisor starts it again and the new process picks every grid up. A database that cannot be
+reached at startup exits with code 3, and the supervisor keeps trying.
 
 Stopping the bot (Ctrl-C or SIGTERM) leaves every order on the book. While no bot runs, fills are not
 countered and stop prices are not watched. On the next start, each grid's first book check finds the fills it

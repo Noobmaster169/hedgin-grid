@@ -14,6 +14,7 @@ import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
 import { Alerts } from "./alerts.js";
 import type { UsageSink } from "./meter.js";
 import { AccountLocked, DatabaseUnreachable, openStore } from "./store/open.js";
+import { EXIT, exitCodeFor, lockLostLine } from "./exitCode.js";
 import type { Store } from "./store/store.js";
 import { WriteQueue } from "./store/writeQueue.js";
 import { LiveHub } from "./live.js";
@@ -58,9 +59,9 @@ async function main() {
   const opened = await openStore(config.databaseUrl, { vault, trader: trader.toBase58(), signer: ctx.signer.publicKey.toBase58() }, {
     log: (msg) => console.error(stamp(msg)),
     onLockGone: (e) => {
-      // its orders stay on the book: the next process to hold the lock picks the grid up
-      console.error(stamp(`lost the lock on vault ${vault}: exiting so two processes never trade it (${e.message})`));
-      process.exit(1);
+      // its orders stay on the book: the next process to hold the lock picks the grids up (the supervisor starts one)
+      console.error(stamp(lockLostLine(vault, e)));
+      process.exit(EXIT.lockLost);
     },
   });
   db = opened.store;
@@ -237,7 +238,7 @@ async function main() {
   // the last RPC usage and log lines, then the lock (the pool waits for its connection), then the pool.
   // Orders stay on the book. A second signal, or a database that does not answer, exits at once
   const shutdown = () => {
-    if (stopping) process.exit(0);
+    if (stopping) process.exit(EXIT.stopped);
     // nothing more is sent from here on: no timer, no stream, no send, before the lock is let go
     stopping = true;
     for (const t of timers) clearInterval(t);
@@ -248,14 +249,15 @@ async function main() {
     const done = writes.idle().then(() => opened.close());
     void Promise.race([done, new Promise((r) => setTimeout(r, SHUTDOWN_MS))])
       .catch((e) => console.error(stamp(`shutdown: ${e instanceof Error ? e.message : String(e)}`)))
-      .finally(() => process.exit(0));
+      .finally(() => process.exit(EXIT.stopped));
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
 }
 
+// 2: a restart cannot fix it (scripts/supervise.sh stops); 3: the database was unreachable (it tries again); 1: anything else
 main().catch((e) => {
-  const refused = e instanceof ConfigError || e instanceof AccountLocked || e instanceof DatabaseUnreachable;
-  console.error(refused ? e.message : e);
-  process.exit(refused ? 2 : 1);
+  const known = e instanceof ConfigError || e instanceof AccountLocked || e instanceof DatabaseUnreachable;
+  console.error(stamp(known ? e.message : String(e instanceof Error ? (e.stack ?? e.message) : e)));
+  process.exit(exitCodeFor(e));
 });
