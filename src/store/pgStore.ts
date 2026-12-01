@@ -300,7 +300,7 @@ export class PgStore implements Store {
 /** A grid row as its state, with its resting orders, applied seqs and fills as given. */
 function gridState(g: Record<string, any>, resting: Record<number, Resting>, appliedSeqs: string[], fills: FillRecord[]): GridState {
   return {
-    config: present({ symbol: g.symbol, lower: g.lower_usd, upper: g.upper_usd, levels: g.levels, usdPerOrder: g.usd_per_order, stopBelow: g.stop_below_usd, stopAbove: g.stop_above_usd, marginBudgetUsd: g.margin_budget_usd }),
+    config: present({ symbol: g.symbol, mode: g.mode, lower: g.lower_usd, upper: g.upper_usd, levels: g.levels, usdPerOrder: g.usd_per_order, stopBelow: g.stop_below_usd, stopAbove: g.stop_above_usd, marginBudgetUsd: g.margin_budget_usd }),
     market: frozenMarket(present({ tickSize: g.tick_size, baseLotsDecimals: g.base_lots_decimals, makerFee: g.maker_fee, takerFee: g.taker_fee, maxLeverage: g.max_leverage, maintenanceFraction: g.maintenance_fraction }) as MarketParams),
     levelTicks: g.level_ticks,
     sizeLots: g.size_lots,
@@ -334,6 +334,7 @@ function gridColumns(s: GridState, sync: SyncMarks): Column[] {
   const m = s.market;
   return [
     col("symbol", s.config.symbol),
+    col("mode", s.config.mode),
     col("status", s.status),
     col("lower_usd", s.config.lower),
     col("upper_usd", s.config.upper),

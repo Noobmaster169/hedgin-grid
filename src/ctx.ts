@@ -37,7 +37,7 @@ export interface Ctx {
 }
 
 /** Which grid a transaction is sent for, and what it is: `levels` are the grid levels a place carries ([] otherwise). */
-export interface TxTag { gridId: number; kind: "place" | "cancel" | "close"; levels: number[] }
+export interface TxTag { gridId: number; kind: "place" | "cancel" | "close" | "open"; levels: number[] }
 export type TxSettle = { status: "confirmed" | "failed" | "unknown"; slot?: number; error?: string; at: number };
 
 /** Where sent transactions are recorded (`txLogOf`: the store's `order_tx`). */

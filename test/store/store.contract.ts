@@ -65,6 +65,30 @@ export function storeContract(make: () => Promise<Store>): void {
     expect((await store.getGrid(other))!.state.haltPositionLots ?? null).toBeNull();
   });
 
+  it("keeps a grid's mode; a grid with none loads with none", async () => {
+    const id = await store.createGrid(account, { ...grid({ ...CFG, mode: "long" }), status: "running" as const, traderId: 7 }, SYNC);
+    expect((await store.getGrid(id))!.state.config.mode).toBe("long");
+    const other = await store.createGrid(account, { ...grid({ ...CFG, symbol: "BTC" }), status: "running" as const, traderId: 8 }, SYNC);
+    expect("mode" in (await store.getGrid(other))!.state.config).toBe(false);
+  });
+
+  it("keeps an opening fill (taker fee), an open transaction and an open-failed stop", async () => {
+    let s: GridState = { ...grid({ ...CFG, mode: "long" }), status: "starting" as const };
+    const id = await store.createGrid(account, s, SYNC);
+    await store.orderTxSent({ gridId: id, kind: "open", signature: "txOpen", levels: [], fast: false, computeUnits: null, microLamports: null, sentAt: T0 });
+    s = withFill(s, "buy", 10010, 500, { rate: MARKET.takerFee });
+    s = { ...s, status: "running", traderId: 7, fills: [{ t: T0 + 1, side: "buy", priceTicks: 10010, lots: 500, counter: null, via: "open", sig: "txOpen", seq: "open:txOpen" }] };
+    await store.saveGrid(id, s, SYNC);
+    const totals = await store.fillTotals(id);
+    expect(totals.quoteUsd).toBeCloseTo(s.cashUsd, 6);
+    expect(totals.feeUsd).toBeCloseTo(s.feesUsd, 6);
+    expect((await store.getGrid(id))!.state.fills.at(-1)!.via).toBe("open");
+    const other = await store.createGrid(account, { ...grid({ ...CFG, symbol: "BTC", mode: "short" }), status: "starting" as const }, SYNC);
+    await store.saveGrid(other, { ...grid({ ...CFG, symbol: "BTC", mode: "short" }), status: "stopped", stoppedBy: "open-failed", closed: true, haltReason: "did not fill" }, SYNC);
+    const st = (await store.getGrid(other))!.state;
+    expect([st.status, st.stoppedBy, st.closed]).toEqual(["stopped", "open-failed", true]);
+  });
+
   it("saveGrid stores a fill once however many times the state carrying it is saved", async () => {
     const id = await store.createGrid(account, grid(), SYNC);
     const s = fill(grid(), "sigA:0", "buy", 9900, 50, T0 + 1);

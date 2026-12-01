@@ -49,7 +49,7 @@ describe.skipIf(!URL)("Postgres store", () => {
     db.pool.query("insert into fill (grid_id, seq, side, price_ticks, lots, via, quote_usd, fee_usd, at) values ($1, $2, 'buy', 100.5, 3, 'stream', -3.015, 0.0003, now())", [gridId, seq]);
 
   it("migrate creates every table of the data model", async () => {
-    expect(firstRun).toEqual(["001_init.sql", "002_halt_position.sql"]);
+    expect(firstRun).toEqual(["001_init.sql", "002_halt_position.sql", "003_grid_mode.sql"]);
     const { rows } = await db.pool.query("select table_name from information_schema.tables where table_schema = current_schema() order by 1");
     expect(rows.map((r) => r.table_name)).toEqual(["account", "alert", "fill", "funding_payment", "grid", "grid_event", "grid_order", "market", "order_tx", "pnl_snapshot", "rpc_usage", "schema_migrations"]);
   });
@@ -61,7 +61,7 @@ describe.skipIf(!URL)("Postgres store", () => {
   it("migrate with a schema creates it and migrates inside it", async () => {
     const other = `${schema}_m`;
     try {
-      expect(await migrate(admin, other)).toEqual(["001_init.sql", "002_halt_position.sql"]);
+      expect(await migrate(admin, other)).toEqual(["001_init.sql", "002_halt_position.sql", "003_grid_mode.sql"]);
       expect(await migrate(admin, other)).toEqual([]);
       const { rows } = await admin.pool.query("select count(*) as n from information_schema.tables where table_schema = $1", [other]);
       expect(rows[0].n).toBe(12);

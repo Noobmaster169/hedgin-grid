@@ -14,7 +14,7 @@ export type GridSummaryState = Pick<GridState, (typeof SUMMARY_FIELDS)[number]>;
 export interface GridSummary { id: number; accountId: number; state: GridSummaryState; stoppedAt: number | null }
 export const summaryOf = (s: GridState): GridSummaryState => Object.fromEntries(SUMMARY_FIELDS.map((k) => [k, s[k]])) as GridSummaryState;
 export interface EventRow { id: number; gridId: number; kind: string; message: string; at: number }
-export interface OrderTxRow { id: number; gridId: number; kind: "place" | "cancel" | "close"; signature: string; status: "sent" | "confirmed" | "failed" | "unknown"; levels: number[]; fast: boolean; computeUnits: number | null; microLamports: number | null; slot: number | null; error: string | null; sentAt: number; settledAt: number | null }
+export interface OrderTxRow { id: number; gridId: number; kind: "place" | "cancel" | "close" | "open"; signature: string; status: "sent" | "confirmed" | "failed" | "unknown"; levels: number[]; fast: boolean; computeUnits: number | null; microLamports: number | null; slot: number | null; error: string | null; sentAt: number; settledAt: number | null }
 export interface AlertRow { id: number; accountId: number; gridId: number | null; kind: string; message: string; at: number }
 export interface UsageRow { minute: number; symbol: string; dimension: "kind" | "purpose"; key: string; calls: number; bytes: number; billableCalls: number }
 /** One funding payment of the account: `ratePct` and `positionSize` as Phoenix gives them (null when it doesn't). */
@@ -88,7 +88,7 @@ export const fillKey = (f: FillRecord, index: number): string => f.seq ?? `${f.v
 /** A fill's signed quote (+ sell, − buy) and its fee: the maker fee, the taker fee for a close. */
 export function fillAmounts(m: MarketParams, f: FillRecord): { quoteUsd: number; feeUsd: number } {
   const n = notionalUsd(m, f.priceTicks, f.lots);
-  return { quoteUsd: f.side === "sell" ? n : -n, feeUsd: n * ((f.via === "close" ? m.takerFee : m.makerFee) ?? 0) };
+  return { quoteUsd: f.side === "sell" ? n : -n, feeUsd: n * ((f.via === "close" || f.via === "open" ? m.takerFee : m.makerFee) ?? 0) };
 }
 
 /** The market fields a grid freezes at start, absent ones left out. */
