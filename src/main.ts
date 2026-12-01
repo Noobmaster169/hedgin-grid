@@ -214,7 +214,7 @@ async function main() {
     fetchMarks: () => fetchMarks(),
   });
   manager = grids;
-  const sources: ApiSources = { manager: grids, store: store(), accountId, account, hub, alerts, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, maxGrids: config.maxGrids };
+  const sources: ApiSources = { manager: grids, store: store(), accountId, account, hub, alerts, vault, trader: trader.toBase58(), bookCheckSeconds: config.bookCheckSeconds, maxGrids: config.maxGrids, openMaxTicks: config.openMaxTicks };
   api = sources;
   // the account is read whether or not a grid runs (the page's Collateral, Set aside, Free): once now, then every
   // book check interval, each good read pushed; a failed first read is logged and startup goes on

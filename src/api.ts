@@ -41,6 +41,8 @@ export interface BotState {
   live: LiveState;
   bookCheckSeconds: number;
   maxGrids: number;
+  /** A long or short grid's opening order fills at most this many ticks past the best price. */
+  openMaxTicks: number;
 }
 
 /** Everything the API reads and acts through: `main` and the dev server build it from the same parts. */
@@ -55,6 +57,8 @@ export interface ApiSources {
   trader: string;
   bookCheckSeconds: number;
   maxGrids: number;
+  /** config.json's openMaxTicks; default 3. */
+  openMaxTicks?: number;
   now?(): number;
 }
 
@@ -118,6 +122,7 @@ export function botState(src: ApiSources): BotState {
     live: src.hub.live(),
     bookCheckSeconds: src.bookCheckSeconds,
     maxGrids: src.maxGrids,
+    openMaxTicks: src.openMaxTicks ?? 3,
   };
 }
 

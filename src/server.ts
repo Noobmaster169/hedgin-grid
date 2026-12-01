@@ -65,6 +65,11 @@ export function parseGridConfig(raw: unknown): GridConfig | { error: string } {
   if (!num(b.investment)) return { error: "investment must be a number" };
   if (!((b.investment as number) > 0)) return { error: "investment must be positive" };
   const cfg: GridConfig = { symbol: b.symbol.toUpperCase(), lower: b.lower as number, upper: b.upper as number, levels: b.levels as number, usdPerOrder: b.usdPerOrder as number, marginBudgetUsd: b.investment as number };
+  // the mode is optional: absent = neutral (left out, as on every grid before modes)
+  if (b.mode !== undefined && b.mode !== null) {
+    if (b.mode !== "neutral" && b.mode !== "long" && b.mode !== "short") return { error: "mode must be neutral, long or short" };
+    cfg.mode = b.mode;
+  }
   // stop prices are optional: absent or null = none
   for (const k of ["stopBelow", "stopAbove"] as const) {
     if (b[k] === undefined || b[k] === null) continue;

@@ -177,6 +177,15 @@ describe("server", () => {
     expect(parseGridConfig({ ...base, stopAbove: "3" })).toEqual({ error: "stopAbove must be a number" });
   });
 
+  it("parseGridConfig takes a mode: absent stays absent, others are refused", () => {
+    const base = { symbol: "sol", lower: 1, upper: 2, levels: 2, usdPerOrder: 1, investment: 10 };
+    expect(parseGridConfig({ ...base, mode: "long" })).toMatchObject({ mode: "long" });
+    expect(parseGridConfig({ ...base, mode: "short" })).toMatchObject({ mode: "short" });
+    expect(parseGridConfig({ ...base, mode: "neutral" })).toMatchObject({ mode: "neutral" });
+    expect("mode" in (parseGridConfig(base) as object)).toBe(false);
+    expect(parseGridConfig({ ...base, mode: "up" })).toEqual({ error: "mode must be neutral, long or short" });
+  });
+
   it("parseGridConfig rejects non-numbers and odd symbols", () => {
     expect(parseGridConfig({ symbol: "S O L", lower: 1, upper: 2, levels: 2, usdPerOrder: 1 })).toHaveProperty("error");
     expect(parseGridConfig({ symbol: "SOL", lower: "1", upper: 2, levels: 2, usdPerOrder: 1, investment: 10 })).toHaveProperty("error");

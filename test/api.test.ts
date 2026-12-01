@@ -21,14 +21,14 @@ async function api() {
 describe("the API's sources", () => {
   it("the state push has exactly the account, the grids, the alerts, the live feed and two settings", async () => {
     const { src, mgr } = await api();
-    expect(Object.keys(botState(src)).sort()).toEqual(["account", "alerts", "bookCheckSeconds", "grids", "live", "maxGrids"]);
+    expect(Object.keys(botState(src)).sort()).toEqual(["account", "alerts", "bookCheckSeconds", "grids", "live", "maxGrids", "openMaxTicks"]);
     // before anything was read: no collateral, nothing allocated
     expect(botState(src).account).toEqual({ vault: "V", trader: "TR", collateralUsd: null, allocatedUsd: 0, freeUsd: null, initialMarginUsd: 0, equityUsd: null, cancelMarginUsd: 0, maintenanceMarginUsd: 0, outsideMarginUsd: 0, outside: [], at: null });
     await mgr.start(cfg("SOL"));
     const s = botState(src) as unknown as Record<string, unknown>;
     for (const old of ["grid", "pnl", "view", "fills", "vault", "trader", "sync", "markTicks", "id", "tradesSymbol"]) expect(s).not.toHaveProperty(old);
     expect(Object.keys(s.live as object).sort()).toEqual(["rpcProjected30dUsd", "stream", "streamSince", "trades"]);
-    expect(s).toMatchObject({ bookCheckSeconds: 300, maxGrids: 5 });
+    expect(s).toMatchObject({ bookCheckSeconds: 300, maxGrids: 5, openMaxTicks: 3 });
     mgr.close();
   });
 
