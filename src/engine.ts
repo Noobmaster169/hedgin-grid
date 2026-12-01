@@ -1,6 +1,6 @@
 import { NOT_EXPECTED, closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, gridPnl, haltedPosition, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
+import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, openingOrder, withOpening, gridPnl, haltedPosition, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
 import { CANCEL_FAILED_TAIL } from "./alerts.js";
 import { startCheck } from "./margin.js";
 import { type SyncMarks, fillKey } from "./store/store.js";
@@ -364,7 +364,9 @@ export class Engine {
       if (unpriced.length) {
         return { error: `cannot value your open ${unpriced.length > 1 ? `${unpriced.slice(0, -1).join(", ")} and ${unpriced.at(-1)} positions` : `${unpriced[0]} position`} right now (Phoenix's prices could not be read), so the bot cannot tell how much is free; try again in a moment` };
       }
-      const check = startCheck(built, Math.round(mark / usdPerTick(market)), { equityUsd: funds.equityUsd ?? collateralUsd, allocatedUsd: funds.allocatedUsd, outsideMarginUsd: funds.outsideMarginUsd });
+      const markTicks = Math.round(mark / usdPerTick(market));
+      // a long or short grid is checked with its opening booked at the mark, as it will hold it
+      const check = startCheck(withOpening(built, markTicks, market.takerFee), markTicks, { equityUsd: funds.equityUsd ?? collateralUsd, allocatedUsd: funds.allocatedUsd, outsideMarginUsd: funds.outsideMarginUsd });
       if ("error" in check) return check;
       // clear anything left on the market (an earlier grid whose cancel failed), then measure from today's position
       await this.cancelAll(cfg.symbol);
@@ -392,7 +394,12 @@ export class Engine {
         return { error: `could not save the grid: ${msg(e)}` };
       }
       if (base.positionLots !== 0) this.log("start", `existing position of ${this.lotsTextFor(market, base.positionLots)} is the grid's starting point`);
-      this.log("start", `start ${cfg.symbol} ${cfg.lower}–${cfg.upper}, ${cfg.levels} levels, ${this.lotsText(g.sizeLots)} per order, mark ${mark}`);
+      this.log("start", `start ${cfg.symbol} ${cfg.mode ?? "neutral"} ${cfg.lower}–${cfg.upper}, ${cfg.levels} levels, ${this.lotsText(g.sizeLots)} per order, mark ${mark}`);
+      const opening = openingOrder(g);
+      if (opening) {
+        const refused = await this.openPosition(g, opening, markTicks);
+        if (refused) return refused;
+      }
       const signature = await this.execute(initialActions(g));
       // a read that throws is the same as an id that can't be found: halt, never run without one
       const traderId = signature ? await this.deps.resolveTraderId(cfg.symbol, signature).catch((e) => (this.log("error", `could not read our trader id: ${msg(e)}`), null)) : null;
@@ -411,6 +418,55 @@ export class Engine {
     });
   }
 
+  /**
+   * A long or short grid's opening order, before any of its limit orders. Null when it filled (the fill is booked
+   * and the grid goes on to place its orders); otherwise what Start returns: a refused order bought nothing and
+   * the grid ends stopped (`open-failed`); an unconfirmed one halts the grid with no halt position, so its close
+   * finds the opening if it landed and nothing if it did not.
+   */
+  private async openPosition(g: GridState, o: { side: Side; lots: number }, markTicks: number): Promise<{ error: string } | null> {
+    const { symbol } = g.config;
+    const ticks = this.deps.openMaxTicks ?? 3;
+    const what = `the opening ${o.side} of ${this.lotsText(o.lots)}`;
+    const best = o.side === "buy" ? "best ask" : "best bid";
+    this.log("start", `opening: ${o.side} ${this.lotsText(o.lots)} at most ${ticks} ticks past the ${best}`);
+    const r = await this.deps.openMarket(symbol, o.side, o.lots).catch((e): { ok: false; error: string; mayLand?: boolean } => ({ ok: false, error: msg(e) }));
+    if (r.ok) {
+      this.txSlot = Math.max(this.txSlot, r.slot);
+      this.log("start", `opened: ${o.side} ${this.lotsText(o.lots)} → ${r.signature}`);
+      await this.recordOpen(symbol, r.signature, markTicks);
+      return null;
+    }
+    if (r.mayLand) {
+      const reason = `${what} was sent but not confirmed (${r.error}); it may still land`;
+      this.deps.alert?.("close-unconfirmed", `${symbol}: ${reason}. The grid halted before placing its orders: check the position, then Stop (with close) to close the opening if it landed.`);
+      return this.haltStart(g, reason, { noHaltPosition: true });
+    }
+    const reason = `${what} did not fill within ${ticks} ticks of the ${best} (${r.error}): nothing was bought. The book may be too thin there; try again or use a smaller size`;
+    this.grid = { ...this.grid!, status: "stopped", stoppedBy: "open-failed", closed: true, haltReason: reason };
+    this.log("start", `start refused: ${reason}`);
+    await this.save().catch((e) => this.log("error", `could not save the refused grid: ${msg(e)}`));
+    return { error: reason };
+  }
+
+  /** Books the opening order's fill on the grid (taker), or, when it can't be read, the opening at the mark. */
+  private async recordOpen(symbol: string, signature: string, markTicks: number) {
+    const g = this.grid!;
+    const f = await this.deps.takerFill(symbol, signature).catch((e) => (this.log("error", `could not read the opening's fill: ${msg(e)}`), null));
+    const o = openingOrder(g)!;
+    if (f && f.lots > 0) {
+      const avgTicks = f.quoteUsd / (f.lots / 10 ** g.market.baseLotsDecimals) / usdPerTick(g.market);
+      const fee = f.feeUsd !== undefined ? { usd: f.feeUsd } : { rate: g.market.takerFee };
+      this.grid = withFill(g, f.side, avgTicks, f.lots, fee);
+      this.addFills([{ t: this.deps.now(), side: f.side, priceTicks: Math.round(avgTicks * 1e6) / 1e6, lots: f.lots, counter: null, via: "open", sig: signature, seq: `open:${signature}` }]);
+    } else {
+      this.log("start", "the opening's fill could not be read: its entry price is estimated at the mark");
+      this.grid = withOpening(g, markTicks, g.market.takerFee);
+      this.addFills([{ t: this.deps.now(), side: o.side, priceTicks: markTicks, lots: o.lots, counter: null, via: "open", sig: signature, seq: `open:${signature}` }]);
+    }
+    await this.save().catch((e) => this.log("error", `could not save the opening's fill: ${msg(e)}`));
+  }
+
   /** The position read for a startup halt, after its cancel; null when it can't be read (its close then falls back). */
   private async haltPosition(symbol: string): Promise<number | null> {
     try {
@@ -422,9 +478,11 @@ export class Engine {
   }
 
   /** A Start that can't go on: its orders are cancelled and the grid halts with kind `startup`. */
-  private async haltStart(g: GridState, reason: string): Promise<{ error: string }> {
+  private async haltStart(g: GridState, reason: string, opts: { noHaltPosition?: boolean } = {}): Promise<{ error: string }> {
     const cancelled = await this.cancelForHalt(g.config.symbol);
-    this.grid = { ...this.grid!, status: "halted", haltKind: "startup", haltReason: reason, haltPositionLots: await this.haltPosition(g.config.symbol) };
+    // no halt position: an opening order that may land after any read is found by the expected position instead
+    const haltPositionLots = opts.noHaltPosition ? null : await this.haltPosition(g.config.symbol);
+    this.grid = { ...this.grid!, status: "halted", haltKind: "startup", haltReason: reason, haltPositionLots };
     if (!cancelled) this.grid = withCancelFailed(this.grid);
     this.log("halt", `HALT: ${this.grid.haltReason}`);
     await this.save().catch((e) => this.log("error", `could not save the halted grid: ${msg(e)}`));

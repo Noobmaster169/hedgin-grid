@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Engine } from "../src/engine.js";
-import { type GridState, type PlaceAction, buildGrid } from "../src/grid.js";
+import { type GridState, type PlaceAction, buildGrid, gridPnl, withOpening } from "../src/grid.js";
+import { smallestBudgetUsd } from "../src/margin.js";
 import { CFG, fakeExchange, MARKET, SIZE, T } from "./fakeExchange.js";
 
 const placesOf = (p: PlaceAction[]) => p.map((a) => `${a.side}@${a.level}`);
@@ -1536,5 +1537,146 @@ describe("Engine", () => {
     await e.check();
     expect(e.state().grid).toMatchObject({ status: "halted", haltKind: "book", haltReason: "a Stop cancelled this grid's orders but could not be saved (the database was unavailable); press Stop again" });
     expect(x.saved?.haltReason).toBe("a Stop cancelled this grid's orders but could not be saved (the database was unavailable); press Stop again");
+  });
+});
+
+describe("start in long or short mode", () => {
+  const LONG = { ...CFG, mode: "long" as const };
+  it("opens before any limit order", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    expect(await e.start(LONG)).toEqual({ ok: true });
+    expect(x.opens).toEqual([{ side: "buy", lots: 490 }]);
+    expect(x.order.indexOf("open")).toBeGreaterThan(x.order.indexOf("save"));
+    expect(x.order.indexOf("open")).toBeLessThan(x.order.indexOf("place"));
+    expect(x.saved?.status).toBe("running");
+    expect(x.position).toBe(490);
+    expect(gridPnl(e.state().grid!, null).positionLots).toBe(490);
+  });
+
+  it("a short grid sells its opening", async () => {
+    const { x, deps } = fakeExchange();
+    expect(await new Engine(deps).start({ ...CFG, mode: "short" })).toEqual({ ok: true });
+    expect(x.opens).toEqual([{ side: "sell", lots: 490 }]);
+    expect(x.position).toBe(-490);
+  });
+
+  it("records the opening fill", async () => {
+    const { x, deps } = fakeExchange();
+    deps.takerFill = async () => ({ side: "buy", lots: 490, quoteUsd: 491.6, feeUsd: 0.25 });
+    const e = new Engine(deps);
+    await e.start(LONG);
+    const g = e.state().grid!;
+    expect(g.cashUsd).toBeCloseTo(-491.6, 6);
+    expect(g.feesUsd).toBeCloseTo(0.25, 6);
+    expect(g.fills.at(-1)).toMatchObject({ side: "buy", lots: 490, via: "open", seq: "open:open-sig", sig: "open-sig" });
+    expect(x.saved?.fills.at(-1)?.via).toBe("open");
+  });
+
+  it("books the opening at the mark when its fill can't be read", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(LONG);
+    expect(e.state().grid!.cashUsd).toBeCloseTo(-4.9 * 100.3, 6);
+    expect(x.logs.some((l) => /estimated/.test(l))).toBe(true);
+  });
+
+  it("a refused open buys nothing and leaves Start free", async () => {
+    const { x, deps } = fakeExchange();
+    const open = deps.openMarket;
+    deps.openMarket = async () => ({ ok: false, error: "would not fill" });
+    const e = new Engine(deps);
+    const r = await e.start(LONG);
+    expect(r).toEqual({ error: expect.stringMatching(/3 ticks/) });
+    expect(x.placed).toHaveLength(0);
+    expect(x.position).toBe(0);
+    expect(x.saved).toMatchObject({ status: "stopped", stoppedBy: "open-failed", closed: true });
+    expect(x.saved?.haltReason).toMatch(/would not fill/);
+    deps.openMarket = open;
+    expect(await e.start(LONG)).toEqual({ ok: true });
+    expect(x.position).toBe(490);
+  });
+
+  it("an unconfirmed open that landed halts with no halt position; Stop closes the opening", async () => {
+    const { x, deps } = fakeExchange();
+    deps.openMarket = async (_s, _side, lots) => ((x.position += lots), { ok: false, error: "status unreadable", mayLand: true });
+    const e = new Engine(deps);
+    expect(await e.start(LONG)).toHaveProperty("error");
+    expect(x.placed).toHaveLength(0);
+    expect(x.saved).toMatchObject({ status: "halted", haltKind: "startup" });
+    expect(x.saved?.haltPositionLots ?? null).toBeNull();
+    expect(x.alerts.some((a) => a.startsWith("close-unconfirmed"))).toBe(true);
+    await e.stop({ close: true });
+    expect(x.closes).toEqual(["SOL sell 490"]);
+    expect(x.position).toBe(0);
+  });
+
+  it("an unconfirmed open that never landed: Stop closes nothing", async () => {
+    const { x, deps } = fakeExchange();
+    deps.openMarket = async () => ({ ok: false, error: "status unreadable", mayLand: true });
+    const e = new Engine(deps);
+    await e.start(LONG);
+    await e.stop({ close: true });
+    expect(x.closes).toEqual([]);
+  });
+
+  it("a startup halt after the open (trader id unknown): Stop closes the opening", async () => {
+    const { x, deps } = fakeExchange();
+    deps.resolveTraderId = async () => null;
+    const e = new Engine(deps);
+    expect(await e.start(LONG)).toHaveProperty("error");
+    expect(x.saved?.status).toBe("halted");
+    await e.stop({ close: true });
+    expect(x.closes).toEqual(["SOL sell 490"]);
+  });
+
+  it("leaves a position held before start out", async () => {
+    const { x, deps } = fakeExchange();
+    x.position = 300;
+    const e = new Engine(deps);
+    await e.start(LONG);
+    expect(x.position).toBe(790);
+    await e.stop({ close: true });
+    expect(x.closes).toEqual(["SOL sell 490"]);
+    expect(x.position).toBe(300);
+  });
+
+  it("a long grid at the top level sends no opening", async () => {
+    const { x, deps } = fakeExchange();
+    deps.mark = async () => 109.9;
+    expect(await new Engine(deps).start(LONG)).toEqual({ ok: true });
+    expect(x.opens).toEqual([]);
+  });
+
+  it("a book check after the open does not halt", async () => {
+    const { x, deps } = fakeExchange();
+    const e = new Engine(deps);
+    await e.start(LONG);
+    await e.check();
+    expect(e.state().grid).toMatchObject({ status: "running", e: 10 });
+    expect(x.bookMinSlots.at(-1)).toBeGreaterThanOrEqual(101);
+  });
+
+  it("the Start check counts the opening", async () => {
+    const m = { ...MARKET, tierMaxLots: undefined };
+    const at = (mode: "neutral" | "long") => {
+      const g = buildGrid({ ...CFG, mode }, m, 100.3, 0);
+      if ("error" in g) throw new Error(g.error);
+      return smallestBudgetUsd(withOpening(g, T(100.3), m.takerFee), T(100.3))!;
+    };
+    const budget = Math.round(((at("neutral") + at("long")) / 2) * 100) / 100;
+    expect(at("long")).toBeGreaterThan(at("neutral"));
+    const { x, deps } = fakeExchange();
+    expect(await new Engine(deps).start({ ...CFG, mode: "neutral", marginBudgetUsd: budget })).toEqual({ ok: true });
+    const b = fakeExchange();
+    expect(await new Engine(b.deps).start({ ...LONG, marginBudgetUsd: budget })).toHaveProperty("error");
+    expect(b.x.opens).toEqual([]);
+    expect(x.opens).toEqual([]);
+  });
+
+  it("a neutral grid sends no opening", async () => {
+    const { x, deps } = fakeExchange();
+    await new Engine(deps).start(CFG);
+    expect(x.opens).toEqual([]);
   });
 });
