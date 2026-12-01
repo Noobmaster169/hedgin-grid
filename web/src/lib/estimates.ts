@@ -1,7 +1,7 @@
 // Grid setup estimates, CEX-style: the user commits an investment (margin) at a leverage. Pure.
 // The grid, its order size and every margin and liquidation figure come from the bot's own buildGrid and
 // gridMargin (the numbers Start enforces); only the fee-per-trip figures are worked out here.
-import { buildGrid, notionalUsd, usdPerTick } from "../../../src/grid.js";
+import { type GridMode, buildGrid, notionalUsd, openingOrder, usdPerTick, withOpening } from "../../../src/grid.js";
 import { fitsFree, gridMargin, liqInsideRange } from "../../../src/margin.js";
 import { usd } from "./format.js";
 
@@ -35,6 +35,8 @@ export interface Estimate {
   maxShortUsd: number;
   /** Largest one-side notional ÷ investment. */
   leverageUsed: number;
+  /** A long or short grid's opening order at Start (its size in base units, its value at the mark); null for neutral. */
+  opening: { side: "buy" | "sell"; base: number; usd: number } | null;
 }
 export interface EstimateInput {
   lower: number;
@@ -49,6 +51,10 @@ export interface EstimateInput {
   maxLeverage: number;
   /** Maintenance margin as a fraction of notional. */
   maintenanceFraction: number;
+  /** Absent = neutral. */
+  mode?: GridMode;
+  /** The opening order's fee rate (taker); absent = 0. */
+  takerFee?: number;
 }
 
 const MAX_LEVELS = 60;
@@ -62,10 +68,13 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
   if (!(lev >= 1 && lev <= maxLeverage)) return { error: `Leverage must be from 1x to ${maxLeverage}x` };
   if (!(P >= L && P <= U)) return { error: `The price ${P} is outside the range ${L}–${U}` };
   const usdPerOrder = (C * lev) / N;
-  const market = { tickSize, baseLotsDecimals: d, makerFee: f, maxLeverage, maintenanceFraction };
-  const g = buildGrid({ symbol: "", lower: L, upper: U, levels: N, usdPerOrder, marginBudgetUsd: C }, market, P, 0);
-  if ("error" in g) return { error: /below one base lot/.test(g.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : g.error };
+  const market = { tickSize, baseLotsDecimals: d, makerFee: f, takerFee: i.takerFee, maxLeverage, maintenanceFraction };
+  const built = buildGrid({ symbol: "", ...(i.mode ? { mode: i.mode } : {}), lower: L, upper: U, levels: N, usdPerOrder, marginBudgetUsd: C }, market, P, 0);
+  if ("error" in built) return { error: /below one base lot/.test(built.error) ? "Each order would be below the smallest order size: raise the investment or leverage, or use fewer grids" : built.error };
   const markTicks = Math.round(P / usdPerTick(market));
+  // as Start checks it: a long or short grid with its opening booked at the mark
+  const g = withOpening(built, markTicks, i.takerFee);
+  const open = openingOrder(g);
   const m = gridMargin(g, markTicks, C);
   // the bot refuses these at Start (its budget check): refuse them here too, with the same number
   if (C < m.requiredMarginUsd) return { error: `Investment is below the margin this grid needs: $${m.requiredMarginUsd.toFixed(2)} at ${lev}x leverage on a ${maxLeverage}x market. Lower the leverage.` };
@@ -94,6 +103,7 @@ export function estimate(i: EstimateInput): Estimate | { error: string } {
     maxLongUsd: notionalUsd(market, markTicks, m.longLots),
     maxShortUsd: notionalUsd(market, markTicks, m.shortLots),
     leverageUsed: m.leverage,
+    opening: open ? { side: open.side, base: base(open.lots), usd: notionalUsd(market, markTicks, open.lots) } : null,
   };
 }
 

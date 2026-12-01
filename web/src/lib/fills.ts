@@ -13,6 +13,7 @@ const SLACK_MS = 5_000;
 /** What the row says after its price: the counter order the grid placed, a close, or a partial fill (pure). */
 function botNote(r: FillRecord, usd: (v: number) => string, ticksToUsd: (t: number) => number): string {
   if (r.via === "close") return "position close (market)";
+  if (r.via === "open") return "grid opening (market)";
   if (!r.counter) return "partial fill";
   return `${r.counter.side} @ ${usd(ticksToUsd(r.counter.priceTicks))} placed${r.via === "book" ? " · the stream missed it" : ""}`;
 }

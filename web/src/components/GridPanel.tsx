@@ -1,5 +1,5 @@
 import { type ReactNode, useState } from "react";
-import { type BotState, type CloseResult, type LiveGrid, type Market, api, lotsToBase, priceDecimals } from "../lib/api.js";
+import { type BotState, type CloseResult, type GridMode, type LiveGrid, type Market, api, lotsToBase, priceDecimals } from "../lib/api.js";
 import type { Estimate } from "../lib/estimates.js";
 import { amount, pct, price, short, usd } from "../lib/format.js";
 import { type GridPhase, available as availableNow } from "../lib/gridsView.js";
@@ -8,8 +8,16 @@ import { Dialog } from "./Dialog.js";
 import { closeOutcome } from "./modals/CloseChoice.js";
 
 /** What the user sets up, CEX-style; the bot is sent investment × leverage ÷ grids as its $ per order. */
-/** `stopBelow` / `stopAbove` are optional: NaN (an empty box) = no stop on that side. */
-export interface GridForm { lower: number; upper: number; levels: number; investment: number; leverage: number; stopBelow: number; stopAbove: number }
+/** `stopBelow` / `stopAbove` are optional: NaN (an empty box) = no stop on that side. `mode`: absent = neutral. */
+export interface GridForm { lower: number; upper: number; levels: number; investment: number; leverage: number; stopBelow: number; stopAbove: number; mode?: GridMode }
+
+const MODE_NAME: Record<GridMode, string> = { neutral: "Neutral", long: "Long", short: "Short" };
+/** What each mode does, for its badge and the setup switch. */
+const MODE_HINT: Record<GridMode, string> = {
+  neutral: "Buys below the price, sells above it. Starts flat: long as the price falls, short as it rises.",
+  long: "Buys at the current price when it starts, one order for every sell above. The sells close that long as the price rises; flat at the top of the range, never short. Buys below add to it as the price falls.",
+  short: "Sells at the current price when it starts, one order for every buy below. The buys close that short as the price falls; flat at the bottom of the range, never long. Sells above add to it as the price rises.",
+};
 export type ModalName = "setup" | "stop" | "halt" | "levels" | "fills" | "position" | "rpc" | "history" | "account";
 
 /**
@@ -33,8 +41,8 @@ export function GridPanel({ state, g, phase, symbol, market, mark, form, setForm
     <div className="flex h-full flex-col">
       <div className="flex items-center justify-between border-b border-border px-4 py-3">
         <h2 className="text-[16px] font-semibold">Futures Grid</h2>
-        <span className="rounded bg-secondary px-2 py-0.5 text-[12px] text-foreground" title="Buys below the price, sells above it">
-          Neutral
+        <span className="rounded bg-secondary px-2 py-0.5 text-[12px] text-foreground" title={MODE_HINT[(g ? g.grid.config.mode : form.mode) ?? "neutral"]}>
+          {MODE_NAME[(g ? g.grid.config.mode : form.mode) ?? "neutral"]}
         </span>
       </div>
       {g && state && phase && phase !== "halted" && phase !== "failed" && phase !== "stopped" ? (
@@ -51,14 +59,14 @@ export function GridPanel({ state, g, phase, symbol, market, mark, form, setForm
             </div>
           )}
           {g && state && phase === "failed" && <Failed g={g} message={state.alerts.find((a) => a.kind === "resume-failed" && a.gridId === g.id)?.message ?? null} open={open} refresh={refresh} />}
-          {!g && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} account={state?.account ?? null} bookCheckSeconds={state?.bookCheckSeconds ?? 0} simulated={!!state?.simulated} />}
+          {!g && <Setup symbol={symbol} market={market} mark={mark} form={form} setForm={setForm} est={est} open={open} refresh={refresh} account={state?.account ?? null} bookCheckSeconds={state?.bookCheckSeconds ?? 0} openMaxTicks={state?.openMaxTicks ?? 3} simulated={!!state?.simulated} />}
         </div>
       )}
     </div>
   );
 }
 
-function Setup({ symbol, market, mark, form, setForm, est, open, refresh, account, bookCheckSeconds, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; /** The bot's account totals (null before the first state). */ account: BotState["account"] | null; /** How often the bot reads the vault: a figure older than two of these is not trusted to block Create. */ bookCheckSeconds: number; simulated: boolean }) {
+function Setup({ symbol, market, mark, form, setForm, est, open, refresh, account, bookCheckSeconds, openMaxTicks, simulated }: { symbol: string; market: Market | undefined; mark: number | undefined; form: GridForm; setForm(f: GridForm): void; est: Estimate | { error: string } | null; open(m: ModalName): void; refresh(): void; /** The bot's account totals (null before the first state). */ account: BotState["account"] | null; /** How often the bot reads the vault: a figure older than two of these is not trusted to block Create. */ bookCheckSeconds: number; /** The opening order's tick allowance (config.json's openMaxTicks). */ openMaxTicks: number; simulated: boolean }) {
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -92,7 +100,7 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
     setBusy(true);
     setErr(null);
     try {
-      await api.start({ symbol, lower: form.lower, upper: form.upper, levels: form.levels, usdPerOrder: e.usdPerOrder, investment: form.investment, stopBelow, stopAbove });
+      await api.start({ symbol, lower: form.lower, upper: form.upper, levels: form.levels, usdPerOrder: e.usdPerOrder, investment: form.investment, stopBelow, stopAbove, ...(form.mode && form.mode !== "neutral" ? { mode: form.mode } : {}) });
       setConfirming(false);
       refresh();
     } catch (x) {
@@ -105,8 +113,29 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
   const maxPos = e ? `${amount(e.maxLongBase, mark)} / ${amount(e.maxShortBase, mark)} ${symbol}` : "--";
   const maxPosUsd = e ? `≈ ${usd(e.maxLongUsd)} / ${usd(e.maxShortUsd)}` : undefined;
   const profit = e ? `${pct(e.pctPerTripMin, { signed: false })} – ${pct(e.pctPerTripMax, { signed: false })}` : "--";
+  const mode = form.mode ?? "neutral";
+  const opening = e?.opening
+    ? `${e.opening.side === "buy" ? "Buy" : "Sell"} ${amount(e.opening.base, mark)} ${symbol} now at ≤ best ${e.opening.side === "buy" ? "ask +" : "bid −"} ${openMaxTicks} tick${openMaxTicks === 1 ? "" : "s"} (≈ ${usd(e.opening.usd)})`
+    : "None";
   return (
     <>
+      <section>
+        <Label hint={`Neutral: ${MODE_HINT.neutral} Long: ${MODE_HINT.long} Short: ${MODE_HINT.short}`}>Mode</Label>
+        <div className="grid grid-cols-3 gap-1 rounded border border-border p-0.5" role="group" aria-label="Mode">
+          {(["neutral", "long", "short"] as const).map((m) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={mode === m}
+              title={MODE_HINT[m]}
+              onClick={() => setForm({ ...form, mode: m })}
+              className={`rounded py-1.5 text-[13px] font-medium ${mode === m ? (m === "long" ? "bg-up text-white" : m === "short" ? "bg-danger text-white" : "bg-secondary text-foreground") : "text-muted hover:text-foreground"}`}
+            >
+              {MODE_NAME[m]}
+            </button>
+          ))}
+        </div>
+      </section>
       <section>
         <Label hint="The grid trades only inside this range: buys below the current price, sells above it. Drag the two lines on the chart, or type the prices.">Price Range</Label>
         <div className="flex items-center gap-2">
@@ -201,12 +230,13 @@ function Setup({ symbol, market, mark, form, setForm, est, open, refresh, accoun
         <Dialog open={confirming} onClose={() => !busy && setConfirming(false)} title="Confirm grid">
           {simulated && <p className="mb-3 rounded border border-warning/40 bg-warning/10 p-2.5 text-[12px] text-warning">Simulation: this dev server fakes the exchange. Nothing is sent to Phoenix.</p>}
           <dl className="flex flex-col">
-            <Row label="Market" value={`${symbol}-PERP · Neutral`} />
+            <Row label="Market" value={`${symbol}-PERP · ${MODE_NAME[mode]}`} />
             <Row label="Price Range" value={`${price(form.lower, d)} – ${price(form.upper, d)}`} />
             <Row label="Number of Grids" value={`${form.levels} (Arithmetic, ${price(e.spacing, d)} apart)`} />
             <Row label="Investment" value={`${usd(form.investment)} at ${form.leverage}x`} />
             <Row label="Qty/Order" value={`${amount(e.sizeBase, mark)} ${symbol} (≈ ${usd(e.usdPerOrder)})`} />
-            <Row label="Orders placed now" value={`${e.buyOrders} buys + ${e.sellOrders} sells, post-only`} />
+            <Row label="Opening order" value={opening} />
+            <Row label="Orders placed now" value={`${e.buyOrders} buys + ${e.sellOrders} sells, post-only${e.opening ? ", after the opening order fills" : ""}`} />
             <Row label="Profit/grid" value={profit} tone="text-up" />
             <Row label={NEEDED_LABEL} value={usd(e.requiredMarginUsd)} />
             <Row label={RESERVED_LABEL} value={usd(e.initialMarginUsd)} />

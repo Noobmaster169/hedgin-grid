@@ -3,10 +3,13 @@ export type Side = "buy" | "sell";
 export type Range = "1h" | "24h" | "7d" | "30d";
 /** `stopBelow` / `stopAbove`: a trade at or beyond one stops the grid and closes its position. */
 /** `investment`: the grid's margin budget (USD), sent on Start; the bot keeps it as `marginBudgetUsd`. */
-export interface GridConfig { symbol: string; lower: number; upper: number; levels: number; usdPerOrder: number; investment?: number; marginBudgetUsd?: number; stopBelow?: number; stopAbove?: number }
+/** Where a grid is flat: neutral at the price it started at, long at the top of its range, short at the bottom. */
+export type GridMode = "neutral" | "long" | "short";
+/** `mode`: absent = neutral. */
+export interface GridConfig { symbol: string; mode?: GridMode; lower: number; upper: number; levels: number; usdPerOrder: number; investment?: number; marginBudgetUsd?: number; stopBelow?: number; stopAbove?: number }
 export interface Resting { side: Side; priceTicks: number; remainingLots: number; counter: boolean }
-/** `via`: absent = the fill stream; "book" = found by a book check; "close" = our market close (average price). */
-export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close"; sig?: string; since?: number }
+/** `via`: absent = the fill stream; "book" = found by a book check; "close" = our market close (average price); "open" = a long or short grid's opening order. */
+export interface FillRecord { t: number; side: Side; priceTicks: number; lots: number; counter: { side: Side; priceTicks: number } | null; via?: "book" | "close" | "open"; sig?: string; since?: number }
 export interface GridStateJson {
   config: GridConfig;
   market: { tickSize: number; baseLotsDecimals: number };
@@ -28,7 +31,7 @@ export interface GridStateJson {
   basePositionLots: number;
   fills: FillRecord[];
   /** Why a stopped grid stopped. Absent from bots older than stop prices. */
-  stoppedBy?: "user" | "stop-below" | "stop-above" | null;
+  stoppedBy?: "user" | "stop-below" | "stop-above" | "open-failed" | null;
 }
 /** The grid's P&L: `total = matched − fees + funding + floating`. */
 export interface GridPnl { matchedUsd: number; feesUsd: number; fundingUsd: number; floatingUsd: number; totalUsd: number; positionLots: number }
@@ -70,6 +73,8 @@ export interface BotState {
   live: LiveState;
   bookCheckSeconds: number;
   maxGrids: number;
+  /** A long or short grid's opening order fills at most this many ticks past the best price (absent from older bots: 3). */
+  openMaxTicks?: number;
   /** Set only by scripts/dev-server.ts: a fake exchange, nothing reaches Phoenix. */
   simulated?: boolean;
 }

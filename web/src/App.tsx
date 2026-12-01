@@ -97,6 +97,8 @@ export default function App() {
             baseLotsDecimals: market.baseLotsDecimals,
             maxLeverage: market.maxLeverage,
             maintenanceFraction: market.maintenanceFraction,
+            mode: form.mode,
+            takerFee: market.takerFee,
           })
         : null,
     [form, market, mark],

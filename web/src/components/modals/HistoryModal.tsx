@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
-import { type GridRow, api } from "../../lib/api";
-import { int, usd, when } from "../../lib/format";
-import { Dialog } from "../Dialog";
+import { type GridRow, api } from "../../lib/api.js";
+import { int, usd, when } from "../../lib/format.js";
+import { Dialog } from "../Dialog.js";
 
 /** How a stopped grid ended: who or what stopped it. */
-function howStopped(g: GridRow["grid"]): string {
+export function howStopped(g: GridRow["grid"]): string {
+  // a long or short grid whose opening order did not fill: it never traded (its reason says why)
+  if (g.stoppedBy === "open-failed") return "Opening order did not fill";
   if (g.haltReason) return `Halted: ${g.haltReason.split(/[.;(]/)[0]!.trim()}`;
   if (g.stoppedBy === "user") return "You";
   if (g.stoppedBy === "stop-below") return "Stop price (below)";

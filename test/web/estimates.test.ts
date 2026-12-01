@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import { buildGrid, usdPerTick } from "../../src/grid.js";
+import { buildGrid, usdPerTick, withOpening } from "../../src/grid.js";
 import { gridMargin, startCheck } from "../../src/margin.js";
-import { estimate, fundsProblem } from "../../web/src/lib/estimates.js";
+import { type EstimateInput, estimate, fundsProblem } from "../../web/src/lib/estimates.js";
 
 // 69–72, 12 grids ($0.25 apart), $100 at 5x on SOL at 70.65; maker 1 bp, maintenance 2 %
 const IN = { lower: 69, upper: 72, levels: 12, investment: 100, leverage: 5, mark: 70.65, makerFee: 0.0001, tickSize: 100, baseLotsDecimals: 2, maxLeverage: 25, maintenanceFraction: 0.02 };
-const ok = (i = IN) => {
+const ok = (i: EstimateInput = IN) => {
   const e = estimate(i);
   if ("error" in e) throw new Error(e.error);
   return e;
@@ -128,5 +128,35 @@ describe("estimate (investment × leverage, as on a CEX)", () => {
     expect(fundsProblem(572.12, exact)).toBeNull();
     expect(fundsProblem(exact.freeUsd, exact)).toBeNull();
     expect(fundsProblem(572.14, exact)).toBe("Investment is more than the $572.12 that is free. $436.00 of the account's $1,008.12 equity is set aside for your grids.");
+  });
+});
+
+describe("estimate of a long or short grid", () => {
+  const LONG = { ...IN, mode: "long" as const, takerFee: 0.0005 };
+  it("a long grid opens one order per sell above the price, bought at the mark", () => {
+    const e = ok(LONG);
+    expect(e.opening).toEqual({ side: "buy", base: expect.closeTo(5 * 0.58, 9), usd: expect.closeTo(5 * 0.58 * 70.65, 6) });
+    expect(e.maxLongBase).toBeCloseTo(12 * 0.58, 9);
+    expect(e.maxShortBase).toBe(0);
+    expect(e.requiredMarginUsd).toBeGreaterThan(ok().requiredMarginUsd);
+  });
+  it("a short grid sells one order per buy below the price", () => {
+    const e = ok({ ...LONG, mode: "short" });
+    expect(e.opening).toEqual({ side: "sell", base: expect.closeTo(7 * 0.58, 9), usd: expect.closeTo(7 * 0.58 * 70.65, 6) });
+    expect(e.maxLongBase).toBe(0);
+  });
+  it("a neutral grid, or one with no mode, opens nothing", () => {
+    expect(ok().opening).toBeNull();
+    expect(ok({ ...IN, mode: "neutral" as const }).opening).toBeNull();
+  });
+  it("the margin is Start's: the grid with its opening booked at the mark", () => {
+    const market = { tickSize: 100, baseLotsDecimals: 2, makerFee: 0.0001, takerFee: 0.0005, maxLeverage: 25, maintenanceFraction: 0.02 };
+    const g = buildGrid({ symbol: "", mode: "long", lower: 69, upper: 72, levels: 12, usdPerOrder: (100 * 5) / 12, marginBudgetUsd: 100 }, market, 70.65, 0);
+    if ("error" in g) throw new Error(g.error);
+    const ticks = Math.round(70.65 / usdPerTick(market));
+    const m = gridMargin(withOpening(g, ticks, 0.0005), ticks, 100);
+    const e = ok(LONG);
+    expect(e.liqDown).toBeCloseTo(m.liqDown!, 9);
+    expect(e.requiredMarginUsd).toBeCloseTo(m.requiredMarginUsd, 9);
   });
 });

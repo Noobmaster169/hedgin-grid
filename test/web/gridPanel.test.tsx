@@ -59,3 +59,53 @@ describe("GridPanel: Stop is there for every running grid", () => {
     await failed.done();
   });
 });
+
+describe("GridPanel: modes", () => {
+  const EST = { usdPerOrder: 50, spacing: 0.3, sizeBase: 0.71, buyOrders: 6, sellOrders: 4, profitPerTrip: 0.1, pctPerTripMin: 0.003, pctPerTripMax: 0.004, liqDown: 40, liqUp: null, liqInsideRange: false, initialMarginUsd: 5, requiredMarginUsd: 6, maxLongBase: 7.1, maxShortBase: 0, maxLongUsd: 497, maxShortUsd: 0, leverageUsed: 5, opening: { side: "buy" as const, base: 2.84, usd: 198.8 } };
+  const MKT = { symbol: "SOL", tickSize: 100, baseLotsDecimals: 2, makerFee: 0.0001, takerFee: 0.0005, maxLeverage: 25, maintenanceFraction: 0.02 };
+  async function setup(mode: "neutral" | "long" | "short" | undefined, est: typeof EST | (Omit<typeof EST, "opening"> & { opening: null })) {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const forms: unknown[] = [];
+    const form = { lower: 69, upper: 72, levels: 10, investment: 100, leverage: 5, stopBelow: Number.NaN, stopAbove: Number.NaN, ...(mode ? { mode } : {}) };
+    const st = { ...state(grid("running")), grids: [], openMaxTicks: 3 } as BotState;
+    await act(async () => root.render(<GridPanel state={st} g={null} phase={null} symbol="SOL" market={MKT} mark={70} form={form} setForm={(f) => void forms.push(f)} est={est} open={() => {}} refresh={() => {}} />));
+    const button = (t: string) => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t)!;
+    return { host, forms, button, done: async () => act(async () => root.unmount()) };
+  }
+
+  it("the setup form has a Neutral · Long · Short switch, Neutral by default", async () => {
+    const v = await setup(undefined, { ...EST, opening: null });
+    for (const t of ["Neutral", "Long", "Short"]) expect(v.button(t)).toBeTruthy();
+    expect(v.button("Neutral").getAttribute("aria-pressed")).toBe("true");
+    await act(async () => v.button("Long").click());
+    expect(v.forms.at(-1)).toMatchObject({ mode: "long" });
+    await v.done();
+  });
+
+  it("the confirm dialog shows the opening order of a long grid, and None for a neutral one", async () => {
+    const v = await setup("long", EST);
+    await act(async () => v.button("Create").click());
+    expect(document.body.textContent).toContain("Opening order");
+    expect(document.body.textContent).toContain("Buy 2.84 SOL now at ≤ best ask + 3 ticks (≈ $198.80)");
+    expect(document.body.textContent).toContain("SOL-PERP · Long");
+    await v.done();
+    document.body.innerHTML = "";
+    const n = await setup("neutral", { ...EST, opening: null });
+    await act(async () => n.button("Create").click());
+    expect(document.body.textContent).toMatch(/Opening order\s*None/);
+    await n.done();
+    document.body.innerHTML = "";
+  });
+
+  it("a running grid's badge shows its mode; a grid with none is Neutral", async () => {
+    const long = await render(grid("running", { grid: { ...grid("running").grid, config: { ...grid("running").grid.config, mode: "long" } } }));
+    expect(long.text).toContain("Long");
+    expect(long.text).not.toContain("Neutral");
+    await long.done();
+    const plain = await render(grid("running"));
+    expect(plain.text).toContain("Neutral");
+    await plain.done();
+  });
+});

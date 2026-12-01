@@ -59,4 +59,9 @@ describe("mergeFills", () => {
     );
     expect(rows.map((r) => r.note)).toEqual(["position close (market)", "partial fill"]);
   });
+
+  it("mergeFills names a long or short grid's opening order", () => {
+    const rows = mergeFills([], [{ t: T("17:52:51"), side: "buy", priceTicks: 7017, lots: 94, counter: null, via: "open", sig: "O" }], M, usd);
+    expect(rows.map((r) => r.note)).toEqual(["grid opening (market)"]);
+  });
 });
