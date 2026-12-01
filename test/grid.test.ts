@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { type Action, type GridState, type OurOrder, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, reconcile, stopTrigger, withFill, withPnlFields } from "../src/grid.js";
+import { type Action, type GridState, type OurOrder, applyFill, buildGrid, expectedPosition, gridPnl, initialActions, missedFills, openingOrder, reconcile, stopTrigger, withFill, withOpening, withPnlFields } from "../src/grid.js";
 
 // 1 tick = $0.01 (tickSize 100, 2 base-lot decimals); 1 base = 100 lots
 const M = { tickSize: 100, baseLotsDecimals: 2 };
@@ -394,5 +394,65 @@ describe("stop prices", () => {
     expect(stopTrigger(cfg, 112)).toBe("stop-above");
     expect(stopTrigger(CFG, 1)).toBeNull();
     expect(stopTrigger(cfg, 0)).toBeNull();
+  });
+});
+
+describe("modes", () => {
+  const build = (mode: "long" | "short" | "neutral", mark = 100.3) => {
+    const g = buildGrid({ ...CFG, mode }, M, mark, NOW);
+    if ("error" in g) throw new Error(g.error);
+    return g;
+  };
+  const sides = (s: GridState) => initialActions(s).map((a) => (a.kind === "place" ? `${a.side}@${a.level}` : ""));
+  it("long: flat at the top, resting around the mark", () => {
+    const g = build("long");
+    expect([g.e, g.e0]).toEqual([10, 20]);
+    expect(sides(g)).toEqual(sides(build("neutral")));
+    expect(openingOrder(g)).toEqual({ side: "buy", lots: 490 });
+    expect(expectedPosition(g)).toBe(490);
+  });
+  it("short: flat at the bottom", () => {
+    const g = build("short");
+    expect([g.e, g.e0]).toEqual([10, 0]);
+    expect(openingOrder(g)).toEqual({ side: "sell", lots: 490 });
+    expect(expectedPosition(g)).toBe(-490);
+  });
+  it("neutral and absent mode: no opening", () => {
+    expect(openingOrder(build("neutral"))).toBeNull();
+    expect(openingOrder(grid())).toBeNull();
+  });
+  it("long at the top level opens nothing", () => expect(openingOrder(build("long", 109.9))).toBeNull());
+  it("short at the bottom level opens nothing", () => expect(openingOrder(build("short", 90.1))).toBeNull());
+  it("long walk up: every sell closes a trip, flat at the top, never short", () => {
+    let s = build("long");
+    for (let k = 11; k <= 20; k++) s = applyFill(s, fill("sell", T(90 + k))).state;
+    expect(s.roundTrips).toBe(10);
+    expect(expectedPosition(s)).toBe(0);
+    expect(s.e).toBe(20);
+    expect(Object.values(s.resting).every((r) => r.side === "buy")).toBe(true);
+  });
+  it("long walk down adds one order per level", () => {
+    let s = build("long");
+    for (let k = 9; k >= 5; k--) s = applyFill(s, fill("buy", T(90 + k))).state;
+    expect(expectedPosition(s)).toBe(490 + 5 * 49);
+    expect(s.roundTrips).toBe(0);
+  });
+  it("short walk down: every buy closes a trip, flat at the bottom", () => {
+    let s = build("short");
+    for (let k = 9; k >= 0; k--) s = applyFill(s, fill("buy", T(90 + k))).state;
+    expect(s.roundTrips).toBe(10);
+    expect(expectedPosition(s)).toBe(0);
+  });
+  it("reconcile with the opening position does not halt", () => {
+    const s = build("long");
+    const r = reconcile(s, bookOf(s), 490);
+    expect(r.state.status).toBe("running");
+    expect(r.state.e).toBe(10);
+  });
+  it("withOpening books the opening at the price and fee", () => {
+    const g = withOpening(build("long"), T(100.3), 0.0005);
+    expect(g.cashUsd).toBeCloseTo(-4.9 * 100.3, 6);
+    expect(g.feesUsd).toBeCloseTo(4.9 * 100.3 * 0.0005, 6);
+    expect(withOpening(build("neutral"), T(100.3), 0.0005)).toEqual(build("neutral"));
   });
 });

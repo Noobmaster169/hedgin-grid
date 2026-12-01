@@ -1,12 +1,17 @@
 /**
- * The neutral futures grid, pure. The whole grid state is `e`, the empty level: buys rest at every level
- * below it and sells at every level above it. With `e0` the empty level at start, a pure grid always
- * satisfies position = sizeLots × (e0 − e) + partial fills on resting orders. Every function returns a
+ * The futures grid, pure. The whole grid state is `e`, the empty level: buys rest at every level below it
+ * and sells at every level above it. `e0` is the level the grid is flat at: the mark's level for a neutral
+ * grid, the top for a long one, the bottom for a short one (which open the gap at Start, `openingOrder`). A
+ * pure grid always satisfies position = base + sizeLots × (e0 − e) + partial fills on resting orders. Every function returns a
  * new state and never mutates its input.
  */
 
+/** Where the grid is flat: neutral at the mark, long at the top of the range, short at the bottom. */
+export type GridMode = "neutral" | "long" | "short";
 export interface GridConfig {
   symbol: string;
+  /** Absent = neutral (every grid saved before modes). */
+  mode?: GridMode;
   lower: number;
   upper: number;
   levels: number;
@@ -34,7 +39,7 @@ export interface FillRecord {
   priceTicks: number;
   lots: number;
   counter: { side: Side; priceTicks: number } | null;
-  via?: "book" | "close";
+  via?: "book" | "close" | "open";
   /** The fill's transaction (stream and close fills), to match Phoenix's indexed record of it. */
   sig?: string;
   /** Book-check fills: it happened between `since` and `t` (the last look and the check that found it). */
@@ -83,7 +88,7 @@ export interface GridState {
   /** Funding paid (−) or received (+) on this market since the grid started, from Phoenix's funding history. */
   fundingUsd: number;
   /** Why a stopped grid stopped: the operator, or one of its stop prices. Null while it runs. */
-  stoppedBy: "user" | "stop-below" | "stop-above" | null;
+  stoppedBy: "user" | "stop-below" | "stop-above" | "open-failed" | null;
   /** The grid's inventory was closed at market when it stopped: it holds nothing any more. */
   closed: boolean;
 }
@@ -126,15 +131,31 @@ export function buildGrid(cfg: GridConfig, m: MarketParams, mark: number, now: n
   const sizeLots = Math.floor((usdPerOrder / mark) * lotsPerBase(m));
   if (sizeLots < 1) return { error: "usdPerOrder is below one base lot" };
   const markTicks = mark / tick;
-  let e0 = 0;
-  for (let k = 1; k <= n; k++) if (Math.abs(levelTicks[k]! - markTicks) < Math.abs(levelTicks[e0]! - markTicks)) e0 = k;
+  let e = 0;
+  for (let k = 1; k <= n; k++) if (Math.abs(levelTicks[k]! - markTicks) < Math.abs(levelTicks[e]! - markTicks)) e = k;
+  const e0 = cfg.mode === "long" ? n : cfg.mode === "short" ? 0 : e;
   const resting: Record<number, Resting> = {};
-  for (let k = 0; k <= n; k++) if (k !== e0) resting[k] = { side: k < e0 ? "buy" : "sell", priceTicks: levelTicks[k]!, remainingLots: sizeLots, counter: false };
+  for (let k = 0; k <= n; k++) if (k !== e) resting[k] = { side: k < e ? "buy" : "sell", priceTicks: levelTicks[k]!, remainingLots: sizeLots, counter: false };
   return {
-    config: cfg, market: m, levelTicks, sizeLots, e0, e: e0, resting,
+    config: cfg, market: m, levelTicks, sizeLots, e0, e, resting,
     appliedSeqs: [], roundTrips: 0, spreadUsd: 0, status: "running", haltReason: null, traderId: null, startedAt: now, basePositionLots: 0, haltKind: null, fills: [],
     cashUsd: 0, feesUsd: 0, fundingUsd: 0, stoppedBy: null, closed: false,
   };
+}
+
+/**
+ * The position a long or short grid opens at Start, before its limit orders: one order's size for every level
+ * between where it rests and where it is flat. Null for a neutral grid, or one already at its flat edge.
+ */
+export function openingOrder(s: Pick<GridState, "sizeLots" | "e0" | "e">): { side: Side; lots: number } | null {
+  const lots = s.sizeLots * (s.e0 - s.e);
+  return lots === 0 ? null : { side: lots > 0 ? "buy" : "sell", lots: Math.abs(lots) };
+}
+
+/** The grid with its opening booked at `priceTicks` and `feeRate` (Start's margin check and the page's estimate). */
+export function withOpening(s: GridState, priceTicks: number, feeRate: number | undefined): GridState {
+  const o = openingOrder(s);
+  return o ? withFill(s, o.side, priceTicks, o.lots, { rate: feeRate }) : s;
 }
 
 /** The orders to place at Start: what `buildGrid` put in `resting`, lowest level first. */
