@@ -1611,6 +1611,55 @@ describe("start in long or short mode", () => {
     expect(x.position).toBe(0);
   });
 
+  it("an unconfirmed open is booked at its level while halted, so the P&L shows no fake profit", async () => {
+    const { x, deps } = fakeExchange();
+    deps.openMarket = async (_s, _side, lots) => ((x.position += lots), { ok: false, error: "status unreadable", mayLand: true });
+    const e = new Engine(deps);
+    await e.start(LONG);
+    const g = e.state().grid!;
+    expect(g.cashUsd).toBeCloseTo(-4.9 * 100, 6);
+    expect(Math.abs(gridPnl(g, T(100)).totalUsd)).toBeLessThan(0.01);
+  });
+
+  it("an unconfirmed open that never landed: Stop finds the base and takes the booking back", async () => {
+    const { x, deps } = fakeExchange();
+    deps.openMarket = async () => ({ ok: false, error: "status unreadable", mayLand: true });
+    const e = new Engine(deps);
+    await e.start(LONG);
+    await e.stop({ close: true });
+    const g = e.state().grid!;
+    expect(g.status).toBe("stopped");
+    expect(gridPnl(g, T(100)).positionLots).toBe(0);
+    expect(g.cashUsd).toBeCloseTo(0, 9);
+    expect(g.feesUsd).toBeCloseTo(0, 9);
+  });
+
+  it("an opening order that threw may have landed: the grid halts, it is not refused", async () => {
+    const { x, deps } = fakeExchange();
+    deps.openMarket = async () => {
+      throw new Error("send threw after signing");
+    };
+    const e = new Engine(deps);
+    expect(await e.start(LONG)).toHaveProperty("error");
+    expect(x.saved).toMatchObject({ status: "halted", haltKind: "startup" });
+    expect(x.saved?.haltPositionLots ?? null).toBeNull();
+  });
+
+  it("a restart during a long Start whose opening landed unrecorded halts with it booked and no halt position", async () => {
+    const built = buildGrid(LONG, MARKET, 100.3, 0);
+    if ("error" in built) throw new Error(built.error);
+    const { x, deps } = fakeExchange({ saved: { ...built, status: "starting" } });
+    x.position = 490;
+    const e = new Engine(deps);
+    await e.resume();
+    const g = e.state().grid!;
+    expect(g).toMatchObject({ status: "halted", haltKind: "startup" });
+    expect(g.haltPositionLots ?? null).toBeNull();
+    expect(Math.abs(gridPnl(g, T(100)).totalUsd)).toBeLessThan(0.01);
+    await e.stop({ close: true });
+    expect(x.closes).toEqual(["SOL sell 490"]);
+  });
+
   it("an unconfirmed open that never landed: Stop closes nothing", async () => {
     const { x, deps } = fakeExchange();
     deps.openMarket = async () => ({ ok: false, error: "status unreadable", mayLand: true });

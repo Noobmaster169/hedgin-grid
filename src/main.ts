@@ -8,7 +8,7 @@ import type { PerpMarket } from "./phoenix/types.js";
 import { fetchFundingEvents, fetchMarks, fetchPhoenixMarkets } from "./phoenix/api.js";
 import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
-import { type TxTag, createCtx, placeResult, txLogOf } from "./ctx.js";
+import { type TxTag, createCtx, openResult, placeResult, txLogOf } from "./ctx.js";
 import { type ChainDeps, GridManager } from "./manager.js";
 import { cancelAllTx, marketCloseTx, marketOpenTx, openLimitTicks, placeLimitTx } from "./orders.js";
 import { Alerts } from "./alerts.js";
@@ -154,9 +154,13 @@ async function main() {
             }
             const limitTicks = openLimitTicks(side, top, config.openMaxTicks);
             if (limitTicks === null) return { ok: false as const, error: "the opening order has no price to sell at: nothing was sent" };
-            const out = await ctx.send(await marketOpenTx(await ctx.ix(), ex, m, side, lots, limitTicks), tag("open"));
-            if (out.kind === "confirmed") return { ok: true as const, signature: out.signature, slot: out.slot, limitTicks };
-            return out.kind === "failed" ? { ok: false as const, error: out.error, mayLand: out.mayLand === true, limitTicks } : { ok: false as const, error: "simulated only (dry run): nothing was sent", limitTicks };
+            const tx = await marketOpenTx(await ctx.ix(), ex, m, side, lots, limitTicks);
+            try {
+              return openResult(await ctx.send(tx, tag("open")), limitTicks);
+            } catch (e) {
+              // recorded and maybe sent, then the send threw: it may have landed
+              return { ok: false as const, error: e instanceof Error ? e.message : String(e), mayLand: true, limitTicks };
+            }
           },
           symbol,
         ),

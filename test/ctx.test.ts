@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { Keypair, SystemProgram } from "@solana/web3.js";
 import { describe, expect, it } from "vitest";
 import type { SendCtx, TxOutcome } from "../src/chain/send.js";
-import { NOT_HOLDING_LOCK, type TxLog, createCtx, placeResult, purposeOf, recordedSend } from "../src/ctx.js";
+import { NOT_HOLDING_LOCK, type TxLog, createCtx, openResult, placeResult, purposeOf, recordedSend } from "../src/ctx.js";
 
 describe("purposeOf", () => {
   it("a cancel transaction is metered as cancel, every other send as place-order", () => {
@@ -35,6 +35,20 @@ describe("createCtx send", () => {
     may = true;
     await ctx.send({ label: "place", ixs }, null).catch(() => undefined);
     expect(ctx.meter.report("1h").totals.calls).toBeGreaterThan(0);
+  });
+});
+
+describe("openResult", () => {
+  it("confirmed is ok, with its limit", () => expect(openResult({ kind: "confirmed", signature: "s", slot: 9 }, 101)).toEqual({ ok: true, signature: "s", slot: 9, limitTicks: 101 }));
+  it("a signed transaction whose fate is not certain may land", () => {
+    expect(openResult({ kind: "failed", signature: "s", error: "blockhash expired" }, 101)).toMatchObject({ ok: false, mayLand: true });
+    expect(openResult({ kind: "failed", signature: "s", error: "x", mayLand: true }, 101)).toMatchObject({ ok: false, mayLand: true });
+  });
+  it("a failure the chain reported, or one never sent, did not land", () => {
+    expect(openResult({ kind: "failed", signature: "s", error: "custom program error: 0x1" }, 101)).toEqual({ ok: false, error: "custom program error: 0x1", limitTicks: 101 });
+    expect(openResult({ kind: "failed", error: "simulation failed" }, 101)).toEqual({ ok: false, error: "simulation failed", limitTicks: 101 });
+    expect(openResult({ kind: "failed", error: NOT_HOLDING_LOCK }, 101)).toEqual({ ok: false, error: NOT_HOLDING_LOCK, limitTicks: 101 });
+    expect(openResult({ kind: "dryRun", logs: [], unitsConsumed: 0 }, 101)).toEqual({ ok: false, error: "simulated only (dry run): nothing was sent", limitTicks: 101 });
   });
 });
 

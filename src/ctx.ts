@@ -136,6 +136,18 @@ function loadSigner(config: Config, env: Env): Keypair {
 export const NOT_HOLDING_LOCK = "not sending: this process does not hold the lock on the vault";
 
 /**
+ * The opening order's outcome as the engine takes it: `mayLand` whenever it was signed and its failure is not
+ * certain (the same rule as `placeResult`), so a position that may exist is never reported as nothing bought.
+ */
+export function openResult(out: TxOutcome, limitTicks: number): { ok: true; signature: string; slot: number; limitTicks: number } | { ok: false; error: string; mayLand?: boolean; limitTicks: number } {
+  if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot, limitTicks };
+  if (out.kind !== "failed") return { ok: false, error: "simulated only (dry run): nothing was sent", limitTicks };
+  if (out.error === NOT_HOLDING_LOCK) return { ok: false, error: out.error, limitTicks };
+  const certain = !out.signature || (!out.mayLand && !/blockhash expired/.test(out.error));
+  return { ok: false, error: out.error, ...(certain ? {} : { mayLand: true }), limitTicks };
+}
+
+/**
  * A place transaction's outcome as the engine takes it. `landed: "no"` only when it certainly did not land
  * (a failed simulation, never sent; or an error the chain itself reported), never for a send refused for
  * want of the lock: the engine's order-by-order retry would only send more of what is refused.

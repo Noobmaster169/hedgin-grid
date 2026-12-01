@@ -1,9 +1,30 @@
 import { NOT_EXPECTED, closePlan } from "./closePlan.js";
 import type { PerpMarket } from "./phoenix/types.js";
-import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, openingOrder, withOpening, gridPnl, haltedPosition, initialActions, missedFills, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
+import { type Action, type Side, type Fill, type FillRecord, type GridConfig, type GridState, type OurOrder, type PlaceAction, applyFill, buildGrid, expectedPosition, openingOrder, withOpening, gridPnl, haltedPosition, initialActions, missedFills, notionalUsd, partialsFound, reconcile, stopTrigger, usdPerTick, withFill, withPnlFields } from "./grid.js";
 import { CANCEL_FAILED_TAIL } from "./alerts.js";
 import { startCheck } from "./margin.js";
 import { type SyncMarks, fillKey } from "./store/store.js";
+
+/**
+ * A long or short grid's opening whose outcome is not known (sent unconfirmed, or a restart during Start): booked
+ * at the price of the level the grid rests at, with the taker fee, and no fill record. `unbookPendingOpening`
+ * takes it back exactly when a close shows it never landed.
+ */
+export function bookPendingOpening(g: GridState): GridState {
+  return withOpening(g, g.levelTicks[g.e]!, g.market.takerFee);
+}
+
+/** A startup halt holding an opening with no recorded fill and no halt position (`bookPendingOpening`'s grids). */
+export function hasPendingOpening(g: GridState): boolean {
+  return g.haltKind === "startup" && (g.haltPositionLots ?? null) === null && openingOrder(g) !== null && !g.fills.some((f) => f.via === "open");
+}
+
+/** The grid without its pending opening: flat at its base, its booking reversed. */
+export function unbookPendingOpening(g: GridState): GridState {
+  const o = openingOrder(g)!;
+  const n = notionalUsd(g.market, g.levelTicks[g.e]!, o.lots);
+  return { ...g, e: g.e0, cashUsd: g.cashUsd + (o.side === "buy" ? n : -n), feesUsd: g.feesUsd - n * (g.market.takerFee ?? 0) };
+}
 
 /** Everything the engine does to the outside world; main.ts wires the real ones. */
 export interface EngineDeps {
@@ -430,7 +451,7 @@ export class Engine {
     const what = `the opening ${o.side} of ${this.lotsText(o.lots)}`;
     const best = o.side === "buy" ? "best ask" : "best bid";
     this.log("start", `opening: ${o.side} ${this.lotsText(o.lots)} at most ${ticks} ticks past the ${best}`);
-    const r = await this.deps.openMarket(symbol, o.side, o.lots).catch((e): { ok: false; error: string; mayLand?: boolean } => ({ ok: false, error: msg(e) }));
+    const r = await this.deps.openMarket(symbol, o.side, o.lots).catch((e): { ok: false; error: string; mayLand?: boolean } => ({ ok: false, error: msg(e), mayLand: true })); // a throw: not known whether it was sent
     if (r.ok) {
       this.txSlot = Math.max(this.txSlot, r.slot);
       this.log("start", `opened: ${o.side} ${this.lotsText(o.lots)} → ${r.signature}`);
@@ -440,6 +461,8 @@ export class Engine {
     if (r.mayLand) {
       const reason = `${what} was sent but not confirmed (${r.error}); it may still land`;
       this.deps.alert?.("close-unconfirmed", `${symbol}: ${reason}. The grid halted before placing its orders: check the position, then Stop (with close) to close the opening if it landed.`);
+      // booked at its level until a close shows whether it landed, so the P&L shows no profit the grid never made
+      this.grid = bookPendingOpening(this.grid!);
       return this.haltStart(g, reason, { noHaltPosition: true });
     }
     const reason = `${what} did not fill within ${ticks} ticks of the ${best} (${r.error}): nothing was bought. The book may be too thin there; try again or use a smaller size`;
@@ -725,7 +748,16 @@ export class Engine {
     try {
       const pos = (await this.deps.readPosition(symbol, this.txSlot)).positionLots;
       const plan = closePlan(pos, base, expected);
-      if ("nothing" in plan) return plan;
+      if ("nothing" in plan) {
+        // an opening whose outcome was unknown, and the position is back at the base: it never landed
+        const g = this.grid;
+        if (g && g.config.symbol === symbol && hasPendingOpening(g) && pos === (g.basePositionLots ?? 0)) {
+          this.grid = unbookPendingOpening(g);
+          this.log("close", "the opening order never landed: its booking is taken back");
+          await this.save().catch((e) => this.log("error", `could not save the grid: ${msg(e)}`));
+        }
+        return plan;
+      }
       const { side, lots } = plan;
       const r = await this.deps.closeMarket(symbol, side, lots);
       if (!r.ok) {
@@ -970,7 +1002,11 @@ export class Engine {
           // cancelled first: Start's orders must come off even when the store is down
           const cancelled = await this.cancelForHalt(g.config.symbol);
           const reason = "the process stopped while the grid was starting";
-          this.grid = withCancelFailed({ ...g, status: "halted", haltKind: "startup", haltReason: cancelled ? `${reason}; its orders were cancelled` : reason, haltPositionLots: await this.haltPosition(g.config.symbol) }, cancelled);
+          // a long or short grid whose opening has no recorded fill: it may have landed. Booked at its level, with no
+          // halt position, so a close finds it if it landed and takes the booking back if it did not
+          const pending = g.status === "starting" && openingOrder(g) !== null && !g.fills.some((f) => f.via === "open");
+          const base = pending ? bookPendingOpening(g) : g;
+          this.grid = withCancelFailed({ ...base, status: "halted", haltKind: "startup", haltReason: cancelled ? `${reason}; its orders were cancelled` : reason, haltPositionLots: pending ? null : await this.haltPosition(g.config.symbol) }, cancelled);
           this.log("halt", `HALT: ${this.grid.haltReason}`);
           await this.save().catch((e) => this.log("error", `could not save the halted grid: ${msg(e)}`));
           return;
