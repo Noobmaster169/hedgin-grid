@@ -77,6 +77,30 @@ Stopping the bot (Ctrl-C or SIGTERM) leaves every order on the book. While no bo
 countered and stop prices are not watched. On the next start, each grid's first book check finds the fills it
 missed from the position and places the counter orders.
 
+## Modes: Neutral, Long, Short
+
+Each grid has a **mode**, chosen at Start and fixed for its life. All three place the same orders around the
+price (buys below, sells above); they differ in where the grid is **flat**:
+
+- **Neutral** (the default, and every grid started before modes): flat at the price it started at. It goes long
+  as the price falls and short as it rises, so it suits a market expected to swing around today's price.
+- **Long:** flat at the **top** of the range, never short inside it. At Start it first buys one order's size for
+  every sell above the price, then places its orders. The sells close that long as the price climbs back; the
+  buys below add to it if the price keeps falling. Use it when the price has dropped below where you think it
+  belongs: set the top of the range at that price.
+- **Short:** the mirror: flat at the **bottom**, never long. At Start it sells one order's size for every buy
+  below the price.
+
+**The opening order** is sent before any of the grid's limit orders. It is not reduce-only, fills whole or not
+at all, and pays at most `openMaxTicks` ticks (default 3) past the best ask (the best bid for Short); it pays
+the taker fee. If the book is too thin there, nothing is bought: the grid ends stopped ("Opening order did not
+fill" in the History list) and you can press Create again. If the order is sent but its status can't be read,
+the grid halts before placing anything; Stop with close then closes the opening if it landed. The opened
+position is the grid's own: its P&L counts it from the price it was bought at, Stop's close and the stop prices
+close it, and the margin check counts it, so a Long or Short grid needs a larger investment than a Neutral one
+of the same size. A position you held before Start stays outside the grid, as always. A Long grid whose price
+is already at the top level (or a Short one at the bottom) has nothing to open and just places its orders.
+
 ## Running several grids
 
 There is at most one grid per market. Each is started and stopped on its own: a halt, a stop or a close on
@@ -398,6 +422,7 @@ orders.
 | `bookCheckSeconds` | `300` | how often each market's full book and position check runs, and how often the account is read (at least 5) |
 | `port` | `8787` | the page's port (the page listens on 127.0.0.1 only) |
 | `maxGrids` | `5` | the most grids that may be starting, running or halted at once (1–20) |
+| `openMaxTicks` | `3` | a Long or Short grid's opening order fills at most this many ticks past the best price, or not at all (a whole number, 0 = only at the best price) |
 | `ordersPerTx` | `4` | orders placed per transaction at Start and after a book check (1–4; an order is about 300k compute units) |
 | `priorityFee` | `"high"` | priority fee level for transactions (`low`, `medium`, `high`) |
 | `pricing` | `{ "perMillionCalls": 10, "perGb": 0.08 }` | the rates the RPC page uses to estimate cost |
