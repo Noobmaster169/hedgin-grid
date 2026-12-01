@@ -33,6 +33,8 @@ export function fakeExchange(opts: { saved?: GridState | null; sync?: SyncMarks;
     missed: [] as [number, number][],
     changes: 0,
     closes: [] as string[],
+    /** Opening orders, in order. */
+    opens: [] as { side: "buy" | "sell"; lots: number }[],
     positionMinSlots: [] as number[],
     slot: () => slot,
     /** A taker fills our order at `priceTicks` in full; returns the stream fill for it. */
@@ -68,6 +70,13 @@ export function fakeExchange(opts: { saved?: GridState | null; sync?: SyncMarks;
       x.position += side === "buy" ? lots : -lots;
       slot += 1;
       return { ok: true, signature: `close${x.closes.length}`, slot };
+    },
+    openMarket: async (sym, side, lots) => {
+      x.opens.push({ side, lots });
+      x.order.push("open");
+      x.position += side === "buy" ? lots : -lots;
+      slot += 1;
+      return { ok: true, signature: "open-sig", slot, limitTicks: 0 };
     },
     takerFill: async () => null,
     requestCheck: () => void x.checkRequests++,

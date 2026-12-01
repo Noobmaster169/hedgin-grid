@@ -61,3 +61,17 @@ describe("grpc settings from the Triton RPC link", () => {
     expect(() => loadConfig(none, { VAULT_ADDRESS: VAULT, RPC_URL: "https://rpc.example.com" })).toThrow(/GRPC_TOKEN/);
   });
 });
+
+describe("openMaxTicks", () => {
+  const at = (openMaxTicks: unknown) => {
+    const p = join(mkdtempSync(join(tmpdir(), "cfg-")), "config.json");
+    writeFileSync(p, JSON.stringify({ openMaxTicks }));
+    return () => loadConfig(p, ENV);
+  };
+  it("defaults to 3", () => expect(loadConfig(none, ENV).openMaxTicks).toBe(3));
+  it("takes a whole number from 0", () => {
+    expect(at(0)()).toMatchObject({ openMaxTicks: 0 });
+    expect(at(-1)).toThrow(/openMaxTicks/);
+    expect(at(1.5)).toThrow(/openMaxTicks/);
+  });
+});

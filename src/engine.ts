@@ -26,6 +26,13 @@ export interface EngineDeps {
   /** One reduce-only, fill-or-kill market order (capped 50 bps through the top of book). */
   /** `mayLand`: sent, but its status could not be read; it may still land. */
   closeMarket(symbol: string, side: Side, lots: number): Promise<{ ok: true; signature: string; slot: number } | { ok: false; error: string; mayLand?: boolean }>;
+  /**
+   * A long or short grid's opening order: not reduce-only, whole or nothing, at most `openMaxTicks` past the best
+   * price (`limitTicks`, when the book was read). `mayLand`: sent, but its status could not be read.
+   */
+  openMarket(symbol: string, side: Side, lots: number): Promise<{ ok: true; signature: string; slot: number; limitTicks: number } | { ok: false; error: string; mayLand?: boolean; limitTicks?: number }>;
+  /** The opening order's tick allowance, for messages. Default 3. */
+  openMaxTicks?: number;
   /** Our taker fill in a confirmed transaction (`quoteUsd` = its total value, `feeUsd` = its fee); null when it has none. */
   takerFill(symbol: string, signature: string): Promise<{ side: Side; lots: number; quoteUsd: number; feeUsd?: number } | null>;
   /** Funding paid (−) or received (+) on the market since `sinceMs`; null when it can't be read. */

@@ -169,6 +169,12 @@ export function fakeChain() {
           if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot };
           return { ok: false, error: out.kind === "failed" ? out.error : "dry run", mayLand: out.kind === "failed" && out.mayLand === true };
         },
+        openMarket: async (s, side, lots) => {
+          own(s);
+          const out = await send("open", [], false, () => trade(x, side === "buy" ? lots : -lots, x.price));
+          if (out.kind === "confirmed") return { ok: true, signature: out.signature, slot: out.slot, limitTicks: x.price + 3 };
+          return { ok: false, error: out.kind === "failed" ? out.error : "dry run", mayLand: out.kind === "failed" && out.mayLand === true };
+        },
         takerFill: async () => null,
         readBook: async (s, _id, minSlot) => (own(s), x.bookReads++, x.minSlots.push(minSlot), { orders: x.book.map((o) => ({ ...o })), midTicks: x.price, top: { bidTicks: x.price - 1, askTicks: x.price + 1 }, slot }),
         sleep: async () => undefined,

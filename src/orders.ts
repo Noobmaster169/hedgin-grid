@@ -42,26 +42,43 @@ export async function placeLimitTx(ix: IxCtx, ex: PhoenixExchange, market: PerpM
 }
 
 /**
- * A reduce-only, fill-or-kill market order for exactly `lots`, priced at most 50 bps through the top of
- * book (sell: bid × 0.995 floored, buy: ask × 1.005 ceiled). Built from ticks and lots, no floats.
+ * The limit of a long or short grid's opening order: the best ask plus `maxTicks` for a buy, the best bid less
+ * `maxTicks` for a sell. Null when a sell's limit would be below one tick.
  */
-export async function marketCloseTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, side: Side, lots: number, top: { bidTicks: number; askTicks: number }): Promise<TxRequest> {
-  const limit = side === "sell" ? Math.floor((top.bidTicks * (10_000 - CLOSE_SLIPPAGE_BPS)) / 10_000) : Math.ceil((top.askTicks * (10_000 + CLOSE_SLIPPAGE_BPS)) / 10_000);
-  const params = {
+export function openLimitTicks(side: Side, top: { bidTicks: number; askTicks: number }, maxTicks: number): number | null {
+  const limit = side === "buy" ? top.askTicks + maxTicks : top.bidTicks - maxTicks;
+  return limit >= 1 ? limit : null;
+}
+
+/** The opening order: as the close's, but not reduce-only and limited at `limitTicks` (`openLimitTicks`). Whole or nothing. */
+export async function marketOpenTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, side: Side, lots: number, limitTicks: number): Promise<TxRequest> {
+  return { label: "open", ixs: [await phoenixOrderIx(ix, ex, new PublicKey(market.marketPubkey), { kind: "market" as const, params: marketParams(side, lots, limitTicks, false) })] };
+}
+
+function marketParams(side: Side, lots: number, limitTicks: number, reduceOnly: boolean) {
+  return {
     side: side === "buy" ? { bid: {} as Empty } : { ask: {} as Empty },
     numBaseLots: new BN(lots),
     matchLimit: null,
     clientOrderId: new BN(0),
     lastValidSlot: null,
-    reduceOnly: true,
+    reduceOnly,
     cancelExisting: false,
-    priceInTicks: new BN(Math.max(1, limit)),
+    priceInTicks: new BN(Math.max(1, limitTicks)),
     numQuoteLots: null,
     minBaseLotsToFill: new BN(lots),
     minQuoteLotsToFill: new BN(0),
     selfTradeBehavior: { abort: {} as Empty },
   };
-  return { label: "close", ixs: [await phoenixOrderIx(ix, ex, new PublicKey(market.marketPubkey), { kind: "market" as const, params })] };
+}
+
+/**
+ * A reduce-only, fill-or-kill market order for exactly `lots`, priced at most 50 bps through the top of
+ * book (sell: bid × 0.995 floored, buy: ask × 1.005 ceiled). Built from ticks and lots, no floats.
+ */
+export async function marketCloseTx(ix: IxCtx, ex: PhoenixExchange, market: PerpMarket, side: Side, lots: number, top: { bidTicks: number; askTicks: number }): Promise<TxRequest> {
+  const limit = side === "sell" ? Math.floor((top.bidTicks * (10_000 - CLOSE_SLIPPAGE_BPS)) / 10_000) : Math.ceil((top.askTicks * (10_000 + CLOSE_SLIPPAGE_BPS)) / 10_000);
+  return { label: "close", ixs: [await phoenixOrderIx(ix, ex, new PublicKey(market.marketPubkey), { kind: "market" as const, params: marketParams(side, lots, limit, true) })] };
 }
 
 /** Cancels every order the vault has on the market (why the vault/market can't be shared with delta-neutral). */

@@ -10,7 +10,7 @@ import { phoenixTraderAddress } from "./phoenix/accounts.js";
 import { ConfigError } from "./config.js";
 import { type TxTag, createCtx, placeResult, txLogOf } from "./ctx.js";
 import { type ChainDeps, GridManager } from "./manager.js";
-import { cancelAllTx, marketCloseTx, placeLimitTx } from "./orders.js";
+import { cancelAllTx, marketCloseTx, marketOpenTx, openLimitTicks, placeLimitTx } from "./orders.js";
 import { Alerts } from "./alerts.js";
 import type { UsageSink } from "./meter.js";
 import { AccountLocked, DatabaseUnreachable, openStore } from "./store/open.js";
@@ -141,6 +141,26 @@ async function main() {
           },
           symbol,
         ),
+      openMarket: (s, side, lots) =>
+        meter.withPurpose(
+          "place-order",
+          async () => {
+            const m = own(s);
+            let top: { bidTicks: number; askTicks: number };
+            try {
+              top = await readTop(conn, book());
+            } catch (e) {
+              return { ok: false as const, error: `the book could not be read for the opening order (${e instanceof Error ? e.message : String(e)}): nothing was sent` };
+            }
+            const limitTicks = openLimitTicks(side, top, config.openMaxTicks);
+            if (limitTicks === null) return { ok: false as const, error: "the opening order has no price to sell at: nothing was sent" };
+            const out = await ctx.send(await marketOpenTx(await ctx.ix(), ex, m, side, lots, limitTicks), tag("open"));
+            if (out.kind === "confirmed") return { ok: true as const, signature: out.signature, slot: out.slot, limitTicks };
+            return out.kind === "failed" ? { ok: false as const, error: out.error, mayLand: out.mayLand === true, limitTicks } : { ok: false as const, error: "simulated only (dry run): nothing was sent", limitTicks };
+          },
+          symbol,
+        ),
+      openMaxTicks: config.openMaxTicks,
       // one getTransaction per close (the stream is already off once the grid stops), retried while the node catches up
       takerFill: (s, sig) =>
         meter.withPurpose(

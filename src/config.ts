@@ -33,6 +33,8 @@ const configSchema = z
     databaseUrl: z.string().min(1),
     /** The most grids that may be live at once, so a mistake can't start twenty. */
     maxGrids: z.number().int().min(1).max(20).default(5),
+    /** A long or short grid's opening order may fill at most this many ticks past the best price (0 = only at it). */
+    openMaxTicks: z.number().int().min(0).default(3),
     /** Triton's published rates; the RPC page's cost is an estimate from these. */
     pricing: z.object({ perMillionCalls: z.number().nonnegative(), perGb: z.number().nonnegative() }).default({ perMillionCalls: 10, perGb: 0.08 }),
   })
