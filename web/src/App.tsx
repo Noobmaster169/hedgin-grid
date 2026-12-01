@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Chart } from "./components/Chart";
 import { type GridForm, GridPanel, type ModalName } from "./components/GridPanel";
 import { Header } from "./components/Header";
-import { MarketPanel } from "./components/MarketPanel";
+import { Chevron, MarketPanel } from "./components/MarketPanel";
 import { MarketPicker } from "./components/MarketPicker";
 import { AlertBar } from "./components/AlertBar";
 import { BottomPanel } from "./components/BottomPanel";
@@ -26,6 +26,15 @@ import { priceDecimals, tickUsd } from "./lib/api";
 import { estimate } from "./lib/estimates";
 import { accountTotals, gridFor, gridPhase, stripChips } from "./lib/gridsView";
 import { defaultRange, linesForGrid, markersForFills, previewLines } from "./lib/gridLines";
+
+/** Whether the order book panel is shown beside the chart: shown unless the user hid it, remembered in the browser. */
+function readBookOpen() {
+  try {
+    return localStorage.getItem("pg:book") !== "hidden";
+  } catch {
+    return true;
+  }
+}
 
 function readSymbol() {
   try {
@@ -118,6 +127,13 @@ export default function App() {
   };
   const [bottomPx, setBottomPx] = usePaneSize("bottom");
   const [sidePx, setSidePx] = usePaneSize("side");
+  const [bookOpen, setBookOpenState] = useState(readBookOpen);
+  const setBookOpen = (open: boolean) => {
+    setBookOpenState(open);
+    try {
+      localStorage.setItem("pg:book", open ? "shown" : "hidden");
+    } catch {}
+  };
   const setRange = (lower: number, upper: number) => setForm((f) => ({ ...f, lower: Number(lower.toFixed(decimals)), upper: Number(upper.toFixed(decimals)) }));
 
   return (
@@ -145,9 +161,22 @@ export default function App() {
             <main className="h-[50vh] min-h-0 lg:h-auto lg:min-w-0 lg:flex-1">
               <Chart symbol={symbol} precision={decimals} lines={lines} markers={markers} handles={grid ? undefined : { lower: form.lower, upper: form.upper, onChange: setRange }} />
             </main>
-            <div className="h-[460px] shrink-0 border-t border-border lg:h-auto lg:w-[280px] lg:border-t-0 lg:border-l">
-              <MarketPanel symbol={symbol} market={market} decimals={decimals} ourPrices={ourPrices} live={state?.live} />
-            </div>
+            {bookOpen ? (
+              <div className="h-[460px] shrink-0 border-t border-border lg:h-auto lg:w-[280px] lg:border-t-0 lg:border-l">
+                <MarketPanel symbol={symbol} market={market} decimals={decimals} ourPrices={ourPrices} live={state?.live} onCollapse={() => setBookOpen(false)} />
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setBookOpen(true)}
+                className="flex shrink-0 items-center justify-center gap-1.5 border-t border-border bg-surface py-2 text-[12px] font-medium text-muted hover:bg-raised hover:text-foreground lg:w-7 lg:flex-col lg:border-t-0 lg:border-l lg:py-0"
+                aria-label="Show the order book panel"
+                title="Show the order book and trades"
+              >
+                <Chevron dir="left" />
+                <span className="lg:[writing-mode:vertical-rl]">Order book</span>
+              </button>
+            )}
           </div>
           <Splitter pane="bottom" onResize={setBottomPx} />
           <div className="order-last h-[260px] border-t border-border lg:border-t-0 lg:order-none lg:h-[var(--bottom-px)] lg:shrink-0" style={{ "--bottom-px": `${bottomPx}px` } as React.CSSProperties}>

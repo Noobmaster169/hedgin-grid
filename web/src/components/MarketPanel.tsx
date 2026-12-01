@@ -15,7 +15,7 @@ const TRADES_SHOWN = 40;
  * orders rest are marked; on the grid's market, the bot's own fill stream adds trades the moment they land
  * and flags ours.
  */
-export function MarketPanel({ symbol, market, decimals, ourPrices, live }: { symbol: string; market: Market | undefined; decimals: number; ourPrices: number[]; live: LiveState | undefined }) {
+export function MarketPanel({ symbol, market, decimals, ourPrices, live, onCollapse }: { symbol: string; market: Market | undefined; decimals: number; ourPrices: number[]; live: LiveState | undefined; onCollapse?: () => void }) {
   const [tab, setTab] = useState<Tab>("book");
   const socket = useSocketStatus();
   return (
@@ -31,6 +31,11 @@ export function MarketPanel({ symbol, market, decimals, ourPrices, live }: { sym
           <span className={`size-1.5 rounded-full ${socket === "live" ? "bg-up" : socket === "connecting" ? "bg-warning" : "bg-danger"}`} aria-hidden />
           {socket === "live" ? "Live" : socket === "connecting" ? "Connecting" : "Reconnecting"}
         </span>
+        {onCollapse && (
+          <button type="button" onClick={onCollapse} className="-mr-1 rounded p-1 text-muted hover:bg-raised hover:text-foreground" aria-label="Hide the order book panel" title="Hide the order book (widens the chart)">
+            <Chevron dir="right" />
+          </button>
+        )}
       </div>
       <div className="min-h-0 flex-1" role="tabpanel">
         {tab === "book" ? <Book symbol={symbol} market={market} decimals={decimals} ourPrices={ourPrices} /> : <Trades symbol={symbol} market={market} decimals={decimals} live={live} />}
@@ -142,5 +147,15 @@ function TabBtn({ on, onClick, children }: { on: boolean; onClick(): void; child
     <button type="button" role="tab" aria-selected={on} onClick={onClick} className={`-mb-px border-b-2 py-2.5 text-[13px] font-medium ${on ? "border-accent text-foreground" : "border-transparent text-muted hover:text-foreground"}`}>
       {children}
     </button>
+  );
+}
+
+/** A small chevron; `right` points toward the edge the panel hides into. */
+export function Chevron({ dir }: { dir: "left" | "right" | "up" | "down" }) {
+  const d = { left: "M10 4 6 8l4 4", right: "M6 4l4 4-4 4", up: "M4 10l4-4 4 4", down: "M4 6l4 4 4-4" }[dir];
+  return (
+    <svg viewBox="0 0 16 16" className="size-3.5" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d={d} />
+    </svg>
   );
 }
